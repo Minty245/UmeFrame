@@ -13,6 +13,8 @@
 // frame is a scene frame ("steady"); the first clear contrast call ends that at once.
 // All cameras expose together, so a set is every camera's scene frame within a few ms of each other.
 #pragma once
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -95,6 +97,8 @@ public:
 
     uint64_t full_sets() const { return full_; }
     uint64_t partial_sets() const { return partial_; }
+    uint64_t expired_sets() const { return expired_; }
+    void reset_pending() { open_.clear(); rhythm_.clear(); }
 
 private:
     void flush(int64_t newest, const std::function<void(const FrameSet&)>& out);
@@ -105,15 +109,15 @@ private:
     // the camera's next frame; a camera whose next frame is due after a set's moment isn't waited for.
     struct Rhythm {
         int64_t last_ts = 0;
-        int64_t gaps[6] = {};
-        int n = 0;  // gaps held (up to 6, newest last)
+        std::array<int64_t, 7> gaps{};
+        std::size_t n = 0;  // two periods of three gaps plus one confirming gap, newest last
     };
     void note(int camera, int64_t ts);
     int64_t next_due(const Rhythm& r) const;  // 0 = no steady pattern
     std::map<int, Rhythm> rhythm_;
     int expected_;
     std::vector<FrameSet> open_;
-    uint64_t full_ = 0, partial_ = 0;
+    uint64_t full_ = 0, partial_ = 0, expired_ = 0;
 };
 
 }  // namespace fht

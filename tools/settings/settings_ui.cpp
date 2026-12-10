@@ -110,7 +110,7 @@ std::string read_fast_hands_xrs(const std::string& path) {
     return m == 2 ? "45" : m == 3 ? "60" : m == 4 ? "90" : "mode " + std::to_string(m);
 }
 
-// Fast hands as chosen (since 2026-12-09 it switches live, through camtap): config_dir/fast_hands, "off" / "60" / "90". Without that file, what an older version left in XRService's settings file.
+// Fast hands choice in config_dir/fast_hands. Fall back to older XRService settings if absent.
 std::string read_fast_hands(const std::string& config_dir, const std::string& xrs) {
     if (FILE* f = std::fopen((fs::path(config_dir) / "fast_hands").c_str(), "r")) {
         char buf[16] = {};
@@ -118,7 +118,7 @@ std::string read_fast_hands(const std::string& config_dir, const std::string& xr
         std::fclose(f);
         std::string v(buf, n);
         while (!v.empty() && (v.back() == '\n' || v.back() == ' ' || v.back() == '\r')) v.pop_back();
-        if (v == "off" || v == "60" || v == "90") return v;
+        if (v == "off" || v == "60" || v == "90" || v == "auto") return v;
     }
     return read_fast_hands_xrs(xrs);
 }
@@ -138,7 +138,7 @@ struct Page::Impl {
     int running = -1;
     std::string active;  // the models the tracker really started (fht-trackerd.model), "" = not yet / not running
     bool in_update = false, changed = true;
-    std::string fast;  // fast hands now: off | 60 | 90 (45: left by 1.1.x in XRService's file)
+    std::string fast;  // fast hands now: off | auto | 60 | 90 (45: older XRService setting)
     Rml::ElementDocument* doc = nullptr;
     Rml::DataModelHandle model;
 
@@ -261,13 +261,17 @@ struct Page::Impl {
                 // controllers stopped tracking at 90, 2026-12-09).
                 std::string fh = pending.count("fast_hands") ? pending["fast_hands"] : fast;
                 Row f = choice("fast_hands", "Fast hands",
-                               "More hand frames, more battery. 90 Hz turns the controllers off",
-                               fh == "45" ? std::string("off") : fh, {{"off", "Off"}, {"60", "60 Hz"}, {"90", "90 Hz"}});
+                               "Auto uses 60 Hz while both hands track. 90 Hz turns controllers off",
+                               fh == "45" ? std::string("off") : fh,
+                               {{"off", "Off"}, {"auto", "Auto 60 Hz"}, {"60", "60 Hz"}, {"90", "90 Hz"}});
                 f.pending = pending.count("fast_hands") != 0;
                 if (!paths.xrservice_settings.empty() && !hooks.fast_hands) f.off = true;
                 if (fh.rfind("mode ", 0) == 0) f.note = "XRService's settings have camera " + fh + " (set by hand)";
                 if (fh == "45") f.note = "XRService's settings have 45 Hz from an older version (no controllers): pick one";
                 rows.push_back(f);
+                rows.push_back(choice("hand_smoothing", "Hand smoothing", "Light follows fast motion closely and steadies resting hands",
+                                      word(File::Tracker, "hand_smoothing", "normal"),
+                                      {{"normal", "Normal"}, {"light", "Light"}, {"off", "Off"}}));
             } else if (card.id == "hands") {
                 std::string hm = value(File::Driver, "hand_model", "ghost");
                 Row look = choice("hand_model", "Hand model", "Shown while no game draws its own hands", lower(hm),
@@ -314,6 +318,9 @@ struct Page::Impl {
                 rows.push_back(choice("dashboard_hand", "Dashboard hand", "Which hand opens the dashboard",
                                       dh == "both" ? "either" : dh,  // the tracker reads both as either
                                       {{"either", "Either"}, {"left", "Left"}, {"right", "Right"}}));
+                rows.push_back(choice("dashboard_hold_ms", "Dashboard hold", "Quick taps open on release when Room View is enabled",
+                                      value(File::Tracker, "dashboard_hold_ms", "250"),
+                                      {{"0", "Instant"}, {"250", "250 ms"}, {"500", "500 ms"}, {"1000", "1 s"}}));
                 rows.push_back(toggle("passthrough_pinch", "Passthrough gesture", "Both hands' open-palm pinch, held a moment",
                                       flag(File::Tracker, "passthrough_pinch", true)));
                 // streaming_hands (driver.txt): Steam Link builds each PC controller once, from what holds that hand
@@ -345,7 +352,8 @@ struct Page::Impl {
         chips.clear();
         // Fast hands rides on the first chip (a chip of its own squeezed the title).
         bool fast_on = fast == "45" || fast == "60" || fast == "90";
-        chips.push_back({enabled ? (fast_on ? "Tracking on, " + fast + " Hz" : std::string("Tracking on")) : "Tracking off",
+        chips.push_back({enabled ? (fast == "auto" ? "Tracking on, Auto 60 Hz"
+                                                  : fast_on ? "Tracking on, " + fast + " Hz" : "Tracking on") : "Tracking off",
                          enabled ? 2 : 1});
         std::string b = backend_now();  // what's running (not a choice waiting for Apply)
         if (b == "auto") {  // as the tracker resolves it (resolve_backend)
@@ -464,7 +472,7 @@ struct Page::Impl {
                 fh = it->second;
                 pending.erase(it);
                 // The tracker's cap follows the choice (it reads it live): the cameras may run faster than chosen.
-                tracker.set("fast_hands_max_rate", fh == "off" ? "0" : fh);
+                tracker.set("fast_hands_max_rate", fh == "auto" ? "60" : fh == "off" ? "0" : fh);
             }
             bool restart = !pending.empty();
             for (auto& kv : pending) tracker.set(kv.first, kv.second);

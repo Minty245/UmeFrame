@@ -55,21 +55,17 @@ def merge(example_text, user_text):
     if trailing_nl and user and user[-1] == '':
         user.pop()
 
-    def user_keys():
-        out = {}
-        for i, line in enumerate(user):
-            k, _ = key_of(line)
-            if k and k not in out:
-                out[k] = i
-        return out
-
     def user_header(title):
         for i, line in enumerate(user):
             if header_of(line) == title:
                 return i
         return None
 
-    present = user_keys()
+    present = {}
+    for i, line in enumerate(user):
+        k, _ = key_of(line)
+        if k:
+            present.setdefault(k, i)
     added = []
     anchor = None        # index in `user` after which the next missing setting goes
     section = None       # the example's current section (header line), for a file that lacks it
@@ -110,34 +106,43 @@ def merge(example_text, user_text):
         elif doc and user[anchor].strip():
             block = [''] + block  # its own paragraph
         user[anchor + 1:anchor + 1] = block
+        for key, pos in present.items():
+            if pos > anchor:
+                present[key] += len(block)
         anchor += len(block)
         added.append(k)
-        present = user_keys()
-        anchor = present[k]
+        present[k] = anchor
     text = nl.join(user) + (nl if trailing_nl or added else '')
     return text, added
 
 
-def main(argv):
-    if len(argv) != 3:
-        print(__doc__.strip().split('\n\n')[0], file=sys.stderr)
-        return 2
-    example, target = argv[1], argv[2]
+def merge_file(example, target):
+    """Update a settings file and return a status line if any settings were added."""
     if not (os.path.isfile(example) and os.path.isfile(target)):
-        return 0
+        return ''
     with open(example, encoding='utf-8', newline='') as f:
         ex = f.read()
     with open(target, encoding='utf-8', newline='') as f:
         old = f.read()
     new, added = merge(ex, old)
     if added and new != old:
-        tmp = target + '.tmp'
+        tmp = os.fspath(target) + '.tmp'
         with open(tmp, 'w', encoding='utf-8', newline='') as f:
             f.write(new)
         os.replace(tmp, target)
         shown = ', '.join(added[:6]) + (f' and {len(added) - 6} more' if len(added) > 6 else '')
-        print(f'{os.path.basename(target)}: added {len(added)} new setting{"s" if len(added) != 1 else ""} at '
-              f'their defaults ({shown})')
+        return (f'{os.path.basename(target)}: added {len(added)} new setting{"s" if len(added) != 1 else ""} at '
+                f'their defaults ({shown})')
+    return ''
+
+
+def main(argv):
+    if len(argv) != 3:
+        print(__doc__.strip().split('\n\n')[0], file=sys.stderr)
+        return 2
+    status = merge_file(argv[1], argv[2])
+    if status:
+        print(status)
     return 0
 
 

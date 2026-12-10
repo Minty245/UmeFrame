@@ -3,7 +3,9 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/camera_model.h"
@@ -27,7 +29,17 @@ struct CameraFrame {
     int camera_index = 0;        // into CameraRig::cameras
     int64_t timestamp_ns = 0;    // middle of exposure, CLOCK_MONOTONIC
     int width = 0, height = 0, stride = 0;
-    const uint8_t* data = nullptr;  // 8-bit gray; valid only during Backend::process()
+    const uint8_t* data = nullptr;  // 8-bit gray; borrowed during process() unless backed by storage
+    std::shared_ptr<const void> storage;
+
+    CameraFrame retain() const {
+        if (storage || !data) return *this;
+        auto pixels = std::make_shared<const std::vector<uint8_t>>(data, data + static_cast<size_t>(stride) * height);
+        CameraFrame frame = *this;
+        frame.data = pixels->data();
+        frame.storage = std::move(pixels);
+        return frame;
+    }
 };
 
 struct CameraRig {
@@ -44,6 +56,14 @@ struct BackendInput {
     // hand holding it, often labeled as the other side.
     uint8_t controller_valid = 0;
     Vec3 controller[2]{};
+    bool verify_detector_seeds = false;  // internal finder pass: use landmarks instead of a guessed hand pose
+    int missing_side = -1;               // directed search: 0 left, 1 right, -1 normal two-hand search
+    Vec3 followed_wrist{};               // other wrist at search time, in head coordinates
+    bool keep_recovery_candidates = false;  // return other detections for the same missing side
+    // A calibrated region for the public landmark finder to check on this image.
+    // MediaPipe joint order, in head space. Never used as a returned pose.
+    std::optional<std::array<Vec3, 21>> search_hint;
+    float search_hint_scale = 1.0f;      // crop width for this image-only hint
 };
 
 struct BackendOutput {
@@ -51,6 +71,9 @@ struct BackendOutput {
     // Optional look-ahead (Meta's motion model): each hand one camera frame later, same frame as `hands`.
     std::array<HandState, 2> ahead;
     std::array<bool, 2> has_ahead{false, false};
+    std::vector<HandState> recovery_candidates;  // internal finder results, in rank order
+    // Direct finder boxes whose landmark check failed. The pose model must still confirm them.
+    std::vector<HandState> recovery_detector_fallbacks;
 };
 
 class Backend {

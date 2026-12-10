@@ -73,9 +73,9 @@ FrameSet& set_for(std::vector<FrameSet>& open, int camera, int64_t ts) {
 void FrameSetBuilder::note(int camera, int64_t ts) {
     Rhythm& r = rhythm_[camera];
     if (r.last_ts && ts > r.last_ts) {
-        if (r.n == 6) {
-            for (int i = 1; i < 6; ++i) r.gaps[i - 1] = r.gaps[i];
-            r.n = 5;
+        if (r.n == r.gaps.size()) {
+            std::move(r.gaps.begin() + 1, r.gaps.end(), r.gaps.begin());
+            --r.n;
         }
         r.gaps[r.n++] = ts - r.last_ts;
     } else if (r.last_ts && ts < r.last_ts) {
@@ -86,10 +86,10 @@ void FrameSetBuilder::note(int camera, int64_t ts) {
 
 int64_t FrameSetBuilder::next_due(const Rhythm& r) const {
     // The shortest period (in gaps) that the last gaps repeat with, within 1.5 ms, seen at least twice over.
-    for (int p = 1; p <= 3; ++p) {
+    for (std::size_t p = 1; p <= 3; ++p) {
         if (r.n < 2 * p + 1) continue;
         bool steady = true;
-        for (int i = p; i < r.n && steady; ++i) steady = std::llabs(r.gaps[i] - r.gaps[i - p]) < 1'500'000;
+        for (std::size_t i = p; i < r.n && steady; ++i) steady = std::llabs(r.gaps[i] - r.gaps[i - p]) < 1'500'000;
         if (steady) return r.last_ts + r.gaps[r.n - p];
     }
     return 0;
@@ -130,6 +130,7 @@ void FrameSetBuilder::flush(int64_t newest, const std::function<void(const Frame
         if (done || stale) {
             if (!it->members.empty()) {
                 (static_cast<int>(it->members.size()) >= expected_ ? full_ : partial_)++;
+                if (!done) ++expired_;
                 out(*it);
             }
             it = open_.erase(it);

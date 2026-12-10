@@ -6,6 +6,10 @@
 // Usage: fht-trackerd [--config <file>] [--backend <name>] [--seconds N]
 // Config: ~/.config/frame-hand-tracking/handtracking.conf (reloaded live; backend changes need a restart).
 #include <signal.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <cmath>
@@ -15,29 +19,37 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "backends/backend.h"
 #include "common/active_model.h"
 #include "common/config.h"
 #include "common/frame_calibration.h"
+#include "common/latency_window.h"
 #include "common/pacing.h"
 #include "common/cpu_place.h"
 #include "common/cpu_watch.h"
 #include "common/udp.h"
+#include "daemon/auto_camera_rate.h"
 #include "daemon/camtap_source.h"
 #include "daemon/frame_sets.h"
 #include "daemon/det_recorder.h"
 #include "daemon/head_feed.h"
 #include "daemon/media_topology.h"
+#include "daemon/playtime_profile.h"
+#include "daemon/room_view.h"
 #include "output/hand_processor.h"
 #include "output/packet.h"
+#include "output/room_view_gate.h"
 
 using namespace fht;
 using Clock = std::chrono::steady_clock;
@@ -46,6 +58,33 @@ namespace {
 
 std::atomic<bool> g_stop{false};
 void on_signal(int) { g_stop = true; }
+
+bool auto_camera_rate_selected(const std::string& choice) {
+    std::string word;
+    return (std::ifstream(choice) >> word) && word == "auto";
+}
+
+bool request_auto_camera_rate(const std::string& choice, const std::string& fifo, AutoCameraRate::Rate rate) {
+    const std::string lock_path = choice + ".lock";
+    const int lock = open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (lock < 0) return false;
+    bool sent = false;
+    // fast_hands.sh uses the same lock when changing the preference.
+    if (flock(lock, LOCK_EX | LOCK_NB) == 0 && auto_camera_rate_selected(choice)) {
+        const int ctl = open(fifo.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+        if (ctl >= 0) {
+            struct stat st {};
+            const char* cmd = rate == AutoCameraRate::Rate::Sixty ? "fast 60\n" : "fast off\n";
+            if (fstat(ctl, &st) == 0 && S_ISFIFO(st.st_mode) && st.st_uid == getuid()) {
+                const auto n = std::strlen(cmd);
+                sent = write(ctl, cmd, n) == static_cast<ssize_t>(n);
+            }
+            close(ctl);
+        }
+    }
+    close(lock);
+    return sent;
+}
 
 void log(const char* fmt, ...) {
     char buf[1024];
@@ -91,7 +130,6 @@ struct Mailbox {
     std::vector<std::string> roles;  // rig index -> camera name, as of this set
     bool fresh = false;
     uint64_t replaced = 0;  // sets dropped because tracking was still busy
-    std::string last_levels;  // per-camera mean brightness of the last tracked set (for the stats line)
 };
 
 struct Outputs {
@@ -100,6 +138,9 @@ struct Outputs {
     bool local_on = false, pc_on = false;
     std::string pc_target;
     uint32_t last_found = 0;
+    unsigned pc_send_failures = 0;
+    Clock::time_point report_send_failures{};
+    RoomViewGate game_input;
 
     // found_pc: the PC heard on the network (HeadFeed::pc_address), used when pc_host = auto.
     void configure(const Config& cfg, uint32_t found_pc = 0) {
@@ -142,12 +183,22 @@ struct Outputs {
             }
         }
     }
-    void send(const wire::Packet& p) {
-        uint8_t buf[kWireBytes];
-        int n = encode_packet(p, buf);  // compact: one network packet (the raw one was split in two)
+    void send(const wire::Packet& p, uint8_t measured_sides = 0) {
         std::lock_guard<std::mutex> l(m);
+        const auto frame = game_input.filter(p, measured_sides);
+        uint8_t buf[kWireBytes];
+        const auto n = encode_packet(frame, buf);
         if (local_on) local.send(buf, n);
-        if (pc_on) pc.send(buf, n);
+        if (pc_on && !pc.send(buf, n)) {
+            ++pc_send_failures;
+            const auto now = Clock::now();
+            if (now >= report_send_failures) {
+                log("PC output: skipped %u packets to %s (send failed or busy), local tracking continues",
+                    pc_send_failures, pc_target.c_str());
+                pc_send_failures = 0;
+                report_send_failures = now + std::chrono::seconds(10);
+            }
+        }
     }
 };
 
@@ -175,6 +226,8 @@ int main(int argc, char** argv) {
 
     Config cfg;
     if (!cfg.load(config_path)) log("no config at %s, using defaults", config_path.c_str());
+    const bool suppress_in_room_view = cfg.get_bool("suppress_game_input_in_room_view", true);
+    RoomViewLog room_view_log(cfg.get_path("steamvr_room_view_log", "~/.local/share/Steam/logs/vrserver.txt"));
     // enabled = 0 disarms tracking (live): no hands are sent, so controllers take over; 1 arms it again.
     bool armed = cfg.get_bool("enabled", true);
     if (!armed) log("disarmed in config (enabled = 0): no hands until enabled = 1");
@@ -247,6 +300,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> roles;   // rig index -> role / sensor name
     bool media_ok = true;
     auto refresh_mapping = [&]() {
+        const bool first_mapping = roles.empty();
         std::map<int, NodeSource> src;
         std::string e;
         if (!read_media_sources("/dev/media0", src, e)) {
@@ -283,7 +337,8 @@ int main(int argc, char** argv) {
             for (const char* r : kRoleOrder) known |= x == r;
             if (!known) ordered.push_back(x);
         }
-        if (ordered != roles) {
+        // Once assigned, indices are shared with the frame grouper and inference backend.
+        if (first_mapping && ordered != roles) {
             for (auto& [node, idx] : node_camera)
                 if (idx >= 0) {
                     std::string name = roles[idx];
@@ -309,23 +364,24 @@ int main(int argc, char** argv) {
         int hp = cfg.get_int("head_pose_port", wire::kDefaultHeadPort);
         if (hp > 0 && !head_feed.start(static_cast<uint16_t>(hp), herr)) log("head pose feed off: %s", herr.c_str());
     }
-    std::atomic<uint64_t> head_hits{0}, head_misses{0}, head_held{0};
+    std::atomic<uint64_t> head_hits{0}, head_misses{0}, head_held{0}, head_pc_hits{0};
     Pose last_head{};
     Clock::time_point last_head_at{};
     std::mutex proc_cfg_m;          // config edits for the gesture settings (pinch, aim, dashboard) while running
     Config proc_cfg = cfg;
     std::atomic<bool> proc_cfg_changed{false};
-    std::atomic<int64_t> backend_us_total{0}, backend_us_max{0};
-    std::atomic<int64_t> latency_us_total{0}, latency_us_max{0}, arrive_us_total{0};
     std::atomic<bool> backend_ready{false};
+    std::atomic<Clock::duration::rep> last_hand_measurement[2]{};
     CameraRig rig_used;
     DetRecorder det_rec;
     Clock::time_point first_partial{};
+    std::set<int> mismatched_cameras;
     // In-between frames (motion model upsampling): one packet waits here and goes out at `due`, unless the next
     // camera frame's packet goes first.
     // Choppiness check: how evenly packets go out, and how evenly spaced the camera captures behind them are.
     std::mutex pace_m;
     Pacing pace_send, pace_capture;
+    LatencyWindow arrival_tail, backend_tail, packet_tail;
     CpuWatch cpu_watch;   // under pace_m: core and clock of each tracking frame
     BatteryWatch battery;
     std::thread worker([&] {
@@ -334,6 +390,13 @@ int main(int argc, char** argv) {
         HandProcessor proc[2] = {HandProcessor(Side::Left), HandProcessor(Side::Right)};
         proc[0].configure(cfg);
         proc[1].configure(cfg);
+        auto smoothing_flags = [](const Config& settings) -> uint32_t {
+            const auto mode = settings.get_string("hand_smoothing", "normal");
+            if (mode == "light") return wire::kLightSmoothing;
+            if (mode == "off") return wire::kNoHandSmoothing;
+            return 0;
+        };
+        auto smoothing = smoothing_flags(cfg);
         // Both hands' open-palm pinches (the dashboard's pinch) together: passthrough. Sent on the right hand's packet for a moment; the Frame's
         // driver presses the hand's passthrough input (mapped to SteamVR's ToggleRoomView).
         TwoHandPinch passthrough(TwoHandPinchSettings::from(cfg));
@@ -361,15 +424,18 @@ int main(int argc, char** argv) {
         bool hand_was[2] = {false, false};
         uint8_t held_seen = 0, pc_ctl_seen = 0;
         bool streaming_seen = false;
+        bool room_view = false;
         const bool pause_held = cfg.get_bool("pause_when_controllers_active", true);
         const bool room_space_out = cfg.get_bool("send_room_space", true);
         std::vector<ImagePtr> set;
         std::vector<std::string> set_roles;
+        BackendInput in;
         while (!g_stop) {
             if (proc_cfg_changed.exchange(false)) {
                 std::lock_guard<std::mutex> l(proc_cfg_m);
                 proc[0].configure(proc_cfg);
                 proc[1].configure(proc_cfg);
+                smoothing = smoothing_flags(proc_cfg);
                 passthrough.set_settings(TwoHandPinchSettings::from(proc_cfg));
                 int64_t ho = static_cast<int64_t>(proc_cfg.get_double("head_time_offset_ms", 0) * 1e6);
                 if (ho != head_off_ns) {
@@ -377,28 +443,44 @@ int main(int argc, char** argv) {
                     log("head poses now matched %+.0f ms from the camera stamps (head_time_offset_ms)", ho * 1e-6);
                 }
             }
+            bool have_set;
             {
                 std::unique_lock<std::mutex> lk(box.m);
-                box.cv.wait_for(lk, std::chrono::milliseconds(200), [&] { return box.fresh || g_stop.load(); });
-                if (!box.fresh) continue;
-                set.swap(box.set);
-                set_roles = box.roles;
-                box.fresh = false;
-            }
-            if (!backend_ready) {
-                // The backend learns each camera's image size from the first set, so wait (up to 3 s) for a set
-                // from every camera: starting on a partial set left the missing cameras unused for the session.
-                if (set.size() < set_roles.size()) {
-                    if (first_partial == Clock::time_point{}) first_partial = Clock::now();
-                    if (Clock::now() - first_partial < std::chrono::seconds(3)) continue;
-                    log("not every camera is sending frames yet; starting with the %zu that are", set.size());
+                box.cv.wait_for(lk, std::chrono::milliseconds(50), [&] { return box.fresh || g_stop.load(); });
+                have_set = box.fresh;
+                if (have_set) {
+                    set.swap(box.set);
+                    if (!backend_ready) set_roles = box.roles;
+                    box.fresh = false;
                 }
+            }
+            if (g_stop) break;
+            bool active = suppress_in_room_view && room_view_log.poll();
+            if (active != room_view) {
+                room_view = active;
+                log("Room View %s", room_view ? "on: hand input to games suspended" : "off: release gestures to resume hand input");
+                if (room_view) {
+                    // Stop using the last hand packet even when a camera mode change temporarily stops all frames.
+                    int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+                    auto release = make_packet({}, {}, seq++, now);
+                    release.flags = wire::kRoomView | (streaming_seen ? uint32_t(wire::kPcStreaming) : 0u);
+                    for (int k = 0; k < 2; ++k) {
+                        if (held_seen & (1 << k)) release.hands[k].flags |= wire::kControllerHeld;
+                        if (pc_ctl_seen & (1 << k)) release.hands[k].flags |= wire::kPcHasController;
+                    }
+                    out.send(release);
+                }
+            }
+            if (!have_set) continue;
+            if (!backend_ready) {
                 CameraRig r;
                 for (auto& name : set_roles) {
                     CameraCalibration c;
                     c.name = name;
                     if (const FrameCamera* fc = calib.find(name)) {
                         c.calibrated = true;
+                        c.width = fc->width;
+                        c.height = fc->height;
                         c.kb4 = fc->kb4;
                         c.head_from_camera = fc->head_from_camera;
                     }
@@ -407,15 +489,22 @@ int main(int argc, char** argv) {
                 for (auto& img : set)
                     if (img->camera < static_cast<int>(r.cameras.size())) {
                         CameraCalibration& c = r.cameras[img->camera];
-                        c.width = img->width;
-                        c.height = img->height;
-                        const FrameCamera* fc = calib.find(c.name);
-                        if (fc && (fc->width != img->width || fc->height != img->height)) {
+                        if (c.calibrated && (c.width != img->width || c.height != img->height)) {
                             log("%s: calibration is for %dx%d but frames are %dx%d; not using it", c.name.c_str(),
-                                fc->width, fc->height, img->width, img->height);
+                                c.width, c.height, img->width, img->height);
                             c.calibrated = false;
                         }
+                        c.width = img->width;
+                        c.height = img->height;
                     }
+                // Factory dimensions let calibrated cameras join later. Wait briefly only for unknown dimensions.
+                bool unknown_size = false;
+                for (const auto& c : r.cameras) unknown_size |= c.width <= 0 || c.height <= 0;
+                if (unknown_size) {
+                    if (first_partial == Clock::time_point{}) first_partial = Clock::now();
+                    if (Clock::now() - first_partial < std::chrono::seconds(3)) continue;
+                    log("not every camera has a known image size; starting with %zu sending frames", set.size());
+                }
                 std::string e;
                 Config bcfg = cfg;
                 if (fell_back_from_meta) bcfg.set("umetrack_model", "int8");
@@ -439,6 +528,7 @@ int main(int argc, char** argv) {
                     resolve_backend(backend_choice, bcfg, unused);
                     e.clear();
                     started = backend->init(r, bcfg, e);
+                    cfg.note_requested(bcfg);
                 }
                 if (!started) {
                     log("backend %s failed to start: %s", backend->name().c_str(), e.c_str());
@@ -461,31 +551,21 @@ int main(int argc, char** argv) {
                                   cfg.get_int("record_det_every", 3), rm) || !rm.empty())
                     log("%s", rm.c_str());
             }
-            BackendInput in;
-            if (processed % 30 == 0) {
-                std::string lv;
-                for (auto& img : set) {
-                    uint64_t sum = 0, n = 0;
-                    for (size_t i = 0; i < img->pixels.size(); i += 61) { sum += img->pixels[i]; ++n; }
-                    char b[64];
-                    std::snprintf(b, sizeof(b), " %s=%.0f",
-                                  img->camera < static_cast<int>(set_roles.size()) ? set_roles[img->camera].c_str() : "?",
-                                  n ? double(sum) / n : 0.0);
-                    lv += b;
+            in.frames.reserve(set.size());
+            for (const auto& img : set) {
+                if (img->camera >= static_cast<int>(rig_used.cameras.size())) continue;
+                const auto& c = rig_used.cameras[img->camera];
+                if (c.calibrated && (img->width != c.width || img->height != c.height)) {
+                    if (mismatched_cameras.insert(img->camera).second)
+                        log("%s: ignoring %dx%d frames because calibration is for %dx%d", c.name.c_str(),
+                            img->width, img->height, c.width, c.height);
+                    continue;
                 }
-                std::lock_guard<std::mutex> lk(box.m);
-                box.last_levels = lv;
+                in.frames.push_back({img->camera, img->timestamp_ns, img->width, img->height,
+                                     img->width, img->pixels.data(), img});
             }
-            for (auto& img : set) {
-                CameraFrame f;
-                f.camera_index = img->camera;
-                f.timestamp_ns = img->timestamp_ns;
-                f.width = img->width;
-                f.height = img->height;
-                f.stride = img->width;
-                f.data = img->pixels.data();
-                in.frames.push_back(f);
-            }
+            set.clear();  // valid inputs now own their own references to the pooled images
+            if (in.frames.empty()) continue;
             // A hand holding a controller isn't tracked or searched for (pause_when_controllers_active): saves the
             // tracking runs, and no half-tracked hand shows up around the controller.
             {
@@ -497,9 +577,13 @@ int main(int argc, char** argv) {
             for (int k = 0; k < 2; ++k)
                 if ((in.paused & (1 << k)) && head_feed.controller_pos(k, in.controller[k]))
                     in.controller_valid |= static_cast<uint8_t>(1 << k);
-            if (!in.frames.empty()) {
-                in.head_valid = head_feed.at(in.frames[0].timestamp_ns + head_off_ns, in.head);
-                ++(in.head_valid ? head_hits : head_misses);
+            in.head = {};
+            const auto head_source = head_feed.at(in.frames[0].timestamp_ns + head_off_ns, in.head);
+            const bool capture_head_valid = head_source != HeadPoseSource::Missing;
+            in.head_valid = capture_head_valid;
+            ++(capture_head_valid ? head_hits : head_misses);
+            if (head_source == HeadPoseSource::Pc) ++head_pc_hits;
+            {
                 // A missed head pose now and then (a late pose, a timing hiccup) keeps the last one for up to 300 ms
                 // instead of switching to head-relative tracking, which drops and re-finds both hands.
                 auto hnow = Clock::now();
@@ -513,30 +597,35 @@ int main(int argc, char** argv) {
                 }
             }
             auto t0 = Clock::now();
-            if (!in.frames.empty()) {  // camera exposure -> this set reached the tracker (both CLOCK_MONOTONIC)
-                int64_t a = std::chrono::duration_cast<std::chrono::microseconds>(
-                                std::chrono::steady_clock::now().time_since_epoch()).count() - in.frames[0].timestamp_ns / 1000;
-                if (a > 0 && a < 2'000'000) arrive_us_total += a;
-            }
+            const int64_t ts = in.frames[0].timestamp_ns;
+            const double exposure_to_backend_ms = (std::chrono::duration_cast<std::chrono::nanoseconds>(
+                t0.time_since_epoch()).count() - ts) * 1e-6;
             cpu_watch.start();
             BackendOutput o = backend->process(in);
+            const auto backend_end = Clock::now();
             for (int k = 0; k < 2; ++k)
                 if (in.paused & (1 << k)) o.hands[k].tracked = false;  // every backend, even ones that ignore it
+            for (int k = 0; k < 2; ++k) {
+                const auto& hand = o.hands[k];
+                if (!hand.tracked) last_hand_measurement[k].store(0, std::memory_order_relaxed);
+                else if (!hand.predicted && !hand.pose_only)
+                    last_hand_measurement[k].store(backend_end.time_since_epoch().count(), std::memory_order_relaxed);
+            }
             {
                 std::lock_guard<std::mutex> pl(pace_m);
                 cpu_watch.end();
             }
             if (det_rec.active() && det_rec.add(rig_used, in, o))
                 log("hand detector check: recorded %d frame sets; copy the folder to the PC", det_rec.sets_written());
-            int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count();
-            backend_us_total += us;
-            if (us > backend_us_max) backend_us_max = us;
+            in.frames.clear();  // async detector work retained its own references
+            const double backend_ms = std::chrono::duration<double, std::milli>(backend_end - t0).count();
             const Pose head{};  // joints are head-relative
-            int64_t ts = in.frames.empty() ? 0 : in.frames[0].timestamp_ns;
             // Place the hands in the room here, with the head pose at the moment of capture, so no driver has to match
             // a head pose to the hand data later (over Steam Link that matching wobbles on head turns).
             auto to_room = [&](wire::Packet& pk) {
-                if (!(in.head_valid && room_space_out)) return;
+                // A held pose can keep the backend's room reference stable, but the driver should use its own
+                // capture-time pose for these head-relative hands when the headset has moved since that pose.
+                if (!(capture_head_valid && room_space_out)) return;
                 auto place = [&](wire::Pose& w) {
                     Pose q{{w.px, w.py, w.pz}, {w.qw, w.qx, w.qy, w.qz}};
                     q = in.head * q;
@@ -551,6 +640,9 @@ int main(int argc, char** argv) {
                 pk.flags |= wire::kRoomSpace;
             };
             for (auto& pr : proc) pr.set_room_head(in.head_valid, in.head);
+            const auto observed = [&](int k) {
+                return o.hands[k].tracked && !o.hands[k].predicted && !o.hands[k].pose_only;
+            };
             if (in.head_valid && ts) {
                 bool turning = false;
                 if (timing_prev_ts && ts > timing_prev_ts && ts - timing_prev_ts < 100'000'000) {
@@ -560,15 +652,17 @@ int main(int argc, char** argv) {
                     turning = deg / ((ts - timing_prev_ts) * 1e-9) > 40.0f;  // turning faster than 40 deg/s
                 }
                 Pose hd[kTimingN];
-                bool all = true;
+                // These extra history reads only feed the head-turn diagnostic.
+                // The capture-time pose used for tracking was matched above.
+                bool all = turning && (observed(0) || observed(1));
                 for (int i = 0; i < kTimingN && all; ++i)
-                    all = head_feed.at(ts + head_off_ns + (i - kTimingN / 2) * kTimingStep, hd[i]);
+                    all = head_feed.at(ts + head_off_ns + (i - kTimingN / 2) * kTimingStep, hd[i]) != HeadPoseSource::Missing;
                 bool counted = false;
                 for (int k = 0; k < 2; ++k) {
-                    bool ok = all && o.hands[k].tracked;
+                    bool ok = all && observed(k);
                     for (int i = 0; ok && i < kTimingN; ++i) {
                         Vec3 w = transform(hd[i], o.hands[k].pos(Joint::Wrist));
-                        if (turning && timing_prev_ok[k]) {
+                        if (timing_prev_ok[k]) {
                             Vec3 dv = w - timing_prev[k][i];
                             timing_sum[i] += dot(dv, dv);
                             counted = true;
@@ -580,6 +674,9 @@ int main(int argc, char** argv) {
                 if (counted) ++timing_frames;
                 timing_prev_head = in.head;
                 timing_prev_ts = ts;
+            } else {
+                timing_prev_ts = 0;
+                timing_prev_ok[0] = timing_prev_ok[1] = false;
             }
             if (Clock::now() - last_timing_log > std::chrono::seconds(10)) {
                 last_timing_log = Clock::now();
@@ -601,9 +698,13 @@ int main(int argc, char** argv) {
                 timing_frames = 0;
                 for (double& v : timing_sum) v = 0;
             }
-            proc[0].block_dashboard(passthrough.engaged());  // decided on the last frame: within the 150 ms window,
-            proc[1].block_dashboard(passthrough.engaged());  // well before the dashboard's 250 ms hold
-            wire::Packet p = make_packet(proc[0].process(o.hands[0], head), proc[1].process(o.hands[1], head), seq++, ts);
+            const bool reserve = passthrough.blocks_dashboard() || ts < passthrough_until;
+            proc[0].block_dashboard(reserve);
+            proc[1].block_dashboard(reserve);
+            const HandFrame measured[2] = {proc[0].process(o.hands[0], head), proc[1].process(o.hands[1], head)};
+            wire::Packet p = make_packet(measured[0], measured[1], seq++, ts);
+            p.flags |= smoothing;
+            if (room_view) p.flags |= wire::kRoomView;
             {
                 auto pinching = [&](int k) { return p.hands[k].tracked && proc[k].palm_pinch(); };
                 auto wrist = [&](int k) {
@@ -613,6 +714,15 @@ int main(int argc, char** argv) {
                 if (passthrough.update(ts, pinching(0), wrist(0), pinching(1), wrist(1))) {
                     passthrough_until = ts + 200'000'000;
                     log("passthrough gesture (both hands' open-palm pinches together)");
+                }
+                // With zero dashboard delay both pinches can fire on this very frame. Give a
+                // recognized two-hand chord priority before either system pulse reaches SteamVR.
+                if (passthrough.blocks_dashboard() || ts < passthrough_until) {
+                    for (int k = 0; k < 2; ++k) {
+                        proc[k].block_dashboard(true);
+                        p.hands[k].buttons &= ~wire::kSystem;
+                        p.hands[k].flags &= ~(wire::kRecenter | wire::kRecenterRelease);
+                    }
                 }
                 if (ts < passthrough_until) p.hands[1].buttons |= wire::kPassthrough;
             }
@@ -643,17 +753,21 @@ int main(int argc, char** argv) {
                 for (int k = 0; k < 2; ++k)
                     if (pc_ctl & (1 << k)) p.hands[k].flags |= wire::kPcHasController;
             }
-            out.send(p);
-            // Look-ahead (Meta's motion model, umetrack_emm_lookahead): the same packet one camera frame later, built
-            // on copies of the hand processors so the real frame's state (pinch, aim pin, dashboard) is untouched.
-            // Buttons and gestures stay the real frame's.
+            const uint8_t measured_sides = (observed(0) ? 1 : 0) | (observed(1) ? 2 : 0);
+            out.send(p, measured_sides);
+            const auto sent = Clock::now();
+            const double exposure_to_send_ms = (std::chrono::duration_cast<std::chrono::nanoseconds>(
+                sent.time_since_epoch()).count() - ts) * 1e-6;
+            // A look-ahead only previews the pose and pointer. Buttons and gestures stay the measured frame's.
             if (o.has_ahead[0] || o.has_ahead[1]) {
-                HandProcessor a0 = proc[0], a1 = proc[1];
                 int64_t ats = 0;
-                for (int k = 0; k < 2; ++k)
-                    if (o.has_ahead[k]) ats = std::max(ats, o.ahead[k].timestamp_ns);
-                wire::Packet pa = make_packet(a0.process(o.has_ahead[0] ? o.ahead[0] : o.hands[0], head),
-                                              a1.process(o.has_ahead[1] ? o.ahead[1] : o.hands[1], head), p.sequence, ats);
+                HandFrame projected[2];
+                for (int k = 0; k < 2; ++k) {
+                    if (!o.has_ahead[k] || !p.hands[k].tracked) continue;
+                    ats = std::max(ats, o.ahead[k].timestamp_ns);
+                    projected[k] = proc[k].look_ahead(o.ahead[k], head, measured[k].aim);
+                }
+                wire::Packet pa = make_packet(projected[0], projected[1], p.sequence, ats);
                 to_room(pa);
                 for (int k = 0; k < 2; ++k) {
                     wire::Hand& h = pa.hands[k];
@@ -666,20 +780,23 @@ int main(int argc, char** argv) {
                     std::copy(std::begin(r.pinch), std::end(r.pinch), std::begin(h.pinch));
                 }
                 pa.flags = p.flags | wire::kAhead;
-                out.send(pa);
+                if (ats) out.send(pa);
             }
             ++processed;
             {
-                auto sent = Clock::now();
-                if (last_send != Clock::time_point{}) {
-                    double gap = std::chrono::duration<double, std::milli>(sent - last_send).count();
-                    {
-                        std::lock_guard<std::mutex> pl(pace_m);
+                const double gap = last_send != Clock::time_point{} ?
+                    std::chrono::duration<double, std::milli>(sent - last_send).count() : 0;
+                {
+                    std::lock_guard<std::mutex> pl(pace_m);
+                    if (gap > 0) {
                         pace_send.add(gap);
                         if (last_capture_ns) pace_capture.add((ts - last_capture_ns) * 1e-6);
                     }
-                    if (gap > 200) log("dropout watch: no hand packets sent for %.0f ms (tracker busy or no camera sets)", gap);
+                    backend_tail.add(backend_ms);
+                    if (ts > 0 && exposure_to_backend_ms < 2000) arrival_tail.add(exposure_to_backend_ms);
+                    if (ts > 0 && exposure_to_send_ms < 2000) packet_tail.add(exposure_to_send_ms);
                 }
+                if (gap > 200) log("dropout watch: no hand packets sent for %.0f ms (tracker busy or no camera sets)", gap);
                 last_capture_ns = ts;
                 last_send = sent;
                 for (int k = 0; k < 2; ++k) {
@@ -707,15 +824,6 @@ int main(int argc, char** argv) {
                 }
                 log("gestures: %s", g.c_str());
             }
-            if (ts > 0) {  // camera exposure -> packet sent (both CLOCK_MONOTONIC)
-                int64_t lat = std::chrono::duration_cast<std::chrono::microseconds>(
-                                  std::chrono::steady_clock::now().time_since_epoch()).count() - ts / 1000;
-                if (lat > 0 && lat < 2'000'000) {
-                    latency_us_total += lat;
-                    if (lat > latency_us_max) latency_us_max = lat;
-                }
-            }
-            set.clear();  // release the images back to the pool
         }
     });
 
@@ -775,7 +883,7 @@ int main(int argc, char** argv) {
     std::map<int, CamCount> cam_counts;
     float sum_last = 0;
     auto last_timing_check = Clock::now();
-    uint64_t tc_full = 0, tc_partial = 0;
+    uint64_t tc_full = 0, tc_expired = 0, camera_generation = 0;
     int timing_bad = 0, head_resumes_seen = 0;  // rig index -> last frame
     uint64_t token = 0, frames = 0, scene = 0, dark = 0;
     auto start = Clock::now(), last_stats = start, last_reload = start;
@@ -795,7 +903,28 @@ int main(int argc, char** argv) {
     int fast_cap = cfg.get_int("fast_hands_max_rate", 0);
     int64_t last_emit_ts = 0;
     uint64_t capped = 0;
-    auto emit = [&](const FrameSet& s) {
+    const std::string fast_choice = (std::filesystem::path(config_path).parent_path() / "fast_hands").string();
+    const std::string modeswitch = "/run/user/" + std::to_string(getuid()) + "/fht-camtap.ctl";
+    const bool camera_rate_available = backend_name != "synthetic" && backend_name != "null";
+    AutoCameraRate auto_rate;
+    PlaytimeProfile power_profile;
+    bool playtime = false;
+    Clock::time_point next_auto_poll{}, next_auto_command{};
+    ino_t modeswitch_inode = 0;
+    bool auto_rate_on = false, auto_rate_error = false;
+    auto reset_camera_timing = [&] {
+        classifier.reset();
+        builder.reset_pending();
+        pending.clear();
+        last_seen.clear();
+        cam_recent.clear();
+        last_emit_ts = 0;
+        std::lock_guard<std::mutex> lk(box.m);
+        box.set.clear();
+        box.fresh = false;
+    };
+    std::vector<ImagePtr> imgs;
+    const std::function<void(const FrameSet&)> emit = [&](const FrameSet& s) {
         // Let every camera show up before the first set, so the backend starts with the whole rig. Disarmed: drop it.
         bool drop = !armed || Clock::now() - first_frame < std::chrono::milliseconds(500);
         if (!drop && fast_cap > 0 && !s.members.empty() && classifier.steady(s.members.front().camera)) {
@@ -811,21 +940,24 @@ int main(int argc, char** argv) {
             return;
         }
         last_emit_ts = s.timestamp_ns;
-        std::vector<ImagePtr> imgs;
+        imgs.reserve(s.members.size());
         for (auto& m : s.members) {
             auto it = pending.find(m.token);
             if (it != pending.end()) {
-                imgs.push_back(it->second);
+                imgs.push_back(std::move(it->second));
                 pending.erase(it);
             }
         }
         if (imgs.empty()) return;
-        std::lock_guard<std::mutex> lk(box.m);
-        if (box.fresh) ++box.replaced;
-        box.set.swap(imgs);
-        box.roles = roles;
-        box.fresh = true;
+        {
+            std::lock_guard<std::mutex> lk(box.m);
+            if (box.fresh) ++box.replaced;
+            box.set.swap(imgs);
+            if (!backend_ready) box.roles = roles;
+            box.fresh = true;
+        }
         box.cv.notify_one();
+        imgs.clear();  // return any replaced set to the pool off the mailbox lock
     };
 
     while (!g_stop) {
@@ -920,7 +1052,8 @@ int main(int argc, char** argv) {
                 return;
             }
             ++scene;
-            last_seen[cam] = Clock::now();
+            const auto arrived = Clock::now();
+            last_seen[cam] = arrived;
             // Copy now: XRService reuses the buffer as soon as it re-queues it.
             ImagePtr img = pool.take();
             img->camera = cam;
@@ -928,17 +1061,27 @@ int main(int argc, char** argv) {
             img->width = t.width;
             img->height = t.height;
             img->pixels.resize(static_cast<size_t>(t.width) * t.height);
-            for (int y = 0; y < t.height; ++y)
-                std::memcpy(&img->pixels[static_cast<size_t>(y) * t.width], t.luma + static_cast<size_t>(y) * t.stride, t.width);
+            if (t.stride == t.width) {
+                std::memcpy(img->pixels.data(), t.luma, img->pixels.size());
+            } else {
+                for (int y = 0; y < t.height; ++y)
+                    std::memcpy(img->pixels.data() + static_cast<size_t>(y) * t.width,
+                                t.luma + static_cast<size_t>(y) * t.stride, t.width);
+            }
             uint64_t tok = ++token;
-            pending[tok] = img;
+            pending.emplace(tok, std::move(img));
             int active = 0;
-            for (auto& [c, when] : last_seen) active += Clock::now() - when < std::chrono::seconds(1);
+            for (auto& [c, when] : last_seen) active += arrived - when < std::chrono::seconds(1);
             builder.set_expected(active > 0 ? active : 1);
             builder.add(SetMember{cam, t.timestamp_ns, tok}, emit);
             // Drop anything the builder will never emit (shouldn't happen; bounds memory if it does).
             while (pending.size() > 32) pending.erase(pending.begin());
         });
+        if (auto generation = source.connection_generation(); generation != camera_generation) {
+            camera_generation = generation;
+            reset_camera_timing();
+            first_frame = {};
+        }
 
         if (source.connected() != was_connected) {
             was_connected = source.connected();
@@ -950,6 +1093,51 @@ int main(int argc, char** argv) {
             }
         }
         auto now = Clock::now();
+        if (camera_rate_available && now >= next_auto_poll) {
+            next_auto_poll = now + std::chrono::milliseconds(50);
+            const bool selected = auto_camera_rate_selected(fast_choice);
+            if (auto_rate_on != selected) {
+                auto_rate = {};
+                auto_rate_on = selected;
+                auto_rate_error = false;
+                next_auto_command = {};
+                log("Fast hands Auto %s", selected ? "enabled" : "disabled");
+            }
+            if (selected) {
+                if (const bool current = power_profile.poll(now); current != playtime) {
+                    playtime = current;
+                    next_auto_command = {};
+                    log("Fast hands Auto: %s", playtime ? "Playtime profile, keeping cameras at the normal rate"
+                                                       : "left Playtime profile");
+                }
+                struct stat st {};
+                const ino_t inode = lstat(modeswitch.c_str(), &st) == 0 && S_ISFIFO(st.st_mode) ? st.st_ino : 0;
+                if (modeswitch_inode != inode) {
+                    auto_rate = {};
+                    modeswitch_inode = inode;
+                    next_auto_command = {};
+                }
+                auto fresh = [&](int side) {
+                    const auto stamp = last_hand_measurement[side].load(std::memory_order_relaxed);
+                    return stamp && now - Clock::time_point(Clock::duration(stamp)) < std::chrono::milliseconds(150);
+                };
+                const bool running = armed && was_connected;
+                const bool left = running && fresh(0);
+                const bool right = running && fresh(1);
+                const auto want = auto_rate.update(now, left && right, left || right, playtime);
+                if (want != AutoCameraRate::Rate::Unknown && now >= next_auto_command) {
+                    if (request_auto_camera_rate(fast_choice, modeswitch, want)) {
+                        auto_rate.applied(now, want);
+                        auto_rate_error = false;
+                        log("Fast hands Auto requested %s", want == AutoCameraRate::Rate::Sixty ? "60 Hz" : "Off");
+                    } else if (!auto_rate_error) {
+                        auto_rate_error = true;
+                        log("Fast hands Auto waiting for live camera switching");
+                    }
+                    next_auto_command = now + std::chrono::seconds(1);
+                }
+            }
+        }
         if (now - last_reload > std::chrono::seconds(1)) {
             last_reload = now;
             if (uint32_t pc = head_feed.pc_address(); pc && pc != out.last_found) out.configure(cfg, pc);
@@ -1001,21 +1189,21 @@ int main(int argc, char** argv) {
             int r = head_feed.resumes();
             if (r != head_resumes_seen) {
                 head_resumes_seen = r;
-                classifier.reset();
+                reset_camera_timing();
                 source.reset_alignment();
                 timing_bad = 0;
                 log("head poses are back after a pause (headset woke up?); resetting camera timing and scene/dark sorting");
             }
         }
         if (now - last_timing_check > std::chrono::milliseconds(500)) {
-            uint64_t df = builder.full_sets() - tc_full, dp = builder.partial_sets() - tc_partial;
+            uint64_t df = builder.full_sets() - tc_full, dp = builder.expired_sets() - tc_expired;
             tc_full = builder.full_sets();
-            tc_partial = builder.partial_sets();
+            tc_expired = builder.expired_sets();
             last_timing_check = now;
             timing_bad = (dp > 3 && dp > df) ? timing_bad + 1 : 0;  // ~15 sets per 0.5 s when healthy
             if (timing_bad >= 2) {
                 timing_bad = 0;
-                classifier.reset();
+                reset_camera_timing();
                 source.reset_alignment();
                 log("camera frames have stopped lining up into sets; resetting camera timing and scene/dark sorting");
             }
@@ -1048,22 +1236,31 @@ int main(int argc, char** argv) {
             }
             double secs = std::chrono::duration<double>(now - last_stats).count();
             uint64_t n = processed.exchange(0);
-            int64_t tot = backend_us_total.exchange(0), mx = backend_us_max.exchange(0);
+            LatencyWindow arrival, backend_latency, packet;
+            {
+                std::lock_guard<std::mutex> pl(pace_m);
+                arrival = std::exchange(arrival_tail, {});
+                backend_latency = std::exchange(backend_tail, {});
+                packet = std::exchange(packet_tail, {});
+            }
             uint64_t replaced;
-            std::string levels;
             {
                 std::lock_guard<std::mutex> lk(box.m);
                 replaced = box.replaced;
                 box.replaced = 0;
-                levels = box.last_levels;
             }
             log("%.0f frames/s in (%.0f scene, %.0f dark), %.1f sets/s tracked, backend %.1f ms avg / %.1f max, "
                 "%llu sets skipped (busy)%s, sets full/partial %llu/%llu, %zu image buffers",
-                frames / secs, scene / secs, dark / secs, n / secs, n ? tot / 1000.0 / n : 0.0, mx / 1000.0,
+                frames / secs, scene / secs, dark / secs, n / secs, backend_latency.mean(), backend_latency.max(),
                 static_cast<unsigned long long>(replaced),
                 capped ? (", " + std::to_string(capped) + " left out (fast_hands_max_rate " + std::to_string(fast_cap) + ")").c_str() : "",
                 static_cast<unsigned long long>(builder.full_sets()),
                 static_cast<unsigned long long>(builder.partial_sets()), pool.size());
+            if (packet.count())
+                log("latency: camera exposure -> hand packet sent %.1f ms avg / %.1f ms p95 / %.1f ms max; "
+                    "exposure to backend %.1f ms p95, backend %.1f ms p95 (%u packets)",
+                    packet.mean(), packet.p95(), packet.max(), arrival.p95(), backend_latency.p95(),
+                    static_cast<unsigned>(packet.count()));
             capped = 0;
             {
                 static uint64_t last_full = 0, last_partial = 0;
@@ -1075,12 +1272,6 @@ int main(int argc, char** argv) {
                         "is running on fewer cameras than it should", static_cast<unsigned long long>(dp),
                         static_cast<unsigned long long>(df));
             }
-            if (!levels.empty()) log("brightness:%s", levels.c_str());
-            int64_t lt = latency_us_total.exchange(0), lm = latency_us_max.exchange(0), la = arrive_us_total.exchange(0);
-            if (n)
-                log("latency: camera exposure -> hand packet sent %.0f ms avg / %.0f ms max (frames reach the tracker "
-                    "%.0f ms after exposure; the rest is tracking)",
-                    lt / 1000.0 / n, lm / 1000.0, la / 1000.0 / n);
             {
                 static int realigns_seen = 0;
                 std::string ck = source.clock_report();
@@ -1100,9 +1291,10 @@ int main(int argc, char** argv) {
             }
             {
                 uint64_t hits = head_hits.exchange(0), misses = head_misses.exchange(0), got = head_feed.take_count(),
-                         held = head_held.exchange(0);
-                std::string clk = got ? " (" + head_feed.clock_note() + ")" : "";
-                if (held) clk += "; " + std::to_string(held) + " frames used the last pose";
+                         held = head_held.exchange(0), pc = head_pc_hits.exchange(0);
+                std::string clk;
+                if (pc) clk = "; " + std::to_string(pc) + " matches from PC (" + head_feed.clock_note() + ")";
+                if (held) clk += "; " + std::to_string(held) + " frames used the last pose internally";
                 log("head poses from SteamVR: %.0f/s%s; %s", got / secs, clk.c_str(),
                     got == 0 ? "none arriving (is the updated fht driver loaded? restart SteamVR): tracking relative to the headset" :
                     hits + misses == 0 ? "no frames" :
@@ -1122,6 +1314,7 @@ int main(int argc, char** argv) {
 
     box.cv.notify_all();
     worker.join();
+    if (auto_rate_on) request_auto_camera_rate(fast_choice, modeswitch, AutoCameraRate::Rate::Normal);
     clear_active_model();
     log("stopped");
     return 0;

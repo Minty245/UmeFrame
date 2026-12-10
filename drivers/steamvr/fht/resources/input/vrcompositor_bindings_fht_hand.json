@@ -22,7 +22,7 @@
       ],
       "sources": [
         {
-          "path": "/user/hand/left/input/index_pinch",
+          "path": "/user/hand/left/input/ui_primary",
           "mode": "button",
           "inputs": {
             "click": {
@@ -31,7 +31,7 @@
           }
         },
         {
-          "path": "/user/hand/right/input/index_pinch",
+          "path": "/user/hand/right/input/ui_primary",
           "mode": "button",
           "inputs": {
             "click": {
@@ -40,7 +40,7 @@
           }
         },
         {
-          "path": "/user/hand/left/input/pinky_pinch",
+          "path": "/user/hand/left/input/ui_secondary",
           "mode": "button",
           "inputs": {
             "click": {
@@ -49,7 +49,7 @@
           }
         },
         {
-          "path": "/user/hand/right/input/pinky_pinch",
+          "path": "/user/hand/right/input/ui_secondary",
           "mode": "button",
           "inputs": {
             "click": {
@@ -62,7 +62,7 @@
     "/actions/lasermouse_secondary": {
       "sources": [
         {
-          "path": "/user/hand/left/input/index_pinch",
+          "path": "/user/hand/left/input/ui_primary",
           "mode": "button",
           "inputs": {
             "click": {
@@ -71,7 +71,7 @@
           }
         },
         {
-          "path": "/user/hand/right/input/index_pinch",
+          "path": "/user/hand/right/input/ui_primary",
           "mode": "button",
           "inputs": {
             "click": {
@@ -84,7 +84,7 @@
     "/actions/system": {
       "sources": [
         {
-          "path": "/user/hand/left/input/system",
+          "path": "/user/hand/left/input/dashboard_menu",
           "mode": "button",
           "inputs": {
             "click": {
@@ -96,7 +96,7 @@
           }
         },
         {
-          "path": "/user/hand/right/input/system",
+          "path": "/user/hand/right/input/dashboard_menu",
           "mode": "button",
           "inputs": {
             "click": {
@@ -127,10 +127,40 @@
         }
       ]
     },
+    "/actions/quickrecenter": {
+      "sources": [
+        {
+          "path": "/user/hand/left/input/system",
+          "mode": "button",
+          "parameters": {
+            "long_press_delay": 2.0,
+            "long_press_expiry": 4.0
+          },
+          "inputs": {
+            "long": {
+              "output": "/actions/quickrecenter/in/Recenter"
+            }
+          }
+        },
+        {
+          "path": "/user/hand/right/input/system",
+          "mode": "button",
+          "parameters": {
+            "long_press_delay": 2.0,
+            "long_press_expiry": 4.0
+          },
+          "inputs": {
+            "long": {
+              "output": "/actions/quickrecenter/in/Recenter"
+            }
+          }
+        }
+      ]
+    },
     "/actions/scroll_discrete": {
       "sources": [
         {
-          "path": "/user/hand/left/input/swipe",
+          "path": "/user/hand/left/input/ui_scroll",
           "mode": "scroll",
           "inputs": {
             "scroll": {
@@ -139,7 +169,7 @@
           }
         },
         {
-          "path": "/user/hand/right/input/swipe",
+          "path": "/user/hand/right/input/ui_scroll",
           "mode": "scroll",
           "inputs": {
             "scroll": {
@@ -152,7 +182,7 @@
     "/actions/scroll_smooth": {
       "sources": [
         {
-          "path": "/user/hand/left/input/swipe",
+          "path": "/user/hand/left/input/ui_scroll",
           "mode": "scroll",
           "inputs": {
             "scroll": {
@@ -164,7 +194,7 @@
           }
         },
         {
-          "path": "/user/hand/right/input/swipe",
+          "path": "/user/hand/right/input/ui_scroll",
           "mode": "scroll",
           "inputs": {
             "scroll": {
@@ -180,7 +210,7 @@
     "/actions/dualanalog": {
       "sources": [
         {
-          "path": "/user/hand/left/input/swipe",
+          "path": "/user/hand/left/input/ui_scroll",
           "mode": "joystick",
           "inputs": {
             "position": {
@@ -195,7 +225,7 @@
           }
         },
         {
-          "path": "/user/hand/right/input/swipe",
+          "path": "/user/hand/right/input/ui_scroll",
           "mode": "joystick",
           "inputs": {
             "position": {

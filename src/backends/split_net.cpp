@@ -1,6 +1,7 @@
 #include "backends/split_net.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <future>
 #include <mutex>
@@ -58,7 +59,7 @@ bool Backbone::load(const std::string& files, Precision precision, int threads, 
     return true;
 }
 
-bool Backbone::run(const float* crops, int n, int h, int w, Tensor& features, std::string& error) {
+bool Backbone::run(const float* crops, int n, int h, int w, Tensor& features, std::string& error, const bool* active) {
     const size_t px = static_cast<size_t>(h) * w;
     std::vector<ncnn::Mat> out(static_cast<size_t>(n));
     auto infer = [&](const float* crop, ncnn::Mat& result) {
@@ -67,25 +68,30 @@ bool Backbone::run(const float* crops, int n, int h, int w, Tensor& features, st
         ncnn::Extractor ex = impl_->net.create_extractor();
         return ex.input(impl_->in, in) == 0 && ex.extract(impl_->out, result) == 0;
     };
-    // All-black crops take the remembered result; the rest run in `threads` groups side by side, this thread taking
-    // the first group.
     std::vector<int> todo;
-    bool black_needed = false;
-    {
-        std::lock_guard<std::mutex> lk(impl_->black_m);
-        bool have_black = !impl_->black.empty() && impl_->black_h == h && impl_->black_w == w;
-        for (int k = 0; k < n; ++k) {
-            const float* c = crops + k * px;
-            if (std::all_of(c, c + px, [](float v) { return v == 0.0f; })) {
-                if (have_black) {
-                    out[k] = impl_->black;
-                    continue;
-                }
-                black_needed = true;
-            }
+    todo.reserve(n);
+    ncnn::Mat black;
+    for (int k = 0; k < n; ++k) {
+        if (!active || active[k]) {
             todo.push_back(k);
+            continue;
         }
+        if (black.empty()) {
+            std::lock_guard<std::mutex> lk(impl_->black_m);
+            if (impl_->black.empty() || impl_->black_h != h || impl_->black_w != w) {
+                if (!infer(crops + k * px, black)) {
+                    error = "backbone failed on an empty detector slot";
+                    return false;
+                }
+                impl_->black = black;
+                impl_->black_h = h;
+                impl_->black_w = w;
+            }
+            black = impl_->black;
+        }
+        out[k] = black;
     }
+    // Run the active crops side by side, using this thread for the first group.
     const int m = static_cast<int>(todo.size());
     const int groups = std::max(1, std::min(impl_->threads, m));
     auto group = [&](int g) {
@@ -100,17 +106,6 @@ bool Backbone::run(const float* crops, int n, int h, int w, Tensor& features, st
     if (!ok || out.empty() || out[0].dims != 3) {
         error = "backbone failed";
         return false;
-    }
-    if (black_needed) {
-        for (int k : todo) {
-            const float* c = crops + k * px;
-            if (!std::all_of(c, c + px, [](float v) { return v == 0.0f; })) continue;
-            std::lock_guard<std::mutex> lk(impl_->black_m);
-            impl_->black = out[k].clone();
-            impl_->black_h = h;
-            impl_->black_w = w;
-            break;
-        }
     }
     const int c = out[0].c, oh = out[0].h, ow = out[0].w;
     features.shape = {n, c, oh, ow};
@@ -131,7 +126,7 @@ bool Backbone::load(const std::string&, Precision, int, std::string& error) {
     error = "this build has no ncnn (frame_install.sh builds it: installer/build_ncnn.sh)";
     return false;
 }
-bool Backbone::run(const float*, int, int, int, Tensor&, std::string& error) {
+bool Backbone::run(const float*, int, int, int, Tensor&, std::string& error, const bool*) {
     error = "no ncnn";
     return false;
 }
@@ -144,8 +139,16 @@ bool SplitNet::load_split(std::shared_ptr<Backbone> backbone, const std::string&
     return true;
 }
 
-bool SplitNet::run(const std::vector<Tensor*>& inputs, std::vector<Tensor*>& outputs, std::string& error) {
-    if (!backbone_) return session_.run(inputs, outputs, error);
+bool SplitNet::run(const std::vector<Tensor*>& inputs, std::vector<Tensor*>& outputs, std::string& error,
+                   const bool* active, Timing* timing) {
+    using Clock = std::chrono::steady_clock;
+    auto start = timing ? Clock::now() : Clock::time_point{};
+    auto run_head = [&](const std::vector<Tensor*>& in) {
+        bool ok = session_.run(in, outputs, error);
+        if (timing) timing->head_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        return ok;
+    };
+    if (!backbone_) return run_head(inputs);
     const Tensor* images = nullptr;
     for (const Tensor* t : inputs)
         if (t->name == "images") images = t;
@@ -155,11 +158,16 @@ bool SplitNet::run(const std::vector<Tensor*>& inputs, std::vector<Tensor*>& out
     }
     const int n = static_cast<int>(images->shape[0] * images->shape[1]);
     if (!backbone_->run(images->data.data(), n, static_cast<int>(images->shape[2]), static_cast<int>(images->shape[3]),
-                        features_, error))
+                        features_, error, active))
         return false;
+    if (timing) {
+        auto end = Clock::now();
+        timing->backbone_ms = std::chrono::duration<double, std::milli>(end - start).count();
+        start = end;
+    }
     std::vector<Tensor*> with = inputs;
     with.push_back(&features_);
-    return session_.run(with, outputs, error);
+    return run_head(with);
 }
 
 }  // namespace fht

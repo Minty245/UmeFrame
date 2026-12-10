@@ -34,6 +34,7 @@ public:
     // (GREY, NV12, NV21); other formats are counted in skipped_formats(). Returns false only on a fatal error.
     bool poll(int timeout_ms, const std::function<void(const TapFrame&)>& on_frame);
     bool connected() const { return conn_ >= 0; }
+    uint64_t connection_generation() const { return generation_; }
     uint64_t skipped_formats() const { return skipped_; }
     // Which clock the camera timestamps turned out to use ("" until the first frame). Timestamps handed out are
     // always converted to CLOCK_MONOTONIC.
@@ -48,10 +49,12 @@ private:
     void drop_connection();
     void unmap(Mapped& m);
 
-    int listen_fd_ = -1, conn_ = -1;
+    int listen_fd_ = -1, conn_ = -1, lock_fd_ = -1;
+    bool bound_ = false;
     std::string path_;
     std::map<uint64_t, Mapped> bufs_;  // node << 32 | index
     uint64_t skipped_ = 0;
+    uint64_t generation_ = 0;
     int64_t to_monotonic(int64_t ts, int node);
 public:
     // Times a camera's timestamps jumped (e.g. its clock stopped while the headset slept) and were re-aligned.

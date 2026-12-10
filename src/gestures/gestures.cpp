@@ -232,18 +232,19 @@ bool TwoHandPinch::update(int64_t t, bool lp, const Vec3& lw, bool rp, const Vec
         if (p[k] && !was_[k]) start_[k] = t;
         was_[k] = p[k];
     }
-    if (!p[0] || !p[1]) {  // a hand let go (or was lost): ready for the next one
+    if (!p[0] || !p[1]) {
+        if (!lp && !rp) reserved_ = false;
         holding_ = spent_ = engaged_ = false;
         return false;
     }
-    if (!s_.enabled || spent_) return false;
+    if (!s_.enabled || spent_ || (reserved_ && !engaged_)) return false;
     if (!holding_) {
         int64_t apart = start_[0] > start_[1] ? start_[0] - start_[1] : start_[1] - start_[0];
         if (apart > int64_t(s_.start_window_ms) * 1000000) {  // one hand after the other: a hold, not this gesture
             spent_ = true;
             return false;
         }
-        holding_ = engaged_ = true;
+        holding_ = engaged_ = reserved_ = true;
         hold_from_ = std::max(start_[0], start_[1]);
         at_[0] = w[0];
         at_[1] = w[1];
@@ -270,7 +271,7 @@ DashboardSettings DashboardSettings::from(const Config& c) {
     s.hand = h == "right" ? 1 : (h == "left" ? 0 : 2);
     s.palm_angle_deg = static_cast<float>(c.get_double("dashboard_palm_angle_deg", s.palm_angle_deg));
     s.min_openness = static_cast<float>(c.get_double("dashboard_min_openness", s.min_openness));
-    s.hold_ms = c.get_int("dashboard_hold_ms", s.hold_ms);
+    s.hold_ms = std::max(0, c.get_int("dashboard_hold_ms", s.hold_ms));
     return s;
 }
 

@@ -19,7 +19,7 @@ class HeadHistory {
 public:
     void add(int64_t t_ns, const Pose& world_from_head);
     // Interpolated pose at t (CLOCK_MONOTONIC). False if no pose within `max_gap_ns` of t.
-    bool at(int64_t t_ns, Pose& out, int64_t max_gap_ns = 50'000'000) const;
+    bool at(int64_t t_ns, Pose& out, int64_t max_gap_ns = 50'000'000, int64_t max_edge_ns = -1) const;
     size_t size() const { return h_.size(); }
     bool empty() const { return h_.empty(); }
     void clear() { h_.clear(); }
@@ -31,6 +31,11 @@ private:
     };
     std::deque<Entry> h_;
 };
+
+enum class HeadPoseSource { Missing, Frame, Pc };
+
+// Match by camera exposure time, preferring the Frame's own clock and poses.
+HeadPoseSource match_capture_head(const HeadHistory& local, const HeadHistory& pc, int64_t t_ns, Pose& out);
 
 // Maps the sender's clock to ours. Over Steam Link the head poses come from the PC, whose clock isn't the Frame's:
 // offset = smallest (arrival here - sender time) seen in the last few seconds, i.e. clock difference plus the
@@ -57,7 +62,7 @@ public:
     ~HeadFeed() { stop(); }
     bool start(uint16_t port, std::string& error);
     void stop();
-    bool at(int64_t t_ns, Pose& out) const;
+    HeadPoseSource at(int64_t t_ns, Pose& out) const;
     // Poses received since the last call.
     uint64_t take_count() { return count_.exchange(0); }
     // How many times poses came back after a pause of over 1 s (headset woke up, SteamVR restarted).
@@ -100,9 +105,9 @@ private:
     std::vector<uint32_t> peers_;              // the last connected_peers() (loop thread only)
     int64_t peers_at_ = 0;
     mutable std::mutex m_;
-    HeadHistory hist_;
+    HeadHistory local_hist_, pc_hist_;
     ClockMap clock_;
-    bool from_local_ = true;
+    uint32_t pose_sender_ = 0;
     std::atomic<uint32_t> pc_addr_{0};
     std::atomic<int64_t> pc_at_{0};
 };

@@ -20,7 +20,7 @@ struct Hooks {
     std::function<void()> close;              // the Close button: the app quits
     std::function<bool()> restart_tracker;    // Apply: systemctl --user restart fht-trackerd
     std::function<int()> tracker_running;     // 1 running, 0 not, -1 unknown (not asked)
-    // Apply of fast hands: "off" | "45" | "60" | "90" (fast_hands.sh on RATE / off, as its own systemd unit, so it
+    // Apply Fast hands via fast_hands.sh set off | auto | 60 | 90 as its own systemd unit, so it
     // outlives this page; it restarts XRService). False if it couldn't be started.
     std::function<bool(const std::string&)> fast_hands;
 };

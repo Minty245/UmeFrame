@@ -15,13 +15,22 @@ public:
     void configure(const Config& c);
     // `head`: HMD pose in the same frame as the hand's joints (identity when joints are head-relative).
     HandFrame process(const HandState& hand, const Pose& head);
+    HandFrame look_ahead(const HandState& hand, const Pose& head, const Pose& measured_aim) const;
     // The head pose in the room for the next process() (for the laser's shoulder estimate); valid = false without.
     // The passthrough gesture (both hands, trackerd): from the last process(), whether this hand makes the dashboard's
     // open-palm pinch (palm towards you, hand open, index pinched; the dashboard's angle and openness, whatever
     // dashboard_gesture / dashboard_hand say). block_dashboard: while both hands do it, the dashboard gesture
     // doesn't fire (one-hand dashboard, two-hand passthrough).
     bool palm_pinch() const { return palm_pinch_; }
-    void block_dashboard(bool on) { dashboard_blocked_ = on; }
+    void block_dashboard(bool on) {
+        dashboard_blocked_ = on;
+        if (on) {
+            system_until_ = 0;
+            release_until_ = 0;
+            dashboard_pending_ = false;
+            recenter_ready_ = false;
+        }
+    }
     void set_room_head(bool valid, const Pose& room_head) {
         aim_.set_room_head(valid, room_head);
         room_valid_ = valid;
@@ -48,6 +57,11 @@ private:
     DashboardGesture dashboard_;
     DashboardSettings dash_s_;
     bool palm_pinch_ = false, dashboard_blocked_ = false;
+    bool dashboard_pending_ = false;
+    bool recenter_ready_ = false;
+    int64_t pinch_start_ns_ = 0, pairing_ns_ = 0;
+    static constexpr int64_t kNativeRecenterNs = 2'000'000'000;
+    int64_t recenter_hold_ns_ = 0, release_until_ = 0;
     float other_on_ = 0.85f;
     float grip_on_ = 0.7f;
 public:

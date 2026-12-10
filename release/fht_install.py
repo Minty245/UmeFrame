@@ -547,17 +547,9 @@ def add_new_settings(example, path):
             sys.path.insert(0, d)
     try:
         import conf_merge
-        with open(example, encoding='utf-8', newline='') as f:
-            ex = f.read()
-        with open(path, encoding='utf-8', newline='') as f:
-            old = f.read()
-        new, added = conf_merge.merge(ex, old)
-        if added:
-            with open(path, 'w', encoding='utf-8', newline='') as f:
-                f.write(new)
-            shown = ', '.join(added[:6]) + (f' and {len(added) - 6} more' if len(added) > 6 else '')
-            say(f'{os.path.basename(path)}: added {len(added)} new setting{"s" if len(added) != 1 else ""} at their '
-                f'defaults ({shown})')
+        status = conf_merge.merge_file(example, path)
+        if status:
+            say(status)
     except Exception as e:  # never fails the install: the file works as it is
         say(f'{os.path.basename(path)}: couldn\'t add new settings ({e}); it works as it is')
 
