@@ -1,6 +1,7 @@
 // resolve_backend: the user's choice of tracking (backend = auto | meta | umetrack | ...) -> the backend to build and
 // the model settings that go with it. See backend.h.
-#include <unistd.h>
+#include <filesystem>
+#include <fstream>
 
 #include "backends/backend.h"
 #include "common/config.h"
@@ -10,7 +11,10 @@ namespace fht {
 std::string resolve_backend(const std::string& choice, Config& cfg, std::string& note) {
     std::string root = cfg.get_path("models_dir", "~/.local/share/frame-hand-tracking/models");
     std::string ume = cfg.get_path("umetrack_models", root + "/umetrack");
-    auto have = [](const std::string& p) { return access(p.c_str(), R_OK) == 0; };
+    auto have = [](const std::string& p) {
+        std::error_code ec;
+        return std::filesystem::is_regular_file(p, ec) && std::ifstream(p, std::ios::binary).good();
+    };
     bool skel = have(ume + "/hand_model.json");  // Meta's hand (or, in older installs, UmeTrack's)
     bool ume_skel = skel || have(ume + "/umetrack_hand_model.json");  // UmeTrack's own, next to Meta's
     bool meta_int8 = skel && have(ume + "/fwdpe_1view_int8.onnx") && have(ume + "/fwdpe_2view_int8.onnx");

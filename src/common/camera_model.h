@@ -24,7 +24,8 @@ struct KB4 {
     bool project(Vec3 p, double& u, double& v) const {
         double x = p.x, y = p.y, z = p.z;
         double r = std::sqrt(x * x + y * y);
-        double th = std::atan2(r, z);
+        // Forward-facing crop rays need no quadrant correction. Keep the general calculation for the fisheye rim.
+        double th = z > 0 ? std::atan(r / z) : std::atan2(r, z);
         if (th > 1.75) return false;  // > ~100 degrees off axis: beyond any lens here
         double d = distort(th);
         double s = r > 1e-12 ? d / r : 1.0 / (z > 0 ? z : 1e-12);

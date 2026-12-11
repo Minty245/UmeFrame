@@ -4,11 +4,12 @@
 # only (no controller frames, so controllers don't track) for the most hand frames. off = the Frame's normal 30 + 30.
 # (45 was dropped 2026-12-09: controller mode ignores that rate; `on 45` still gives 1.1.x's SLAM-only 45.)
 #
-#   fast_hands.sh set off|60|90   what the settings page runs. Saves the choice (~/.config/frame-hand-tracking/
+#   fast_hands.sh set off|60|90|auto   what the settings page runs. Saves the choice (~/.config/frame-hand-tracking/
 #                           fast_hands) and switches live through camtap, inside XRService (head tracking keeps going;
 #                           camtap applies the saved choice again whenever XRService starts). If camtap can't (camtap
 #                           off, or an XRService build it doesn't know), XRService's settings file is used instead and
 #                           XRService restarted (head tracking pauses ~10-15 s). Also clears what 1.1.x left in that file.
+#                           Auto requires live switching. The tracker uses 60 Hz only while both hands are tracked.
 #   fast_hands.sh on [45|60|90]  the settings-file way only (default 90), with a restart of XRService
 #   fast_hands.sh off       remove our keys from the settings file and restart XRService
 #   fast_hands.sh status    what the file says, and what XRService and the tracker are doing
@@ -32,7 +33,7 @@ xrs_only=1
 rate=90
 for a in "${@:2}"; do
     case "$a" in
-        --no-restart) restart=0 ;; --steamvr) xrs_only=0 ;; --xrservice-only) xrs_only=1 ;; 45|60|90|off) rate="$a" ;;
+        --no-restart) restart=0 ;; --steamvr) xrs_only=0 ;; --xrservice-only) xrs_only=1 ;; 45|60|90|off|auto) rate="$a" ;;
         *) echo "unknown option $a"; exit 2 ;;
     esac
 done
@@ -116,8 +117,26 @@ live() {  # live <off|60|90>: through camtap; 0 if it switched
     return 1
 }
 
-set_choice() {  # set_choice <off|60|90>
-    mkdir -p "$(dirname "$STATE")" && printf '%s\n' "$1" > "$STATE"
+save_choice() {
+    local temp
+    temp=$(mktemp "${STATE}.XXXXXX")
+    printf '%s\n' "$1" > "$temp" && mv -f -- "$temp" "$STATE"
+}
+
+set_choice() (  # set_choice <off|60|90|auto>
+    umask 077
+    flock -x 9
+    if [ "$1" = auto ]; then
+        if ! live off; then
+            echo "Auto 60 Hz needs live camera switching"
+            return 1
+        fi
+        if [ -f "$F" ] && grep -q '"slamFrameFPSMode"' "$F"; then edit off >/dev/null; fi
+        save_choice auto
+        echo "Fast hands: Auto 60 Hz"
+        return
+    fi
+    save_choice "$1"
     if live "$1"; then
         # Switched live: what 1.1.x put in XRService's settings file would only come back at its next start (and be
         # switched again by camtap), so it's cleared now, without a restart.
@@ -127,12 +146,13 @@ set_choice() {  # set_choice <off|60|90>
     fi
     echo "camtap couldn't switch live (camtap off, or an XRService it doesn't know): using XRService's settings file"
     if [ "$1" = off ]; then switch off; else switch on; fi
-}
+) 9>"${STATE}.lock"
 
 case "$cmd" in
     set)
-        case "$rate" in off|60|90) ;; *) echo "set off|60|90"; exit 2 ;; esac
-        [ $# -ge 2 ] || { echo "set off|60|90"; exit 2; }
+        case "$rate" in off|60|90|auto) ;; *) echo "set off|60|90|auto"; exit 2 ;; esac
+        [ $# -ge 2 ] || { echo "set off|60|90|auto"; exit 2; }
+        mkdir -p "$(dirname "$STATE")"
         set_choice "$rate" ;;
     on|off) switch "$cmd" ;;
     status) status ;;

@@ -68,6 +68,14 @@ inline float lowpass_alpha(float cutoff, float dt) { return dt / (dt + 1.0f / (2
 inline float smoothing_alpha(const PoweredParams& p, float speed, float dt) {
     return std::clamp(p.gain * lowpass_alpha(p.cutoff(speed), dt), 0.0f, 1.0f);
 }
+// React to the current sample as well as the filtered speed, including on reversals.
+// Ignore small steps so faster cameras don't turn stationary noise into apparent motion.
+inline float motion_alpha(float alpha, float step, float dt, float full_speed) {
+    if (full_speed <= 0) return alpha;
+    float ratio = step / (full_speed * std::max(dt, 0.020f));
+    float t = std::clamp((ratio - 0.25f) / 0.75f, 0.0f, 1.0f);
+    return alpha + (1.0f - alpha) * (0.95f * t * t * (3 - 2 * t));
+}
 // Blend weight for the raw displacement vs the displacement from the filtered value (the jitter guard).
 inline float jitter_weight(float raw_speed, float dev_speed, float ratio) {
     if (dev_speed <= 1e-9f || ratio <= 0) return 1.0f;
@@ -82,7 +90,7 @@ public:
     void reset() { init_ = false; }
     float speed() const { return speed_; }
 
-    Vec3 filter(Vec3 x, int64_t t_ns) {
+    Vec3 filter(Vec3 x, int64_t t_ns, float full_speed = 0) {
         using namespace powered_detail;
         if (!init_) {
             init_ = true;
@@ -96,11 +104,12 @@ public:
         if (dt <= 0) return y_;
         t_ = t_ns;
         Vec3 raw = x - last_, dev = x - y_;
+        const float step = std::max(length(raw), length(dev));
         float w = jitter_weight(length(raw) / dt, length(dev) / dt, p_.jitter_ratio);
         Vec3 d = raw * w + dev * (1 - w);
         v_ = v_ + (d * (1.0f / dt) - v_) * lowpass_alpha(p_.d_cutoff_hz, dt);
         speed_ = length(v_);
-        y_ = y_ + (x - y_) * smoothing_alpha(p_, speed_, dt);
+        y_ = y_ + dev * motion_alpha(smoothing_alpha(p_, speed_, dt), step, dt, full_speed);
         last_ = x;
         return y_;
     }
@@ -120,7 +129,7 @@ public:
     void reset() { init_ = false; }
     float speed() const { return speed_; }
 
-    Quat filter(Quat x, int64_t t_ns) {
+    Quat filter(Quat x, int64_t t_ns, float full_speed = 0) {
         using namespace powered_detail;
         if (!init_) {
             init_ = true;
@@ -135,11 +144,12 @@ public:
         t_ = t_ns;
         x = same_hemisphere(x, y_);
         Vec3 raw = rotvec(last_, x), dev = rotvec(y_, x);
+        const float step = std::max(length(raw), length(dev));
         float w = jitter_weight(length(raw) / dt, length(dev) / dt, p_.jitter_ratio);
         Vec3 d = raw * w + dev * (1 - w);
         v_ = v_ + (d * (1.0f / dt) - v_) * lowpass_alpha(p_.d_cutoff_hz, dt);
         speed_ = length(v_);
-        y_ = slerp(y_, x, smoothing_alpha(p_, speed_, dt));
+        y_ = slerp(y_, x, motion_alpha(smoothing_alpha(p_, speed_, dt), step, dt, full_speed));
         last_ = x;
         return y_;
     }

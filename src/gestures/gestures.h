@@ -161,22 +161,28 @@ struct TwoHandPinchSettings {
 
 // Both hands' open-palm pinches (the dashboard's pinch, palms towards you) made together and held still: fires once
 // (the passthrough toggle). The pinches have to start together, so pinching one hand after the other doesn't count;
-// moving either hand cancels it. Fires again only after a hand lets go.
+// moving either hand cancels it. Both hands must release before another gesture.
 class TwoHandPinch {
 public:
     explicit TwoHandPinch(TwoHandPinchSettings s = {}) : s_(s) {}
-    void set_settings(TwoHandPinchSettings s) { s_ = s; }
+    void set_settings(TwoHandPinchSettings s) {
+        if (s.enabled != s_.enabled) *this = TwoHandPinch(s);
+        else s_ = s;
+    }
     // pinch: that hand is tracked and makes the pinch. Returns true on the frame it fires.
     bool update(int64_t t_ns, bool left_pinch, const Vec3& left_wrist, bool right_pinch, const Vec3& right_wrist);
     // Both pinches started together and are still held (until a hand lets go, fired or not): this is the two-hand
     // gesture, so the one-hand dashboard gesture should stand down.
     bool engaged() const { return engaged_; }
+    // Keep the remaining pinch from becoming a dashboard press on staggered release.
+    bool blocks_dashboard() const { return reserved_; }
 
 private:
     TwoHandPinchSettings s_;
     bool was_[2] = {false, false};
     int64_t start_[2] = {0, 0};
     bool holding_ = false, spent_ = false, engaged_ = false;
+    bool reserved_ = false;
     int64_t hold_from_ = 0;
     Vec3 at_[2]{};
 };

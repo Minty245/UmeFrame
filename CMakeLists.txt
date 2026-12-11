@@ -228,8 +228,17 @@ if(UNIX AND NOT APPLE)
     src/daemon/trackerd.cpp
     src/daemon/camtap_source.cpp
     src/daemon/media_topology.cpp
+    src/daemon/room_view.cpp
     src/backends/backend_factory.cpp)
   target_link_libraries(fht-trackerd PRIVATE fht_core fht_daemon_core pthread)
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(FHT_SYSTEMD QUIET IMPORTED_TARGET libsystemd)
+    if(FHT_SYSTEMD_FOUND)
+      target_compile_definitions(fht-trackerd PRIVATE FHT_WITH_SYSTEMD_BUS)
+      target_link_libraries(fht-trackerd PRIVATE PkgConfig::FHT_SYSTEMD)
+    endif()
+  endif()
   target_compile_options(fht-trackerd PRIVATE -Wall -Wextra)
 
   # ---- Model backends: mediapipe, umetrack (need ONNX Runtime; the installer downloads it)

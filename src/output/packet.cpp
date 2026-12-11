@@ -19,6 +19,10 @@ void fill(wire::Hand& w, const HandFrame& f, uint8_t side) {
     if (!w.tracked) return;
     w.buttons = f.buttons;
     w.gestures = f.gestures;
+    if (f.recenter) w.flags |= wire::kRecenter;
+    if (f.recenter_release) w.flags |= wire::kRecenterRelease;
+    if (f.fist_scroll) w.flags |= wire::kFistScroll;
+    if (f.fist_measured) w.flags |= wire::kFistMeasured;
     w.confidence = f.hand.confidence;
     for (int i = 0; i < 4; ++i) w.pinch[i] = f.pinch[i];
     w.grip = f.grip;

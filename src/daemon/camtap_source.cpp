@@ -2,10 +2,13 @@
 
 #include <ctime>
 
+#include <fcntl.h>
 #include <linux/videodev2.h>
 #include <poll.h>
 #include <sys/mman.h>
+#include <sys/file.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -23,8 +26,9 @@ CamtapSource::~CamtapSource() {
     drop_connection();
     if (listen_fd_ >= 0) {
         close(listen_fd_);
-        unlink(path_.c_str());
+        if (bound_) unlink(path_.c_str());
     }
+    if (lock_fd_ >= 0) close(lock_fd_);
 }
 
 bool CamtapSource::listen(std::string& error) {
@@ -32,10 +36,22 @@ bool CamtapSource::listen(std::string& error) {
     addr.sun_family = AF_UNIX;
     socket_path(addr.sun_path, sizeof(addr.sun_path));
     path_ = addr.sun_path;
-    unlink(addr.sun_path);
+    lock_fd_ = open((path_ + ".lock").c_str(), O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_RDWR, 0600);
+    if (lock_fd_ < 0 || flock(lock_fd_, LOCK_EX | LOCK_NB) != 0) {
+        error = path_ + ": another camera reader is running or the lock isn't accessible";
+        return false;
+    }
+    struct stat old{};
+    if (lstat(addr.sun_path, &old) == 0) {
+        if (!S_ISSOCK(old.st_mode) || old.st_uid != getuid()) {
+            error = path_ + ": existing path is not this user's socket";
+            return false;
+        }
+        unlink(addr.sun_path);
+    }
     listen_fd_ = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-    if (listen_fd_ < 0 || bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
-        ::listen(listen_fd_, 1) != 0) {
+    bound_ = listen_fd_ >= 0 && bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0;
+    if (!bound_ || ::listen(listen_fd_, 1) != 0) {
         error = path_ + ": " + std::strerror(errno);
         return false;
     }
@@ -65,6 +81,12 @@ bool CamtapSource::poll(int timeout_ms, const std::function<void(const TapFrame&
         if (c >= 0) {
             drop_connection();
             conn_ = c;
+            ++generation_;
+            reset_alignment();
+            clock_kind_ = -1;
+            clock_name_.clear();
+            // p[1] described the old descriptor. Don't apply its events to the new connection.
+            return true;
         }
     }
     if (conn_ < 0 || !(p[1].revents & (POLLIN | POLLHUP | POLLERR))) return true;
@@ -97,6 +119,10 @@ bool CamtapSource::poll(int timeout_ms, const std::function<void(const TapFrame&
             std::memcpy(&magic, msg, 4);
             std::memcpy(&type, msg + 4, 4);
         }
+        if (mh.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) {
+            for (int k = 0; k < nfds; ++k) close(fds[k]);
+            continue;
+        }
         if (magic == kMagic && type == kBuffer && r >= static_cast<ssize_t>(sizeof(BufferMsg))) {
             BufferMsg bm;
             std::memcpy(&bm, msg, sizeof(bm));
@@ -104,8 +130,8 @@ bool CamtapSource::poll(int timeout_ms, const std::function<void(const TapFrame&
             unmap(m);
             m.info = bm;
             if (nfds > 0) {
-                size_t len = bm.length[0] ? bm.length[0] : static_cast<size_t>(lseek(fds[0], 0, SEEK_END));
-                void* a = mmap(nullptr, len, PROT_READ, MAP_SHARED, fds[0], 0);
+                off_t len = bm.length[0] ? static_cast<off_t>(bm.length[0]) : lseek(fds[0], 0, SEEK_END);
+                void* a = len > 0 ? mmap(nullptr, static_cast<size_t>(len), PROT_READ, MAP_SHARED, fds[0], 0) : MAP_FAILED;
                 if (a != MAP_FAILED) {
                     m.plane0 = static_cast<const uint8_t*>(a);
                     m.len = len;
@@ -127,9 +153,14 @@ bool CamtapSource::poll(int timeout_ms, const std::function<void(const TapFrame&
                     t.height = static_cast<int>(m.info.height);
                     t.stride = static_cast<int>(luma_stride(m.info));
                     t.pixelformat = f;
-                    t.luma = m.plane0 + m.info.data_offset[0];
-                    size_t need = m.info.data_offset[0] + static_cast<size_t>(t.stride) * (t.height - 1) + t.width;
-                    if (need <= m.len) on_frame(t);
+                    if (t.width > 0 && t.height > 0 && t.stride >= t.width && m.info.data_offset[0] < m.len) {
+                        size_t bytes = m.len - m.info.data_offset[0];
+                        if (static_cast<size_t>(t.width) <= bytes &&
+                            static_cast<size_t>(t.height - 1) <= (bytes - t.width) / t.stride) {
+                            t.luma = m.plane0 + m.info.data_offset[0];
+                            on_frame(t);
+                        }
+                    }
                 } else {
                     ++skipped_;
                 }

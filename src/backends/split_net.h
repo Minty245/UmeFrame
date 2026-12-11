@@ -23,9 +23,9 @@ public:
     ~Backbone();
     // `files`: path without ".ncnn.param" / ".ncnn.bin". `threads`: crops run side by side on this many threads.
     bool load(const std::string& files, Precision precision, int threads, std::string& error);
-    // `n` crops of h x w floats, one after another -> features {n, C, H, W}. An all-black crop (an unused input of
-    // Meta's detector) is worked out once and remembered.
-    bool run(const float* crops, int n, int h, int w, Tensor& features, std::string& error);
+    // `n` crops of h x w floats -> features {n, C, H, W}. If supplied, `active` has one entry per crop and marks
+    // the detector's unused slots, whose input is all black and whose features can be reused.
+    bool run(const float* crops, int n, int h, int w, Tensor& features, std::string& error, const bool* active = nullptr);
 
 private:
     struct Impl;
@@ -34,6 +34,10 @@ private:
 
 class SplitNet {
 public:
+    struct Timing {
+        double backbone_ms = 0;
+        double head_ms = 0;  // whole model when no split is loaded
+    };
     // The whole network in ONNX Runtime.
     bool load(const std::string& path, int threads, std::string& error) {
         backbone_.reset();
@@ -42,7 +46,8 @@ public:
     // Split: `head_path` is the network without its backbone, which then runs in `backbone`.
     bool load_split(std::shared_ptr<Backbone> backbone, const std::string& head_path, int threads, std::string& error);
     // Same as OrtSession::run on the whole network ("images" is {batch, crops per item, h, w}).
-    bool run(const std::vector<Tensor*>& inputs, std::vector<Tensor*>& outputs, std::string& error);
+    bool run(const std::vector<Tensor*>& inputs, std::vector<Tensor*>& outputs, std::string& error,
+             const bool* active = nullptr, Timing* timing = nullptr);
     bool has_output(const std::string& name) const { return session_.has_output(name); }
     std::vector<int64_t> input_shape(const std::string& name) const { return session_.input_shape(name); }
     bool split() const { return backbone_ != nullptr; }
@@ -51,6 +56,7 @@ private:
     OrtSession session_;  // the whole network, or its head
     std::shared_ptr<Backbone> backbone_;
     Tensor features_{"backbone_features", {}, {}};
+    std::vector<Tensor*> head_inputs_;
 };
 
 }  // namespace fht

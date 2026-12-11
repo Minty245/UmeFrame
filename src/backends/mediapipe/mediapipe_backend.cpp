@@ -13,9 +13,11 @@
 #include <memory>
 
 #include "backends/backend.h"
+#include "backends/hand_visibility.h"
 #include "backends/mediapipe/hand_fusion.h"
 #include "backends/mediapipe/meta_det.h"
 #include "backends/mediapipe/mp_hands.h"
+#include "backends/mediapipe/search_cadence.h"
 #include "common/png_writer.h"
 #include "gestures/one_euro.h"
 
@@ -39,11 +41,11 @@ struct Cam {
     KB4 kb4;
     Pose head_from_camera;
     HandModels models;
-    MetaDetector meta;           // Meta's hand detector, when its model is installed (else the palm detector)
+    std::shared_ptr<MetaDetector> meta;  // one instance for the batched cameras, otherwise one per searching camera
     MetaDetector::Feed feed;
     Track tracks[2];
     int turn = 0;
-    uint64_t frames = 0;
+    SearchCadence cadence;
     // stats since the last log line
     double detect_ms = 0, landmark_ms = 0;
     int detect_runs = 0, landmark_runs = 0, seeds = 0;
@@ -62,6 +64,11 @@ struct Cam {
     int false_skipped = 0;
 };
 
+struct SearchViews {
+    std::vector<CameraHand> hands;
+    std::vector<CameraHand> detector_fallbacks;
+};
+
 class MediaPipeBackend : public Backend {
 public:
     std::string name() const override { return "mediapipe"; }
@@ -70,9 +77,9 @@ public:
         std::string dir = cfg.get_path("mediapipe_models", "~/.local/share/frame-hand-tracking/models/mediapipe");
         int threads = cfg.get_int("mediapipe_threads_per_camera", 1);
         bool lite = cfg.get_string("mediapipe_model", "lite") != "full";
-        std::string search = cfg.get_string("mediapipe_search_cameras", "slam_left,slam_right");
+        std::string search = cfg.get_string("mediapipe_search_cameras", "all");
         detect_per_frame_ = std::max(1, cfg.get_int("mediapipe_detect_cameras_per_frame", 1));
-        min_palm_ = static_cast<float>(cfg.get_double("mediapipe_min_palm", 0.25));
+        min_palm_ = static_cast<float>(cfg.get_double("mediapipe_min_palm", 0.12));
         min_presence_ = static_cast<float>(cfg.get_double("mediapipe_min_presence", 0.5));
         keep_presence_ = static_cast<float>(cfg.get_double("mediapipe_keep_presence", 0.4));
         detect_every_ = std::max(1, cfg.get_int("mediapipe_detect_every_n_when_tracking", 3));
@@ -93,9 +100,7 @@ public:
             std::fprintf(stderr, "fht-trackerd: mediapipe: mediapipe_hand_finder = meta but %s isn't there; using the palm detector\n",
                          meta_path.c_str());
         min_meta_ = static_cast<float>(cfg.get_double("mediapipe_meta_detector_min_score", 0.6));  // Meta's own cut
-        // All searching cameras in one pass of Meta's detector (it has 4 camera slots; a pass costs the same with one
-        // camera or several). Recording: 76% of visible hands found per pass vs 67% / 46% for slam_left / slam_right
-        // alone. 0 = one camera per pass, in turn.
+        // Batch the two cameras in one pair, alternating pairs when all four can search.
         meta_batch_ = cfg.get_bool("mediapipe_meta_detector_batch", true);
         // Remember finds that turned out not to be hands for this long while the head stays within 5 cm (0 = off).
         // Off by default since 2026-11-26: it kept skipping a real hand that one check had rejected, so a lost hand
@@ -107,6 +112,9 @@ public:
             std::fprintf(stderr, "fht-trackerd: mediapipe: mediapipe_false_find_memory_s is no longer used (the "
                                  "false-find memory is off by default; mediapipe_false_find_s turns it on)\n");
         int meta_cams = 0;
+        const bool direct = cfg.get_bool("mediapipe_meta_direct", false);
+        const bool share_detector = meta_batch_ && (finder == "meta" || direct);
+        std::shared_ptr<MetaDetector> shared_detector;
         // Its per-camera convolutions in ncnn like the tracking network's (umetrack_backbone, split_net.h).
         std::string det_backbone = cfg.get_string("umetrack_backbone", "ncnn_int8"), det_how;
         int det_check = std::max(0, cfg.get_int("umetrack_backbone_check", 0));
@@ -115,6 +123,7 @@ public:
             const CameraCalibration& c = rig.cameras[i];
             if (!c.calibrated) continue;
             if (only != "all" && only.find(c.name) == std::string::npos) continue;
+            visibility_.cameras.push_back(c);
             auto cam = std::make_unique<Cam>();
             cam->index = static_cast<int>(i);
             cam->name = c.name;
@@ -131,8 +140,11 @@ public:
                 logged_engine = true;
             }
             if (cam->search && use_meta) {
+                auto detector = shared_detector ? shared_detector : std::make_shared<MetaDetector>();
                 std::string e;
-                if (cam->meta.load(meta_path, threads, det_backbone, det_check, det_how, e)) {
+                if (detector->loaded() || detector->load(meta_path, threads, det_backbone, det_check, det_how, e)) {
+                    cam->meta = std::move(detector);
+                    if (share_detector) shared_detector = cam->meta;
                     cam->feed = MetaDetector::feed_for(c.name);
                     ++meta_cams;
                 } else {
@@ -149,7 +161,7 @@ public:
         if (!debug_dir_.empty()) mkdir(debug_dir_.c_str(), 0755);
         // Set by the UmeTrack backend when it runs Meta's tracking model: Meta's finds go straight to it as guessed
         // hands (no landmark check here), as in Meta's own runtime; its hand-existence score is the check.
-        meta_direct_ = meta_cams && cfg.get_bool("mediapipe_meta_direct", false);
+        meta_direct_ = meta_cams && direct;
         meta_only_ = meta_cams && (finder == "meta" || meta_direct_);
         std::fprintf(stderr, "fht-trackerd: mediapipe: new hands found by %s%s%s\n",
                      !meta_cams ? "the MediaPipe palm detector"
@@ -162,9 +174,6 @@ public:
     }
 
     BackendOutput process(const BackendInput& in) override {
-        // The palm detector is the expensive part (~30 ms on the Frame): give it to at most a few cameras per frame,
-        // in turn, and only to cameras that aren't already following two hands.
-        std::vector<bool> may_detect(cams_.size(), false);
         // Idle (power): no hand for idle_search_after_s -> look only every idle_search_ms.
         bool searching_now = true;
         {
@@ -193,93 +202,141 @@ public:
                 if (searching_now) last_idle_search_ = now;
             }
         }
-        for (int n = 0, tries = 0; searching_now && n < detect_per_frame_ && tries < static_cast<int>(cams_.size()); ++tries) {
-            size_t k = next_detect_++ % cams_.size();
-            if (!cams_[k]->search) continue;  // e.g. the upper cameras: they only follow hands handed to them
-            if (cams_[k]->tracks[0].active && cams_[k]->tracks[1].active) continue;
-            may_detect[k] = true;
-            ++n;
-        }
+        if (head_ok_ != in.head_valid) last_seen_ns_[0] = last_seen_ns_[1] = 0;
         head_ok_ = in.head_valid;
         head_pos_ = in.head.position;
-        // One shared pass of Meta's detector for every camera that would look for hands now (Meta-only finding).
-        batch_now_ = meta_batch_ && meta_only_ && searching_now;
-        for (auto& c : cams_) c->batched = false;
-        if (batch_now_) {
+        if (searching_now && in.search_hint && (!meta_direct_ || in.verify_detector_seeds)) {
+            Hand3D hint{};
+            hint.joints = *in.search_hint;
+            seed_other_cameras(hint, in, meta_direct_ ? 1 : cams_.size(), in.search_hint_scale);
+        }
+        std::vector<Image> imgs(cams_.size());
+        for (size_t k = 0; k < cams_.size(); ++k) {
+            Cam& cam = *cams_[k];
+            cam.batched = false;
+            for (const auto& frame : in.frames)
+                if (frame.camera_index == cam.index && frame.data) {
+                    imgs[k] = {frame.data, frame.width, frame.height, frame.stride};
+                    cam.cadence.advance();
+                    break;
+                }
+        }
+        auto eligible = [&](size_t k) {
+            const Cam& cam = *cams_[k];
+            return imgs[k].data && cam.search && cam.cadence.due(cam.tracks[0].active + cam.tracks[1].active, detect_every_);
+        };
+        std::vector<bool> may_detect(cams_.size(), false);
+        const bool batch = meta_batch_ && meta_only_;
+        if (searching_now && batch) {
             std::vector<MetaDetector::View> views;
-            std::vector<Image> imgs(cams_.size());
             std::vector<size_t> who;
             bool slot_used[4] = {};
+            auto upper = [](const Cam& c) { return c.name == "upper_left" || c.name == "upper_right"; };
+            bool have_lower = false, have_upper = false;
+            for (size_t k = 0; k < cams_.size(); ++k) {
+                if (!eligible(k) || !cams_[k]->meta) continue;
+                if (upper(*cams_[k])) have_upper = true;
+                else have_lower = true;
+            }
+            // DET_V81 mixes the inputs. Keeping each pair together also prevents
+            // the upper left and lower left from competing for the same input.
+            const bool side_pass = pair_search_.choose_upper(have_lower, have_upper);
             size_t start = next_detect_++;
             for (size_t n = 0; n < cams_.size(); ++n) {
                 size_t k = (start + n) % cams_.size();  // a camera that lost a shared slot goes first next time
                 Cam& cam = *cams_[k];
-                if (!cam.search || !cam.meta.loaded()) continue;
-                int active = cam.tracks[0].active + cam.tracks[1].active;
-                if (active == 2 || (active == 1 && (cam.frames + 1) % detect_every_ != 0)) continue;
+                if (!eligible(k) || !cam.meta || upper(cam) != side_pass) continue;
                 int slot = std::clamp(cam.feed.slot, 0, 3);
                 if (slot_used[slot]) continue;
-                const CameraFrame* f = nullptr;
-                for (auto& fr : in.frames)
-                    if (fr.camera_index == cam.index) f = &fr;
-                if (!f) continue;
                 slot_used[slot] = true;
-                imgs[k] = Image{f->data, f->width, f->height, f->stride};
                 views.push_back({&imgs[k], cam.feed});
                 who.push_back(k);
             }
             if (!views.empty()) {
-                MetaDetector& det = cams_[who[0]]->meta;
+                MetaDetector& det = *cams_[who[0]]->meta;
                 auto res = det.find_multi(views, min_meta_);
                 for (size_t n = 0; n < who.size(); ++n) {
                     Cam& cam = *cams_[who[n]];
                     cam.batched = true;
-                    cam.batch_finds = res[n];
+                    cam.batch_finds = std::move(res[n]);
                     cam.detect_ms += det.last_ms;
                 }
             }
         }
-        std::vector<std::future<void>> jobs;
-        std::vector<std::vector<CameraHand>> per_cam(cams_.size());
-        for (size_t k = 0; k < cams_.size(); ++k) {
-            const CameraFrame* f = nullptr;
-            for (auto& fr : in.frames)
-                if (fr.camera_index == cams_[k]->index) f = &fr;
-            if (!f) continue;
-            Cam* cam = cams_[k].get();
-            Image img{f->data, f->width, f->height, f->stride};
-            std::vector<CameraHand>* out = &per_cam[k];
-            bool detect = may_detect[k];
-            jobs.push_back(std::async(std::launch::async, [this, cam, img, out, detect] { run_camera(*cam, img, detect, *out); }));
+        if (searching_now && !batch) {
+            // Spend the budget only on present, due cameras. A skipped camera remains due until it gets a turn.
+            int budget = detect_per_frame_;
+            for (size_t tried = 0; budget > 0 && tried < cams_.size(); ++tried) {
+                size_t k = next_detect_++ % cams_.size();
+                if (!eligible(k)) continue;
+                may_detect[k] = true;
+                --budget;
+            }
         }
+        std::vector<SearchViews> per_cam(cams_.size());
+        size_t caller = cams_.size();
+        const bool keep_detector_fallbacks = meta_direct_ && in.verify_detector_seeds &&
+            in.keep_recovery_candidates && (in.missing_side == 0 || in.missing_side == 1);
+        auto run = [&](size_t k) {
+            run_camera(*cams_[k], imgs[k], may_detect[k], in.verify_detector_seeds, keep_detector_fallbacks, per_cam[k]);
+        };
+        std::vector<std::future<void>> jobs;
+        for (size_t k = 0; k < cams_.size(); ++k) {
+            const Cam& cam = *cams_[k];
+            if (!imgs[k].data || (!may_detect[k] && !cam.batched && !cam.tracks[0].active && !cam.tracks[1].active)) continue;
+            if (caller == cams_.size()) caller = k;
+            else jobs.push_back(std::async(std::launch::async, run, k));
+        }
+        if (caller != cams_.size()) run(caller);
         for (auto& j : jobs) j.get();
         std::vector<CameraHand> views;
-        for (auto& v : per_cam) views.insert(views.end(), v.begin(), v.end());
+        std::vector<CameraHand> fallbacks;
+        for (const auto& v : per_cam) {
+            views.insert(views.end(), v.hands.begin(), v.hands.end());
+            fallbacks.insert(fallbacks.end(), v.detector_fallbacks.begin(), v.detector_fallbacks.end());
+        }
         int64_t ts = in.frames.empty() ? 0 : in.frames[0].timestamp_ns;
 
         BackendOutput o;
         o.hands[0].side = Side::Left;
         o.hands[1].side = Side::Right;
         last_hands_.clear();
-        bool seen[2] = {false, false};
         // Keep each hand's identity: the side it had last frame wins over this frame's left/right guess.
         FusePrevious prev;
+        const Pose world_from_head = in.head_valid ? in.head : Pose{};
+        const Pose head_from_world = inverse(world_from_head);
         for (int k = 0; k < 2; ++k) {
-            prev.valid[k] = ts - last_seen_ns_[k] < 300'000'000 && last_seen_ns_[k] != 0;
-            prev.wrist[k] = last_wrist_[k];
+            prev.valid[k] = last_seen_ns_[k] != 0 && ts >= last_seen_ns_[k] && ts - last_seen_ns_[k] < 300'000'000;
+            if (prev.valid[k]) prev.wrist[k] = transform(head_from_world, last_wrist_[k]);
+        }
+        if (in.missing_side == 0 || in.missing_side == 1) {
+            prev.missing_side = in.missing_side;
+            prev.keep_recovery_candidates = in.keep_recovery_candidates;
+            prev.valid[in.missing_side] = false;
+            prev.valid[1 - in.missing_side] = true;
+            prev.wrist[1 - in.missing_side] = in.followed_wrist;
         }
         for (Hand3D h : fuse(views, 0.12f, &prev)) {
-            if (!plausible(h)) continue;
+            if (!plausible_hand(h.joints, visibility_)) continue;
             int side = h.right ? 1 : 0;
+            if (o.hands[side].tracked) {
+                o.recovery_candidates.push_back(to_openxr(h, ts));
+                continue;
+            }
             // No smoothing here: the drivers smooth in room space (head turns don't drag the hands).
             last_seen_ns_[side] = ts;
-            last_wrist_[side] = h.joints[0];
-            seen[side] = true;
+            last_wrist_[side] = transform(world_from_head, h.joints[0]);
             o.hands[side] = to_openxr(h, ts);
             last_hands_.push_back(h);
-            if (!meta_direct_) seed_other_cameras(h, in);
+            if (!meta_direct_) seed_other_cameras(h, in, cams_.size());
         }
-        (void)seen;
+        if (!fallbacks.empty()) {
+            // Keep detector-only guesses behind real landmarks and leave the
+            // finder's tracked-hand history to the landmark pass.
+            for (const auto& h : fuse(fallbacks, 0.12f, &prev))
+                if (plausible_hand(h.joints, visibility_))
+                    o.recovery_detector_fallbacks.push_back(to_openxr(h, ts));
+        }
         report(in);
         return o;
     }
@@ -292,7 +349,7 @@ public:
 
 private:
     // A hand found in 3D: start following it in cameras that see it but don't follow it yet (no detector needed).
-    void seed_other_cameras(const Hand3D& h, const BackendInput& in) {
+    void seed_other_cameras(const Hand3D& h, const BackendInput& in, size_t remaining, float crop_scale = 1.0f) {
         for (auto& cp : cams_) {
             Cam& cam = *cp;
             int w = 0, ht = 0;
@@ -318,18 +375,13 @@ private:
                 if (!t.active && !slot) slot = &t;
             }
             if (known || !slot) continue;
+            r.size *= crop_scale;
             slot->active = true;  // checked by the landmark model next frame
             slot->seeded = true;
             slot->rect = r;
             ++cam.seeds;
+            if (--remaining == 0) break;
         }
-    }
-
-    // Reject fused hands that can't be real: behind the face, out of reach, or the wrong size.
-    static bool plausible(const Hand3D& h) {
-        Vec3 w = h.joints[0];
-        float span = distance(w, h.joints[12]);  // wrist to middle fingertip
-        return w.z < 0.10f && length(w) < 1.1f && span > 0.06f && span < 0.30f;
     }
 
     // Meta's false-positive memory, per camera: a find in nearly the same place and size as one the landmark model
@@ -356,8 +408,31 @@ private:
         cam.false_finds.push_back({r, head_pos_, Clock::now()});
     }
 
-    void run_camera(Cam& cam, const Image& img, bool may_detect, std::vector<CameraHand>& out) {
-        ++cam.frames;
+    static void append_view(const Cam& cam, const HandLandmarks& lm, std::vector<CameraHand>& out) {
+        CameraHand v;
+        v.camera = cam.index;
+        v.right = lm.is_right();
+        v.right_score = lm.right_score;
+        v.presence = lm.presence;
+        v.origin = cam.head_from_camera.position;
+        const Quat& R = cam.head_from_camera.orientation;
+        for (int j = 0; j < kMpJoints; ++j)
+            v.rays[j] = rotate(R, cam.kb4.unproject(lm.px[2 * j], lm.px[2 * j + 1]));
+        // The metric shape is in image axes at the hand: build that local frame from the lens model.
+        float cx = lm.px[18], cy = lm.px[19];  // middle-finger base
+        Vec3 z = cam.kb4.unproject(cx, cy);
+        Vec3 xr = cam.kb4.unproject(cx + 2.0f, cy);
+        Vec3 x = normalize(xr - z * dot(xr, z), {1, 0, 0});
+        Vec3 y = cross(z, x);
+        for (int j = 0; j < kMpJoints; ++j) {
+            Vec3 w = lm.world[j];
+            v.shape[j] = rotate(R, x * w.x + y * w.y + z * w.z);
+        }
+        out.push_back(v);
+    }
+
+    void run_camera(Cam& cam, const Image& img, bool may_detect, bool verify, bool keep_detector_fallbacks,
+                    SearchViews& out) {
         int active = 0;
         // Follow hands from last frame's landmarks (both crops at once when there are two).
         std::future<void> second;
@@ -376,6 +451,16 @@ private:
             if (!t.active) continue;
             cam.landmark_ms += cam.models.slot_ms[i];
             ++cam.landmark_runs;
+            // A near miss on a fast, established hand gets one fresh crop
+            // centered on the new landmarks. Never accept the failed sample.
+            if (!t.seeded && t.lm.valid && t.lm.presence >= 0.20f && t.lm.presence < keep_presence_) {
+                HandRect retry = rect_from_landmarks(t.lm);
+                if (retry.size > 0.5f * t.rect.size && retry.size < 2.0f * t.rect.size) {
+                    t.lm = cam.models.landmarks(img, retry, i);
+                    cam.landmark_ms += cam.models.slot_ms[i];
+                    ++cam.landmark_runs;
+                }
+            }
             t.active = t.lm.valid && t.lm.presence >= (t.seeded ? min_presence_ : keep_presence_);
             t.seeded = false;
             if (t.active) t.rect = rect_from_landmarks(t.lm);
@@ -388,30 +473,44 @@ private:
         for (const Track& t : cam.tracks) active += t.active;
         // Look for new hands: every frame when none is followed, else every few frames. The image is turned a
         // quarter more each time (hands at the slam cameras' odd angles are often only found turned).
-        bool look = batch_now_ ? cam.batched
-                               : may_detect && active < 2 && (active == 0 || cam.frames % detect_every_ == 0);
+        bool look = cam.batched || (may_detect && active < 2);
         std::vector<HandLandmarks> guesses;  // direct mode: Meta's finds, not followed here
         if (look) {
+            cam.cadence.searched();
             std::vector<HandRect> finds;
-            if (!cam.meta.loaded() || !meta_only_) {
+            if (!cam.meta || !meta_only_) {
                 for (const Palm& p : cam.models.detect_palms(img, cam.turn, min_palm_)) finds.push_back(rect_from_palm(p));
                 cam.detect_ms += cam.models.last_detect_ms;
             }
-            if (cam.meta.loaded()) {
+            if (cam.meta) {
                 // Meta's detector gives a center and size but no direction; the landmark model needs the hand
                 // roughly upright in its crop, so try this camera's likely directions in turn, one per search.
                 const auto& turns = cam.feed.turns_deg;
                 float deg = turns.empty() ? 0 : turns[cam.turn % turns.size()];
-                for (const auto& h : cam.batched ? cam.batch_finds : cam.meta.find(img, cam.feed, min_meta_)) {
+                if (!cam.batched) {
+                    cam.batch_finds = cam.meta->find(img, cam.feed, min_meta_);
+                    cam.detect_ms += cam.meta->last_ms;
+                }
+                for (const auto& h : cam.batch_finds) {
                     if (meta_direct_) {
+                        if (verify) {
+                            auto lm = cam.models.landmarks(img, {h.cx, h.cy, h.size, deg * 0.01745329f});
+                            cam.landmark_ms += cam.models.slot_ms[0];
+                            ++cam.landmark_runs;
+                            if (lm.valid && lm.presence >= min_presence_) {
+                                guesses.push_back(lm);
+                                continue;
+                            }
+                            if (!keep_detector_fallbacks) continue;
+                        }
                         HandLandmarks g = guess_hand(h.cx, h.cy, h.size, deg, h.right);
                         g.presence = h.score;
-                        guesses.push_back(g);
+                        if (verify) append_view(cam, g, out.detector_fallbacks);
+                        else guesses.push_back(g);
                     } else {
                         finds.push_back({h.cx, h.cy, h.size, deg * 0.01745329f});
                     }
                 }
-                if (!cam.batched) cam.detect_ms += cam.meta.last_ms;
             }
             cam.turn = (cam.turn + 1) % 4;
             ++cam.detect_runs;
@@ -425,12 +524,12 @@ private:
                 if (known) continue;
                 if (remembered_false(cam, r)) continue;
                 HandLandmarks lm = cam.models.landmarks(img, r);
-                cam.landmark_ms += cam.models.last_landmark_ms;
+                cam.landmark_ms += cam.models.slot_ms[0];
                 ++cam.landmark_runs;
-                if (cam.meta.loaded() && lm.valid && lm.presence >= 0.2f && lm.presence < min_presence_) {
+                if (lm.valid && lm.presence >= 0.2f && lm.presence < min_presence_) {
                     // Near miss on a guessed direction: crop again from what the landmark model saw, once.
                     lm = cam.models.landmarks(img, rect_from_landmarks(lm));
-                    cam.landmark_ms += cam.models.last_landmark_ms;
+                    cam.landmark_ms += cam.models.slot_ms[0];
                     ++cam.landmark_runs;
                 }
                 if (!lm.valid || lm.presence < min_presence_) {
@@ -442,33 +541,13 @@ private:
                 slot->rect = rect_from_landmarks(lm);
             }
         }
-        // To 3D views.
-        std::vector<const HandLandmarks*> seen;
         for (const Track& t : cam.tracks)
-            if (t.active) seen.push_back(&t.lm);
-        for (const HandLandmarks& g : guesses) seen.push_back(&g);
-        for (const HandLandmarks* lmp : seen) {
-            const HandLandmarks& lm = *lmp;
-            CameraHand v;
-            v.camera = cam.index;
-            v.right = lm.is_right();
-            v.right_score = lm.right_score;
-            v.presence = lm.presence;
-            v.origin = cam.head_from_camera.position;
-            const Quat& R = cam.head_from_camera.orientation;
-            for (int j = 0; j < kMpJoints; ++j) v.rays[j] = rotate(R, cam.kb4.unproject(lm.px[2 * j], lm.px[2 * j + 1]));
-            // The metric shape is in image axes at the hand: build that local frame from the lens model.
-            float cx = lm.px[18], cy = lm.px[19];  // middle-finger base
-            Vec3 z = cam.kb4.unproject(cx, cy);
-            Vec3 xr = cam.kb4.unproject(cx + 2.0f, cy);
-            Vec3 x = normalize(xr - z * dot(xr, z), {1, 0, 0});
-            Vec3 y = cross(z, x);
-            for (int j = 0; j < kMpJoints; ++j) {
-                Vec3 w = lm.world[j];
-                v.shape[j] = rotate(R, x * w.x + y * w.y + z * w.z);
-            }
-            out.push_back(v);
-        }
+            if (t.active) append_view(cam, t.lm, out.hands);
+        for (const HandLandmarks& g : guesses) append_view(cam, g, out.hands);
+        // The DPE pose tracker owns temporal state. In direct finder mode,
+        // a hint is only a landmark measurement on this image.
+        if (meta_direct_)
+            for (auto& t : cam.tracks) t.active = false;
     }
 
     void report(const BackendInput& in) {
@@ -484,7 +563,7 @@ private:
                     return s;
                 };
                 std::string a = st(c->tracks[0]), bb = st(c->tracks[1]);
-                std::string chk = c->meta.loaded() ? c->meta.check() : "";
+                std::string chk = c->meta ? c->meta->check() : "";
                 std::snprintf(b, sizeof(b), " %s: %s %s (search %.1f ms x%d, landmarks %.1f ms x%d, handoffs %d%s%s%s)", c->name.c_str(),
                               a.c_str(), bb.c_str(), c->detect_runs ? c->detect_ms / c->detect_runs : 0.0, c->detect_runs,
                               c->landmark_runs ? c->landmark_ms / c->landmark_runs : 0.0, c->landmark_runs, c->seeds,
@@ -546,9 +625,10 @@ private:
         }
     }
 
+    CameraRig visibility_;
     std::vector<std::unique_ptr<Cam>> cams_;
     std::vector<Hand3D> last_hands_;
-    float min_palm_ = 0.25f, min_presence_ = 0.5f, keep_presence_ = 0.4f, min_meta_ = 0.6f;
+    float min_palm_ = 0.12f, min_presence_ = 0.5f, keep_presence_ = 0.4f, min_meta_ = 0.6f;
     bool meta_only_ = false, meta_direct_ = false;
     int detect_every_ = 3;
     double idle_after_s_ = 5, idle_search_ms_ = 100, held_search_ms_ = 500;
@@ -556,11 +636,12 @@ private:
 
     bool idle_logged_ = false;
     int detect_per_frame_ = 1;
-    bool meta_batch_ = true, batch_now_ = false;
+    bool meta_batch_ = true;
     double false_find_s_ = 0.0;
     bool head_ok_ = false;
     Vec3 head_pos_{};
     size_t next_detect_ = 0;
+    CameraPairSearch pair_search_;
     int64_t last_seen_ns_[2] = {0, 0};
     Vec3 last_wrist_[2] = {};
     std::string debug_dir_;

@@ -133,6 +133,10 @@
       ],
       "order": 6
     },
+    "/input/dashboard_menu": {
+      "type": "button",
+      "click": true
+    },
     "/input/passthrough": {
       "type": "button",
       "click": true,
@@ -151,6 +155,43 @@
       ],
       "order": 7,
       "touch": true
+    },
+    "/input/ui_primary": {
+      "type": "button",
+      "click": true,
+      "binding_image_point": [
+        25,
+        30
+      ],
+      "order": 9
+    },
+    "/input/ui_secondary": {
+      "type": "button",
+      "click": true,
+      "binding_image_point": [
+        73,
+        30
+      ],
+      "order": 10
+    },
+    "/input/ui_scroll": {
+      "type": "joystick",
+      "click": true,
+      "touch": true,
+      "binding_image_point": [
+        32,
+        59
+      ],
+      "order": 11
+    },
+    "/input/fist_scroll": {
+      "type": "joystick",
+      "touch": true,
+      "binding_image_point": [
+        50,
+        58
+      ],
+      "order": 12
     }
   },
   "default_bindings": [

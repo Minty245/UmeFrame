@@ -73,9 +73,9 @@ FrameSet& set_for(std::vector<FrameSet>& open, int camera, int64_t ts) {
 void FrameSetBuilder::note(int camera, int64_t ts) {
     Rhythm& r = rhythm_[camera];
     if (r.last_ts && ts > r.last_ts) {
-        if (r.n == 6) {
-            for (int i = 1; i < 6; ++i) r.gaps[i - 1] = r.gaps[i];
-            r.n = 5;
+        if (r.n == r.gaps.size()) {
+            std::move(r.gaps.begin() + 1, r.gaps.end(), r.gaps.begin());
+            --r.n;
         }
         r.gaps[r.n++] = ts - r.last_ts;
     } else if (r.last_ts && ts < r.last_ts) {
@@ -86,10 +86,10 @@ void FrameSetBuilder::note(int camera, int64_t ts) {
 
 int64_t FrameSetBuilder::next_due(const Rhythm& r) const {
     // The shortest period (in gaps) that the last gaps repeat with, within 1.5 ms, seen at least twice over.
-    for (int p = 1; p <= 3; ++p) {
+    for (std::size_t p = 1; p <= 3; ++p) {
         if (r.n < 2 * p + 1) continue;
         bool steady = true;
-        for (int i = p; i < r.n && steady; ++i) steady = std::llabs(r.gaps[i] - r.gaps[i - p]) < 1'500'000;
+        for (std::size_t i = p; i < r.n && steady; ++i) steady = std::llabs(r.gaps[i] - r.gaps[i - p]) < 1'500'000;
         if (steady) return r.last_ts + r.gaps[r.n - p];
     }
     return 0;
@@ -116,20 +116,26 @@ void FrameSetBuilder::flush(int64_t newest, const std::function<void(const Frame
     std::sort(open_.begin(), open_.end(), [](const FrameSet& a, const FrameSet& b) { return a.timestamp_ns < b.timestamp_ns; });
     for (auto it = open_.begin(); it != open_.end();) {
         int accounted = static_cast<int>(it->members.size() + it->absent.size());
+        const int64_t limit = it->timestamp_ns + kSameMomentNs;
         // Cameras with nothing due at this moment: already past it, or next frame due after it (steady rhythm).
         for (auto& [cam, r] : rhythm_) {
             if (accounted >= expected_) break;
             bool in = std::any_of(it->members.begin(), it->members.end(), [&](const SetMember& x) { return x.camera == cam; }) ||
                       std::find(it->absent.begin(), it->absent.end(), cam) != it->absent.end();
             if (in || newest - r.last_ts > 1'000'000'000) continue;  // in the set, or not running
-            int64_t due = next_due(r);
-            if (r.last_ts > it->timestamp_ns + kSameMomentNs || (due && due > it->timestamp_ns + kSameMomentNs)) ++accounted;
+            if (r.last_ts > limit) {
+                ++accounted;
+                continue;
+            }
+            const int64_t due = next_due(r);
+            if (due && due > limit) ++accounted;
         }
         bool done = accounted >= expected_;
         bool stale = newest - it->timestamp_ns > kMaxWaitNs;
         if (done || stale) {
             if (!it->members.empty()) {
                 (static_cast<int>(it->members.size()) >= expected_ ? full_ : partial_)++;
+                if (!done) ++expired_;
                 out(*it);
             }
             it = open_.erase(it);

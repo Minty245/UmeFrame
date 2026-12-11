@@ -41,7 +41,7 @@ public:
     std::vector<std::string> unreported_unknown_keys() const;
     std::vector<std::string> unreported_warnings() const;
     // Count the keys a copy has read (a copy handed to another thread) as read here too.
-    void note_requested(const Config& other) { requested_.insert(other.requested_.begin(), other.requested_.end()); }
+    void note_requested(const Config& other) const { requested_.insert(other.requested_.begin(), other.requested_.end()); }
 
 private:
     const std::string* find(const std::string& key) const;

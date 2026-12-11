@@ -64,9 +64,9 @@ struct HandSkeleton {
 // UmeTrack landmarks -> MediaPipe's 21 (wrist, thumb CMC/MCP/IP/tip, then 4 per finger MCP/PIP/DIP/tip).
 std::array<Vec3, kLandmarks> to_mediapipe_order(const std::array<Vec3, kLandmarks>& ume, Vec3 thumb_base);
 
-// Wrist transform placing the skeleton's open (zero-angle) palm onto MediaPipe-order 3D landmarks. For a right hand
-// the result includes the mirror.
-Mat4 wrist_from_mediapipe(const HandSkeleton& skel, const std::array<Vec3, kLandmarks>& mp, bool right);
+// Fit the precomputed zero-angle landmarks (UmeTrack order) to the observed palm (MediaPipe order).
+// For a right hand the result includes the mirror.
+Mat4 wrist_from_mediapipe(const std::array<Vec3, kLandmarks>& open, const std::array<Vec3, kLandmarks>& mp, bool right);
 
 // A Frame camera as the crops see it.
 struct SourceCamera {
@@ -83,14 +83,39 @@ struct CropCamera {
 };
 
 // How many of `points` (head frame) land inside the camera's image.
-int visible_points(const SourceCamera& cam, const Vec3* points, int n);
+int visible_points(const SourceCamera& cam, const Vec3* points, int n, Vec3* visible = nullptr);
+
+// Straight down, projecting head-up into each image can roll two crops of the
+// same hand in opposite directions. Use a shared forward reference as the ray
+// approaches vertical. Keep the trained single-view orientation at the edge.
+inline Vec3 crop_up(Vec3 head_up, Quat head_rotation, Vec3 head_to_hand, bool stereo) {
+    if (!stereo) return head_up;
+    const float down = -dot(normalize(head_to_hand), head_up);
+    if (down <= 0.65f) return head_up;
+    const float blend = clamp01((down - 0.65f) / 0.30f);
+    return head_up + rotate(head_rotation, {0, 0, -1}) * (0.75f * blend);
+}
 
 // Crop camera at the source camera's position looking at the points' bounding-box center, rolled so that `up`
 // (head frame) points up in the crop, zoomed so all points fit (x focal_multiplier). False if impossible.
 bool make_crop(const SourceCamera& cam, const Vec3* points, int n, bool mirror, Vec3 up, float focal_multiplier,
                CropCamera& out);
 
+// The lens stays fixed while the head moves. Tabulate the radial scale once for
+// each camera, indexed by the cosine of the angle from its optical axis.
+class CropProjection {
+public:
+    explicit CropProjection(const KB4& lens);
+    bool project(Vec3 p, double& u, double& v) const;
+
+private:
+    static constexpr int steps = 1024;
+    KB4 lens_;
+    std::array<double, steps + 1> scale_;
+};
+
 // Resamples the source image into the crop (bilinear, 0-1 floats, 0 outside).
-void warp_crop(const SourceCamera& cam, const CropCamera& crop, const uint8_t* image, int stride, float* out);
+void warp_crop(const SourceCamera& cam, const CropProjection& projection, const CropCamera& crop,
+               const uint8_t* image, int stride, float* out);
 
 }  // namespace fht::umetrack

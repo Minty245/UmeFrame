@@ -68,7 +68,7 @@ public:
     // Landmarks inside a hand crop. Two slots (0, 1) may run at the same time from different threads.
     HandLandmarks landmarks(const Image& img, const HandRect& r, int slot = 0);
 
-    float last_detect_ms = 0, last_landmark_ms = 0;
+    float last_detect_ms = 0;
     float slot_ms[2] = {0, 0};
 
 private:

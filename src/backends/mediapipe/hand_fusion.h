@@ -41,6 +41,8 @@ bool triangulate(const std::vector<Vec3>& origins, const std::vector<Vec3>& dirs
 struct FusePrevious {
     bool valid[2] = {false, false};  // [0] left, [1] right
     Vec3 wrist[2] = {};
+    int missing_side = -1;  // other wrist supplied by the pose tracker, not a previous detector guess
+    bool keep_recovery_candidates = false;
 };
 
 // Groups the views by hand (wrists within `max_gap` m, one view per camera), picks left/right (last frame's side

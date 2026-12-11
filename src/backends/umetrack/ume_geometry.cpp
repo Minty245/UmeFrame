@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include "common/json.h"
+#include "common/rigid_rotation.h"
 
 namespace fht::umetrack {
 
@@ -125,26 +126,7 @@ Mat4 procrustes(const Vec3* from, const Vec3* to, int n) {
         for (int r = 0; r < 3; ++r)
             for (int c = 0; c < 3; ++c) S[r][c] += p[r] * q[c];
     }
-    double xx = S[0][0], xy = S[0][1], xz = S[0][2], yx = S[1][0], yy = S[1][1], yz = S[1][2], zx = S[2][0],
-           zy = S[2][1], zz = S[2][2];
-    double N[4][4] = {{xx + yy + zz, yz - zy, zx - xz, xy - yx},
-                      {yz - zy, xx - yy - zz, xy + yx, zx + xz},
-                      {zx - xz, xy + yx, -xx + yy - zz, yz + zy},
-                      {xy - yx, zx + xz, yz + zy, -xx - yy + zz}};
-    double shift = 0;
-    for (auto& row : N)
-        for (double v : row) shift += std::fabs(v);
-    for (int i = 0; i < 4; ++i) N[i][i] += shift;
-    double q[4] = {1, 0, 0, 0};
-    for (int it = 0; it < 200; ++it) {
-        double nq[4] = {};
-        for (int r = 0; r < 4; ++r)
-            for (int c = 0; c < 4; ++c) nq[r] += N[r][c] * q[c];
-        double len = std::sqrt(nq[0] * nq[0] + nq[1] * nq[1] + nq[2] * nq[2] + nq[3] * nq[3]);
-        if (len < 1e-300) break;
-        for (int r = 0; r < 4; ++r) q[r] = nq[r] / len;
-    }
-    double w = q[0], x = q[1], y = q[2], z = q[3];
+    const auto [w, x, y, z] = rigid_rotation(S);
     double R[3][3] = {{1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)},
                       {2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)},
                       {2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)}};
@@ -261,9 +243,7 @@ std::array<Vec3, kLandmarks> to_mediapipe_order(const std::array<Vec3, kLandmark
             u[13], u[2],      u[14], u[15], u[16], u[3], u[17], u[18], u[19], u[4]};
 }
 
-Mat4 wrist_from_mediapipe(const HandSkeleton& skel, const std::array<Vec3, kLandmarks>& mp, bool right) {
-    std::array<float, kJoints> zero{};
-    auto open = skel.skin(zero, Mat4{});
+Mat4 wrist_from_mediapipe(const std::array<Vec3, kLandmarks>& open, const std::array<Vec3, kLandmarks>& mp, bool right) {
     // Wrist and the four finger bases: the palm, which doesn't bend.
     Vec3 src[5] = {open[5], open[8], open[11], open[14], open[17]};
     Vec3 dst[5] = {mp[0], mp[5], mp[9], mp[13], mp[17]};
@@ -274,13 +254,16 @@ Mat4 wrist_from_mediapipe(const HandSkeleton& skel, const std::array<Vec3, kLand
 
 // ---------------------------------------------------------------- Crops
 
-int visible_points(const SourceCamera& cam, const Vec3* points, int n) {
+int visible_points(const SourceCamera& cam, const Vec3* points, int n, Vec3* visible) {
     Mat4 cam_from_head = cam.head_from_camera.inverse();
     int count = 0;
     for (int i = 0; i < n; ++i) {
         Vec3 p = cam_from_head.apply(points[i]);
         double u, v;
-        if (p.z > 0 && cam.kb4.project(p, u, v) && u >= 0 && v >= 0 && u <= cam.width - 1 && v <= cam.height - 1) ++count;
+        if (p.z > 0 && cam.kb4.project(p, u, v) && u >= 0 && v >= 0 && u <= cam.width - 1 && v <= cam.height - 1) {
+            if (visible) visible[count] = points[i];
+            ++count;
+        }
     }
     return count;
 }
@@ -347,15 +330,46 @@ bool make_crop(const SourceCamera& cam, const Vec3* points, int n, bool mirror, 
     return true;
 }
 
-void warp_crop(const SourceCamera& cam, const CropCamera& crop, const uint8_t* image, int stride, float* out) {
+CropProjection::CropProjection(const KB4& lens) : lens_(lens) {
+    for (int i = 0; i < steps; ++i) {
+        double theta = std::acos(double(i) / steps);
+        scale_[i] = lens.distort(theta) / std::sin(theta);
+    }
+    scale_[steps] = 1.0;  // optical axis, limit as theta approaches zero
+}
+
+bool CropProjection::project(Vec3 p, double& u, double& v) const {
+    if (!(p.z > 0)) return false;
+    const double x = p.x, y = p.y, z = p.z;
+    const double inv = 1.0 / std::sqrt(x * x + y * y + z * z);
+    const double t = (z * inv) * steps;
+    if (!(t > 0 && t <= steps + 1e-9)) return false;
+    const int i = std::min(static_cast<int>(t), steps - 1);
+    const double s = inv * (scale_[i] + (t - i) * (scale_[i + 1] - scale_[i]));
+    u = lens_.fx * x * s + lens_.cx;
+    v = lens_.fy * y * s + lens_.cy;
+    return true;
+}
+
+void warp_crop(const SourceCamera& cam, const CropProjection& projection, const CropCamera& crop,
+               const uint8_t* image, int stride, float* out) {
     Mat4 cam_from_eye = cam.head_from_camera.inverse() * crop.world_to_eye.inverse();
+    std::array<std::array<double, 3>, kCropSize> across, down;
+    for (int i = 0; i < kCropSize; ++i) {
+        const float ray = float((i - crop.c) / crop.f);
+        for (int axis = 0; axis < 3; ++axis) {
+            across[i][axis] = cam_from_eye.m[axis][0] * ray;
+            down[i][axis] = cam_from_eye.m[axis][1] * ray;
+        }
+    }
     for (int y = 0; y < kCropSize; ++y) {
         for (int x = 0; x < kCropSize; ++x) {
-            Vec3 ray{float((x - crop.c) / crop.f), float((y - crop.c) / crop.f), 1.0f};
-            Vec3 p = cam_from_eye.rotate(ray);
+            Vec3 p{float(across[x][0] + down[y][0] + cam_from_eye.m[0][2]),
+                   float(across[x][1] + down[y][1] + cam_from_eye.m[1][2]),
+                   float(across[x][2] + down[y][2] + cam_from_eye.m[2][2])};
             float value = 0;
             double u, v;
-            if (p.z > 0 && cam.kb4.project(p, u, v) && u >= 0 && v >= 0 && u < cam.width - 1 && v < cam.height - 1) {
+            if (projection.project(p, u, v) && u >= 0 && v >= 0 && u < cam.width - 1 && v < cam.height - 1) {
                 int x0 = static_cast<int>(u), y0 = static_cast<int>(v);
                 float fx = float(u - x0), fy = float(v - y0);
                 const uint8_t* r0 = image + static_cast<size_t>(y0) * stride + x0;

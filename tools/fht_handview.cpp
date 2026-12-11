@@ -39,6 +39,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -1320,20 +1321,6 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Eyes where they'll be when this picture is shown.
-        float since_vsync = 0;
-        uint64_t frame_no = 0;
-        vr::VRSystem()->GetTimeSinceLastVsync(&since_vsync, &frame_no);
-        float predict = 1.0f / hz - since_vsync + to_photons;
-        vr::TrackedDevicePose_t hmd;
-        vr::VRSystem()->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseRawAndUncalibrated, predict, &hmd, 1);
-        Pose head = from_hmd(hmd.mDeviceToAbsoluteTracking);
-        Vec3 eyes[2];
-        for (int e = 0; e < 2; ++e) {
-            Pose eh = from_hmd(vr::VRSystem()->GetEyeToHeadTransform(e ? vr::Eye_Right : vr::Eye_Left));
-            eyes[e] = transform(head, eh.position);
-        }
-        Vec3 mid = (eyes[0] + eyes[1]) * 0.5f;
         // driver.txt changed: new settings, everything drawn again. Started by the driver, quit once there's nothing
         // to show (the driver starts it again when there is).
         if (Clock::now() - last_cfg_check > std::chrono::seconds(1)) {
@@ -1350,13 +1337,6 @@ int main(int argc, char** argv) {
             }
         }
         const bool want_hand = st.hand, want_skel = st.skeleton;
-        // The mesh to draw (none: capsules, or the skeleton alone); a custom model that won't load: the ghost.
-        const GpuModel* model = nullptr;
-        std::string look = st.look;
-        if (want_hand && look != "capsules") {
-            model = get_model(st.model);
-            if (!model) model = get_model("generic"), look = "ghost";
-        }
         // What SteamVR shows, for the driver too (it can't ask): its device_pose = auto turns the laser with it.
         const bool dash_open = vr::VROverlay()->IsDashboardVisible();
         const bool game = vr::VRApplications()->GetCurrentSceneProcessId() != 0;
@@ -1373,10 +1353,40 @@ int main(int argc, char** argv) {
         else if (st.when != "always") allowed = dash_open || !game;
         allowed = allowed && (want_hand || want_skel);
 
+        const auto draw_at = Clock::now();
+        const bool recent[2] = {allowed && last[0].valid && draw_at - got[0] < std::chrono::milliseconds(300),
+                                allowed && last[1].valid && draw_at - got[1] < std::chrono::milliseconds(300)};
+        vr::TrackedDevicePose_t hmd{};
+        Vec3 eyes[2]{};
+        Vec3 mid{};
+        const GpuModel* model = nullptr;
+        std::string_view look = st.look;
+        if (recent[0] || recent[1]) {
+            // Eyes where they'll be when this picture is shown. Skip pose queries when there's nothing to draw.
+            float since_vsync = 0;
+            uint64_t frame_no = 0;
+            vr::VRSystem()->GetTimeSinceLastVsync(&since_vsync, &frame_no);
+            float predict = 1.0f / hz - since_vsync + to_photons;
+            vr::VRSystem()->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseRawAndUncalibrated, predict, &hmd, 1);
+            if (hmd.bPoseIsValid) {
+                Pose head = from_hmd(hmd.mDeviceToAbsoluteTracking);
+                for (int e = 0; e < 2; ++e) {
+                    const auto eye = vr::VRSystem()->GetEyeToHeadTransform(e ? vr::Eye_Right : vr::Eye_Left);
+                    eyes[e] = transform(head, {eye.m[0][3], eye.m[1][3], eye.m[2][3]});
+                }
+                mid = (eyes[0] + eyes[1]) * 0.5f;
+                if (want_hand && look != "capsules") {
+                    model = get_model(st.model);
+                    if (!model) {
+                        model = get_model("generic");
+                        look = "ghost";
+                    }
+                }
+            }
+        }
+
         for (int s = 0; s < 2; ++s) {
-            bool live = allowed && hmd.bPoseIsValid && last[s].valid &&
-                        Clock::now() - got[s] < std::chrono::milliseconds(300);
-            if (!live) {
+            if (!recent[s] || !hmd.bPoseIsValid) {
                 if (shown[s]) vr::VROverlay()->HideOverlay(ov[s]);
                 shown[s] = have_drawn[s] = false;
                 continue;
@@ -1407,16 +1417,17 @@ int main(int argc, char** argv) {
             } else {
                 while (z > 0 && q.width < 0.9f * size_width(z - 1)) --z;
             }
-            if (z != size_i[s]) {
-                size_i[s] = z;
-                vr::VROverlay()->SetOverlayWidthInMeters(ov[s], size_width(z));
-            }
             q.width = size_width(z);
-            size_sum += q.width;
 
             Slot& sl = slots[s][z][slot_i[s][z]];
+            // Keep the previous picture if the GPU still owns this slot. Never overwrite pending commands or buffers.
+            if (vk.WaitForFences(vk.device, 1, &sl.fence, VK_TRUE, 0) != VK_SUCCESS) continue;
             slot_i[s][z] = (slot_i[s][z] + 1) % kSlots;
-            vk.WaitForFences(vk.device, 1, &sl.fence, VK_TRUE, 100'000'000);
+            if (z != size_i[s]) {
+                size_i[s] = z;
+                vr::VROverlay()->SetOverlayWidthInMeters(ov[s], q.width);
+            }
+            size_sum += q.width;
             if (sl.timed) {  // how long the GPU took over this slot's last picture
                 uint64_t t[2] = {};
                 if (vk.GetQueryPoolResults(vk.device, sl.timer, 0, 2, sizeof(t), t, sizeof(uint64_t),
@@ -1466,7 +1477,7 @@ int main(int argc, char** argv) {
             d.count = std::min<uint32_t>(static_cast<uint32_t>(inst.size()), kMaxInst);
             d.under = std::min(d.under, d.count);
             d.on_top = want_hand && want_skel;
-            std::memcpy(sl.inst_p, inst.data(), d.count * sizeof(Inst));
+            if (d.count) std::memcpy(sl.inst_p, inst.data(), d.count * sizeof(Inst));
             std::array<float, 16> vp[2] = {eye_matrix(q, eyes[0]), eye_matrix(q, eyes[1])};
             render(vk, rd, sl, vp, eyes, d);
             draw_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();

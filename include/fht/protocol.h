@@ -17,6 +17,11 @@ constexpr uint16_t kCompactVersion = 3;
 constexpr uint16_t kDefaultPort = 27870;
 constexpr int kHandJoints = 26;
 
+inline bool sequence_after(uint32_t received, uint32_t previous) {
+    uint32_t advance = received - previous;
+    return advance != 0 && advance < (1u << 31);
+}
+
 enum Buttons : uint8_t {
     kIndexPinch = 1 << 0,
     kMiddlePinch = 1 << 1,
@@ -50,11 +55,19 @@ enum PacketFlags : uint32_t {
     kAhead = 1u << 2,  // a look-ahead: the hands one camera frame after the packet with the same sequence, predicted
                        // by Meta's motion model (timestamp = that later moment). Sent right after the real packet;
                        // drivers blend towards it instead of waiting a frame (interp_lookahead).
+    kRoomView = 1u << 4,  // the Frame is showing Room View; hands must not control a game
+    kLightSmoothing = 1u << 5,  // follow fast wrist and finger motion more closely
+    kNoHandSmoothing = 1u << 6,  // bypass pose smoothing only, leave the pointer independent
+    // During Room View, bits 8-15 (left) and 16-23 (right) carry compositor-only clicks and scroll.
 };
 
 enum HandFlags : uint8_t {
     kControllerHeld = 1 << 0,  // a controller is in this hand (seen by the Frame's driver): leave the side to it
     kPcHasController = 1 << 1,  // the PC has a controller for this hand (Steam Link's copy of the Frame's)
+    kRecenter = 1 << 2,         // menu pinch is held for the compositor's long-press binding
+    kRecenterRelease = 1 << 3,  // a camera measurement confirmed that the menu pinch ended
+    kFistScroll = 1 << 4,       // a camera measurement confirmed a closed fist for dashboard scrolling
+    kFistMeasured = 1 << 5,    // open vs closed was measured; prediction-only samples never release a flick
 };
 
 #pragma pack(push, 1)

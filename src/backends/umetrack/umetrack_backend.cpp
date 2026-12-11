@@ -28,6 +28,8 @@
 #include <vector>
 
 #include "backends/backend.h"
+#include "backends/hand_visibility.h"
+#include "backends/umetrack/close_hand_recovery.h"
 #include "backends/mediapipe/hand_fusion.h"
 #include "backends/mediapipe/mp_hands.h"
 #include "backends/ort_session.h"
@@ -35,6 +37,7 @@
 #include "backends/umetrack/microgestures.h"
 #include "backends/umetrack/ume_geometry.h"
 #include "common/cpu_place.h"
+#include "common/latency_window.h"
 #include "common/png_writer.h"
 #include "gestures/one_euro.h"
 
@@ -66,6 +69,11 @@ float thumb_to_index_mm(const std::array<Vec3, kMpJoints>& mp) {
     return best * 1000.0f;
 }
 
+struct SelectedCrop {
+    CropCamera geometry;
+    int camera;
+};
+
 struct Track {
     bool active = false;
     bool right = false;
@@ -74,15 +82,20 @@ struct Track {
     std::array<Vec3, kLandmarks> seed_points{};  // MediaPipe landmarks for the first frame's crops
     bool seeded = false;                        // first frame: crops from seed_points, no memory
     bool guess = false;                         // started from Meta's box alone: hidden until the model is sure
+    bool probe = false;                         // one camera measurement at a proposed location, never a pose itself
+    bool wide_probe = false;                    // widen only this probe's crop around the last confirmed hand
     std::array<float, 128> mv{};                // this frame's image features (Meta V32), for microgestures
     bool mv_fresh = false;
-    std::vector<float> mem = std::vector<float>(kMem, 0.0f);
+    std::vector<float> mem;  // input is zero-filled until the first successful estimate
     Mat4 prev_cam0;
     bool has_mem = false;
+    bool invalid_output = false;
+    bool implausible = false;
     int frames = 0, misses = 0, lost_views = 0;
     uint64_t gen = 0;              // changes when a new hand starts in this slot (stale check results are ignored)
     int last_check_frame = -1000;
     float last_presence = 1;
+    int64_t presence_ts = 0;  // timestamp of a real independent landmark check
     std::array<Vec3, kMpJoints> mp{};          // last output, MediaPipe order, head frame
     std::array<Vec3, kLandmarks> landmarks_ume{};  // last output, UmeTrack order
     float sigma = 0;                           // network's mean landmark uncertainty
@@ -91,6 +104,8 @@ struct Track {
     std::array<Vec3, kMpJoints> good_mp{};     // last confident pose (tracking frame), its velocity and time
     Vec3 good_vel{};
     int64_t good_ts = 0;
+    int64_t strict_ts = 0;  // only a normal, confident image can renew continuity
+    bool pose_only = false;
     int good_frames = 0;                       // confident frames in a row before it (Meta caps at 5)
     bool hiding = false;                       // currently hidden from the output (unsure past the bridge); for the log
     int64_t hide_ts = 0;                       // when it was hidden
@@ -119,17 +134,44 @@ struct Track {
     // whether this frame skipped the network for this hand.
     std::array<Vec3, kMpJoints> prev_rel{};
     float finger_move = 1;
-    bool skip = false, skipped_last = false;
+    bool skip = false;
     int skip_run = 0;  // frames skipped in a row (half-rate: 1; with umetrack_emm_third_rate: up to 2)
     // Easing the jump when the hand goes from two camera views to one or back (umetrack_view_change_ease_ms).
     int last_views = 0;
     Vec3 view_off{}, out_c{}, out_vel{};
     int64_t view_off_ts = 0, out_ts = 0;
     // this frame's work
-    std::vector<CropCamera> crops;
-    std::vector<int> crop_cams;
-    std::vector<int> prev_cams;  // the cameras the last network run used (for the log)
-    std::vector<float> pixels;
+    std::vector<SelectedCrop> crops;
+    std::array<int, 2> prev_cams{-1, -1};  // the cameras the last network run used (for the log)
+    std::vector<float> debug_pixels;
+};
+
+struct PoseTensors {
+    explicit PoseTensors(int views) : images{"images", {0, views, kCropSize, kCropSize}, {}},
+                                      xf_view{"xf_view", {0, views, 4, 4}, {}} {
+        inputs.reserve(7);
+        outputs.reserve(6);
+    }
+
+    void prepare(int64_t hands, int64_t mem_hw, bool existence, bool gesture_features) {
+        inputs.assign({&images, &xf_view, &mem_in, &xf_mem, &axes, &rest});
+        if (images.shape[1] == 2) inputs.insert(inputs.begin() + 2, &xf_canon);
+        mem_in.shape[2] = mem_in.shape[3] = mem_hw;
+        for (auto* t : inputs) {
+            t->shape[0] = hands;
+            if (t != &images) t->data.clear();  // the crops were written directly into images
+        }
+        outputs.assign({&ja, &wp, &sg, &mo});
+        if (existence) outputs.push_back(&he);
+        if (gesture_features) outputs.push_back(&mvf);
+    }
+
+    Tensor images, xf_view, xf_canon{"xf_canon", {0, 4, 4}, {}},
+        mem_in{"mem_in", {0, 18, 0, 0}, {}}, xf_mem{"xf_mem", {0, 4, 4}, {}},
+        axes{"skel_axes", {0, 22, 3}, {}}, rest{"skel_rest", {0, 22, 3}, {}};
+    Tensor ja{"joint_angles", {}, {}}, wp{"wrist_pts", {}, {}}, sg{"sigmas", {}, {}}, mo{"mem_out", {}, {}},
+        he{"hand_existence", {}, {}}, mvf{"mv_img_features", {}, {}};
+    std::vector<Tensor*> inputs, outputs;
 };
 
 class UmeTrackBackend : public Backend {
@@ -152,13 +194,16 @@ public:
         check_every_ = std::max(0, cfg.get_int("umetrack_check_every", meta ? 0 : 4));
         existence_min_ = static_cast<float>(cfg.get_double("umetrack_existence_min", 0.5));  // Meta's gate
         search_interval_ms_ = cfg.get_double("umetrack_search_interval_ms", 1000);
+        reacquire_ms_ = std::clamp(cfg.get_double("umetrack_reacquire_ms", 125), 50.0, 1000.0);
+        independent_recovery_ = cfg.get_bool("umetrack_independent_recovery", false);
+        wide_recovery_ = cfg.get_bool("umetrack_wide_recovery", false);
         // Right after a hand is found the other one is usually coming up too: search faster for a few seconds.
         after_find_s_ = cfg.get_double("umetrack_search_after_find_s", 3);
         after_find_ms_ = cfg.get_double("umetrack_search_after_find_ms", 250);
         // Idle (power): no hand seen for idle_search_after_s -> search only every idle_search_ms (0 = keep searching
         // back to back). A hand coming back is then found within about idle_search_ms plus one search (~20 ms with
         // Meta's detector in ncnn: 100 ms costs less CPU than 200 ms did with the ~60 ms ONNX Runtime search).
-        // Half-rate when steady (power, off by default): a hand that is sure, slow (< umetrack_half_rate_speed m/s)
+        // Half-rate when steady: a hand that is sure, slow (< umetrack_half_rate_speed m/s)
         // and with still fingers (< umetrack_half_rate_finger_mm per frame) runs the network every other frame; in
         // between it's moved on by its velocity. Back to every frame as soon as it moves.
         half_rate_ = cfg.get_bool("umetrack_half_rate", true);  // on by default since 2026-11-24 (Minty's tuning)
@@ -172,8 +217,7 @@ public:
         mid_speed_ = static_cast<float>(cfg.get_double("umetrack_mid_rate_speed", 0.30));
         // Resting hands (power): a hand low in your view (wrist more than umetrack_low_hand_m below your eyes, in
         // the head's frame: at your side or in your lap while you look ahead) with the thumb away from the index
-        // runs the network every other frame even while it moves. Looking at the hand, raising it, or bringing the
-        // thumb to the index (pinch, microgestures) puts it straight back on every frame. 0 = off.
+        // may skip only while the wrist and fingers are steady. 0 = off.
         // 0.40: Minty's hand resting on her lap read 0.44-0.49 m below the eyes; in use, 0.20-0.35 (log, 2026-11-24).
         low_hand_m_ = static_cast<float>(cfg.get_double("umetrack_low_hand_m", 0.40));
         low_thumb_mm_ = static_cast<float>(cfg.get_double("microgesture_thumb_mm", 30));  // the same "thumb near" as taps
@@ -197,11 +241,14 @@ public:
         crop_lead_ = static_cast<float>(cfg.get_double("umetrack_crop_lead", 1.0));
         doubt_sigma_ = static_cast<float>(cfg.get_double("umetrack_doubt_unc", 0.017));
         doubt_frames_ = std::max(1, cfg.get_int("umetrack_doubt_frames", 3));
-        bridge_ms_ = cfg.get_double("umetrack_bridge_ms", 150);
+        bridge_ms_ = cfg.get_double("umetrack_bridge_ms", 40);
+        close_bridge_ms_ = cfg.get_double("umetrack_close_bridge_ms", 90);
+        close_blend_ms_ = std::clamp(cfg.get_double("umetrack_close_blend_ms", 55), 0.0, 120.0);
+        close_crops_ = cfg.get_bool("umetrack_close_crops", false);
         confident_check_factor_ = std::max(1, cfg.get_int("umetrack_confident_check_factor", 2));
         size_final_ = std::max(size_samples_, cfg.get_int("umetrack_size_samples_final", 500));
         min_visible_ = cfg.get_int("umetrack_min_visible_landmarks", 11);
-        view_ease_ms_ = static_cast<float>(cfg.get_double("umetrack_view_change_ease_ms", 250));
+        view_ease_ms_ = static_cast<float>(cfg.get_double("umetrack_view_change_ease_ms", 65));
         strayed_m_ = static_cast<float>(cfg.get_double("umetrack_strayed_m", 0.15));
         // A spot where a new hand turned out not to be one (implausible pose, or Meta's model clearly saw no hand) is
         // rested this long (seconds, 0 = off): finds there are skipped. Short on purpose: a long memory (Meta's
@@ -251,7 +298,7 @@ public:
         digits_[0] = thumb_scale_;
         generic_ = skel;
         scale_ = scale;
-        skel_ = skel.scaled(scale).with_digits(digits_);
+        update_skeleton();
         std::string suffix = model == "float" || model == "meta" ? ".onnx" : model == "int8_fine" ? "_int8_fine.onnx" : "_int8.onnx";
         std::string prefix = dir + (meta ? "/fwdpe_" : "/umetrack_");
         // umetrack_backbone: the image backbone in ncnn and the rest in ONNX Runtime (split_net.h; files from
@@ -389,6 +436,7 @@ public:
             error = "MediaPipe (hand finder): " + error;
             return false;
         }
+        cfg.note_requested(fcfg);
         for (size_t i = 0; i < rig.cameras.size(); ++i) {
             const CameraCalibration& c = rig.cameras[i];
             if (!c.calibrated) continue;
@@ -399,6 +447,8 @@ public:
             s.height = c.height;
             s.head_from_camera = Mat4::from_pose(c.head_from_camera);
             cams_.push_back(s);
+            visibility_.cameras.push_back(c);
+            projections_.emplace_back(s.kb4);
             names_.push_back(c.name);
         }
         if (cams_.empty()) {
@@ -420,24 +470,29 @@ public:
     bool idle() const override { return !tracks_[0].active && !tracks_[1].active && !bg_.valid() && finder_->idle(); }
 
     BackendOutput process(const BackendInput& in) override {
+        // Preserve the last controller position while a resting controller is being checked. The new sample
+        // deliberately masks positions of unpaused hands, so remember this before replacing ctl_valid_.
         if (in.paused != paused_) {
             for (int s = 0; s < 2; ++s) {
                 bool now = in.paused & (1 << s), was = paused_ & (1 << s);
-                if (now && !was) drop(s, "controller in hand");
+                if (now == was) continue;
+                ++search_epoch_;
+                priority_start_[s] = {};
+                close_recovery_[s] = {};
+                if (now) drop(s, "controller in hand");
+                if (independent_recovery_) recovery_[s] = {};
+                rejected_seeds_ &= ~(1u << s);
                 // Controller resting (maybe put down): look for the hand at once (then every idle_search_ms while
                 // it rests, start_background()).
                 if (!now && was) {
                     auto t = Clock::now();
                     last_search_ = Clock::time_point{};
-                    bool first = t - last_fast_[s] > std::chrono::seconds(5);
-                    if (first) last_fast_[s] = t;
                     // While held, finds of the hand around the controller were turned down by the model, and their
                     // spots rested: the hand that just let go was then skipped there for up to 1.5 s (Minty,
                     // 2026-12-06: dozens of "recent non-hand spot" skips right before each switch). Forget the
                     // spots around the controller (others stay), and treat it as where this hand was just lost
-                    // (no new rest spots there for 3 s). Same once-per-5 s limit: in a game it would otherwise
-                    // keep the model re-checking the gripping hand at every rest.
-                    if (first && room_ && (ctl_valid_ & (1 << s))) {
+                    // (no new rest spots there for 3 s), also when the same controller rests twice in quick succession.
+                    if (room_ && (ctl_valid_ & (1 << s))) {
                         Vec3 c = ctl_[s];
                         rest_spots_.erase(std::remove_if(rest_spots_.begin(), rest_spots_.end(),
                                                          [&](const Spot& sp) { return distance(sp.pos, c) < 0.30f; }),
@@ -470,6 +525,24 @@ public:
         frame_searching_ = bg_.valid();  // a search/check from an earlier frame is still running
         ++frame_;
         int64_t ts = in.frames.empty() ? 0 : in.frames[0].timestamp_ns;
+        if (ts && cur_ts_ && (ts - cur_ts_ > 500'000'000 || ts + 50'000'000 < cur_ts_)) {
+            // After a camera interruption or re-enabling tracking, old crops and temporal model state can
+            // follow empty space. Keep the last confirmed locations as hints, then look on the new frames.
+            for (int s = 0; s < 2; ++s) {
+                drop(s, "camera stream interrupted");
+                close_recovery_[s] = {};
+                // Deadlines and timestamps from the old camera clock cannot order new images.
+                if (ts < cur_ts_) recovery_[s] = {};
+                else recovery_[s].next = 0;
+                priority_start_[s] = {};
+            }
+            priority_side_ = -1;
+            ++search_epoch_;
+            last_search_ = {};
+            rest_spots_.clear();
+            rejected_seeds_ = 0;
+            frame_dt_ = 0;
+        }
         if (cur_ts_ && ts > cur_ts_ && ts - cur_ts_ < 100'000'000) {  // the cameras' frame interval, smoothed
             float dt = static_cast<float>(ts - cur_ts_) * 1e-9f;
             frame_dt_ = frame_dt_ > 0 ? frame_dt_ + 0.05f * (dt - frame_dt_) : dt;
@@ -479,27 +552,39 @@ public:
         // Room space when the SteamVR driver sends head poses: hands stay put when the head turns, so crops land on
         // them and UmeTrack's memory sees real hand motion. Without head poses, everything is head-relative.
         if (in.head_valid != room_) {
+            ++search_epoch_;
+            rest_spots_.clear();
+            last_search_ = {};
+            rejected_seeds_ = 0;
             for (int s2 = 0; s2 < 2; ++s2) drop(s2, in.head_valid ? "switching to room space" : "head poses stopped");
+            // These positions were measured in the old coordinate system.
+            for (int s = 0; s < 2; ++s) {
+                seen_valid_[s] = lost_valid_[s] = false;
+                recovery_[s] = {};
+                close_recovery_[s] = {};
+                priority_start_[s] = {};
+            }
             std::fprintf(stderr, "fht-trackerd: umetrack: tracking %s\n",
                          in.head_valid ? "in room space (head poses from SteamVR)" : "relative to the headset (no head poses)");
             room_ = in.head_valid;
         }
         world_from_head_ = room_ ? in.head : Pose{};
-        fcams_ = world_cams(world_from_head_);
+        head_from_world_ = inverse(world_from_head_);
+        world_cams(world_from_head_, fcams_);
         up_world_ = rotate(world_from_head_.orientation, {0, 1, 0});
-        std::vector<const CameraFrame*> img(cams_.size(), nullptr);
-        for (size_t k = 0; k < cams_.size(); ++k)
-            for (auto& f : in.frames)
-                if (f.camera_index == cams_[k].index) img[k] = &f;
+        auto& img = frame_images_;
+        map_frames(in, img);
 
         // 1. Results from the background work (MediaPipe search and presence checks), then start the next batch.
         //    It runs beside the tracking so its 15-50 ms never delay a frame.
         collect_background();
         start_background(in);
+        try_recovery_crops();
         collect_size();
 
         // 2. Crops for every followed hand.
         auto t_crop = Clock::now();
+        for (auto& sides : view_hands_) sides.clear();
         for (int s = 0; s < 2; ++s) {
             Track& t = tracks_[s];
             t.skip = false;
@@ -511,67 +596,129 @@ public:
             // More skips in a row (umetrack_emm_third_rate; fast camera mode: up to umetrack_fast_steady_ms between
             // real frames) only while the motion model says the hand stays steady.
             const float hf = half_finger_ * finger_scale_;
-            const bool steady_now = length(t.vel) < half_speed_ && t.finger_move < hf;
+            const float speed = length(t.vel);
+            const bool steady_now = speed < half_speed_ && t.finger_move < hf;
             // Middle tier (with the motion model): a hand moving at a moderate pace skips one frame, never two in a
             // row; the frame between is the model's prediction one frame ahead.
-            const bool mid_now = !steady_now && mid_speed_ > 0 && emm_on_ && emm_fill_ && length(t.vel) < mid_speed_ &&
+            const bool mid_now = !steady_now && mid_speed_ > 0 && emm_on_ && emm_fill_ && speed < mid_speed_ &&
                                  t.finger_move < 2 * hf;
             bool again = steady_now && t.skip_run >= 1 && t.skip_run < max_skips_ && emm_ready && emm_on_ && emm_still(t);
-            bool settled = emm_ready && (t.skip_run == 0 || again) && !t.guess && t.frames > 10 && t.doubt == 0;
+            bool settled = emm_ready && (t.skip_run == 0 || again) && !t.guess && t.frames > 10 && t.doubt == 0 && !t.pose_only;
             // Not while Meta's gesture model runs and the thumb is near the index: a tap or swipe starts with small
             // movements (under the finger threshold), and the model wants every frame (as resting hands, below).
             bool gesture_ready = mg_.active() && thumb_to_index_mm(t.mp) <= std::max(low_thumb_mm_, 1.0f);
             if (settled && half_rate_ && !gesture_ready && t.sigma > 0 && t.sigma < confident_sigma_ &&
                 (steady_now || (mid_now && t.skip_run == 0))) {
-                t.skip = t.skipped_last = true;
+                t.skip = true;
                 if (++t.skip_run >= 2) ++stats_.second_skipped;
                 ++(steady_now ? stats_.half_skipped : stats_.mid_skipped);
                 continue;
             }
-            if (settled && low_hand_m_ > 0 && is_low(t)) {
-                t.skip = t.skipped_last = true;
+            if (settled && steady_now && low_hand_m_ > 0 && is_low(t)) {
+                t.skip = true;
                 if (++t.skip_run >= 2) ++stats_.second_skipped;
                 ++stats_.low_skipped;
                 continue;
             }
-            t.skipped_last = false;
             t.skip_run = 0;
             if (!place_crops(t, img)) {
+                if (t.probe) { t.active = false; continue; }
                 if (++t.lost_views >= 3) drop(s, "out of view");
                 continue;
             }
             t.lost_views = 0;
+            if (t.probe && t.wide_probe) ++stats_.wide_probes[s];
             ++stats_.net_frames;
-            if (!t.prev_cams.empty() && t.crop_cams != t.prev_cams) ++stats_.cam_changes;
-            t.prev_cams = t.crop_cams;
+            const std::array<int, 2> cameras{t.crops.front().camera, t.crops.size() == 2 ? t.crops.back().camera : -1};
+            if (t.prev_cams[0] >= 0 && cameras != t.prev_cams) ++stats_.cam_changes;
+            t.prev_cams = cameras;
+            view_hands_[t.crops.size() - 1].push_back(s);
         }
-        stats_.crop_ms += ms_since(t_crop);
+        for (size_t vi = 0; vi < view_hands_.size(); ++vi) {
+            const auto& sides = view_hands_[vi];
+            if (sides.empty()) continue;
+            const size_t views = vi + 1;
+            auto& pixels = pose_tensors_[vi].images.data;
+            pixels.resize(sides.size() * views * kPx);
+            for (size_t b = 0; b < sides.size(); ++b) {
+                Track& t = tracks_[sides[b]];
+                auto dst = pixels.data() + b * views * kPx;
+                for (size_t v = 0; v < views; ++v) {
+                    const auto& crop = t.crops[v];
+                    const int k = crop.camera;
+                    warp_crop(fcams_[k], projections_[k], crop.geometry, img[k]->data, img[k]->stride, dst + v * kPx);
+                }
+                if (!debug_dir_.empty()) t.debug_pixels.assign(dst, dst + views * kPx);
+            }
+        }
+        const double crop_ms = ms_since(t_crop);
+        stats_.crop_ms += crop_ms;
 
         // 3. Network: hands batched by how many views they have (1 or 2), both batches at once.
         auto t_net = Clock::now();
-        std::vector<int> by_views[2];
-        for (int s = 0; s < 2; ++s)
-            if (tracks_[s].active && !tracks_[s].skip && !tracks_[s].crops.empty())
-                by_views[tracks_[s].crops.size() - 1].push_back(s);
-        std::future<void> other;
+        const auto& by_views = view_hands_;
+        std::string net_error[2];
+        SplitNet::Timing timing[2];
+        std::future<std::string> other;
         if (!by_views[0].empty() && !by_views[1].empty())
-            other = std::async(std::launch::async, [this, &by_views] { run_net(0, by_views[0]); });
+            other = std::async(std::launch::async, [this, &by_views, &timing] { return run_net(0, by_views[0], timing[0]); });
         else if (!by_views[0].empty())
-            run_net(0, by_views[0]);
-        if (!by_views[1].empty()) run_net(1, by_views[1]);
-        if (other.valid()) other.get();
-        stats_.net_ms += ms_since(t_net);
+            net_error[0] = run_net(0, by_views[0], timing[0]);
+        if (!by_views[1].empty()) net_error[1] = run_net(1, by_views[1], timing[1]);
+        if (other.valid()) net_error[0] = other.get();
+        const double net_ms = ms_since(t_net);
+        if (by_views[0].size() + by_views[1].size() == 2 && net_error[0].empty() && net_error[1].empty()) {
+            stats_.two_hand_crop.add(crop_ms);
+            stats_.two_hand_net.add(net_ms);
+            stats_.two_hand_backbone.add(std::max(timing[0].backbone_ms, timing[1].backbone_ms));
+            stats_.two_hand_head.add(std::max(timing[0].head_ms, timing[1].head_ms));
+        }
+        for (int v = 0; v < 2; ++v) {
+            for (int s : by_views[v])
+                if (tracks_[s].invalid_output) drop(s, "invalid pose output");
+            if (net_error[v].empty()) continue;
+            if (net_error[v] != last_err_) std::fprintf(stderr, "fht-trackerd: umetrack: %s\n", net_error[v].c_str());
+            last_err_ = std::move(net_error[v]);
+            for (int s : by_views[v]) drop(s, "network error");
+        }
+        stats_.net_ms += net_ms;
         ++stats_.frames;
 
-        // 4. Hands that can't be real (behind the face, out of reach, wrong size).
-        for (int s2 = 0; s2 < 2; ++s2)
-            if (tracks_[s2].active && tracks_[s2].frames > 0 && !plausible(to_head(tracks_[s2].mp))) {
+        // Only the pose network's measurement on this image can end a loss. A speculative crop
+        // gets one try, never trains the false-find cache and cannot displace the other hand.
+        for (int s = 0; s < 2; ++s) {
+            Track& t = tracks_[s];
+            if (!t.active || !t.probe) continue;
+            const Track& other = tracks_[1 - s];
+            const auto measured = to_head(t.mp);
+            // A close match to a recent, confirmed wrist can use the normal tracking
+            // uncertainty limit. A new location still needs the tighter probe limit.
+            const auto& prior = recovery_[s];
+            const bool near = prior.ts > 0 && cur_ts_ >= prior.ts && cur_ts_ - prior.ts < 2'000'000'000 &&
+                              t.existence >= 0.90f && distance(t.mp[0], prior.mp[0]) < 0.06f;
+            if (!t.good_ts || t.good_ts != cur_ts_ || !(near || (t.existence >= 0.80f && t.sigma < 0.014f)) ||
+                t.implausible || length(measured[0]) > max_reach_m_ ||
+                (other.active && distance(t.mp[0], other.mp[0]) < 0.08f)) {
+                t.active = false;
+                continue;
+            }
+            if (t.wide_probe) ++stats_.wide_accepted[s];
+            t.probe = false;
+        }
+
+        // 4. Hands outside the calibrated side views, out of reach or the wrong size.
+        for (int s2 = 0; s2 < 2; ++s2) {
+            const Track& t = tracks_[s2];
+            if (!t.active || t.frames == 0) continue;
+            const bool implausible = t.pos_ts == cur_ts_ ? t.implausible : !plausible_hand(to_head(t.mp), visibility_);
+            if (implausible) {
                 // A new hand that's implausible from the start was probably never a hand: the same spot was found
                 // and dropped again every search (Minty's log: 13 times in 2 s at the edge of one camera). Rest that
                 // spot for a moment (it's retried after umetrack_rest_s, so a real hand there comes back).
                 if (tracks_[s2].frames < 10) rest_spot(tracks_[s2]);
                 drop(s2, "implausible pose");
             }
+        }
         // Two tracks on one hand (Meta's rule): wrists within 50 mm while either is new (< 5 frames) -> drop the
         // newer; both established and within 25 mm -> drop the less certain one.
         if (tracks_[0].active && tracks_[1].active && tracks_[0].frames > 0 && tracks_[1].frames > 0) {
@@ -631,13 +778,13 @@ public:
         if (mg_.active()) {
             for (int s = 0; s < 2; ++s) {
                 Track& t = tracks_[s];
-                bool ok = t.active && t.mv_fresh && t.doubt == 0;
+                bool ok = t.active && t.mv_fresh && t.doubt == 0 && !t.pose_only;
                 if (ok) {
                     mg_.push(s, cur_ts_, t.angles.data(), t.mv.data());
                     mg_.support(s, thumb_to_index_mm(t.mp));
                 } else if (!t.active || t.doubt >= doubt_frames_) {
                     mg_.lost(s);
-                } else if (t.doubt > 0) {
+                } else if (t.doubt > 0 || t.pose_only) {
                     // Only a doubtful pose is unsure: a frame half-rate skipped isn't (that blocked nearly every tap).
                     mg_.unsure(s, cur_ts_);
                 }
@@ -658,6 +805,7 @@ public:
 
         // 5. Output.
         BackendOutput o;
+        CloseHandRecovery::Points displayed[2]{};
         o.hands[0].side = Side::Left;
         o.hands[1].side = Side::Right;
         for (int s = 0; s < 2; ++s) {
@@ -666,10 +814,12 @@ public:
             if (t.guess) {
                 if (t.good_frames == 0) {
                     // A guess Meta's model scores as clearly not a hand is dropped early instead of after
-                    // doubt_frames: each frame it lives costs a full tracking run. Not on its first run: a real hand
-                    // seeded from the guessed average pose can score low until the model has seen it twice.
-                    if (t.doubt >= doubt_frames_ || (t.frames >= 2 && t.existence < guess_reject_)) {
+                    // doubt_frames. Give it two runs unless we have a confirmed location to try next.
+                    const auto& hint = recovery_[s];
+                    const bool returning = hint.ts && cur_ts_ >= hint.ts && cur_ts_ - hint.ts < 2'000'000'000;
+                    if (t.doubt >= doubt_frames_ || ((returning || t.frames >= 2) && t.existence < guess_reject_)) {
                         ++stats_.guesses_rejected;
+                        rejected_seeds_ |= 1u << s;
                         if (t.existence < guess_reject_) rest_spot(t);  // clearly no hand there (not just slow to be sure)
                         drop(s, "Meta's model saw no hand at the detector's find");
                     }
@@ -678,28 +828,30 @@ public:
                 t.guess = false;
                 ++stats_.guesses_kept;
             }
-            bool bridge = false;
-            if (t.doubt >= doubt_frames_) {
-                // Probably lost. Like Meta's tracker, bridge a short gap with the last good pose moved by its velocity
-                // (up to bridge_ms_, less for a hand seen only briefly); after that report nothing rather than guesses.
-                double age = static_cast<double>(cur_ts_ - t.good_ts) * 1e-6;
-                double allowed = bridge_ms_ * std::min(t.good_frames, 5) / 5.0;
-                if (t.good_ts == 0 || age > allowed) {
-                    ++stats_.hidden;  // tracked but too unsure to show: an invisible dropout unless counted
-                    if (t.hiding && hidden_drop_ms_ > 0 && (cur_ts_ - t.hide_ts) * 1e-6 > hidden_drop_ms_) {
-                        ++stats_.hidden_dropped;
-                        drop(s, "unsure for too long");
-                        continue;
-                    }
-                    if (!t.hiding) {
-                        t.hiding = true;
-                        t.hide_ts = cur_ts_;
-                        std::fprintf(stderr, "fht-trackerd: umetrack: hiding the %s hand (unsure for %s, unc %.3f, limit %.3f)\n",
-                                     s ? "right" : "left", age < 0 || age > 10000 ? "a while" : (std::to_string(static_cast<int>(age)) + " ms").c_str(), t.sigma, doubt_sigma_);
-                    }
+            const bool missing = t.lost_views || t.doubt > 0;
+            const auto strict_age = cur_ts_ - t.strict_ts;
+            const bool bridge = missing && t.strict_ts && can_predict_missing_hand(t.good_frames, strict_age, bridge_ms_);
+            if (missing && !bridge) {
+                if (t.lost_views || t.doubt < doubt_frames_) continue;
+                ++stats_.hidden;
+                if (t.hiding && hidden_drop_ms_ > 0 && (cur_ts_ - t.hide_ts) * 1e-6 > hidden_drop_ms_) {
+                    ++stats_.hidden_dropped;
+                    drop(s, "unsure for too long");
                     continue;
                 }
-                bridge = true;
+                if (!t.hiding) {
+                    // Restart a drifting crop from the last reliable location.
+                    if (guess_seeds_) {
+                        drop(s, "retrying last confirmed crop");
+                        continue;
+                    }
+                    remember_confirmed(s);
+                    t.hiding = true;
+                    t.hide_ts = cur_ts_;
+                    std::fprintf(stderr, "fht-trackerd: umetrack: hiding the %s hand (unc %.3f, limit %.3f)\n",
+                                 s ? "right" : "left", t.sigma, doubt_sigma_);
+                }
+                continue;
             }
             if (t.hiding && !bridge) {
                 t.hiding = false;
@@ -710,16 +862,22 @@ public:
             h.presence = t.last_presence;
             h.cameras = static_cast<int>(t.crops.size());
             std::array<Vec3, kMpJoints> shift{};  // what view-change easing moved this frame (the look-ahead gets it too)
-            if (bridge && emm_on_ && emm_bridge_ && t.emm_n >= 2) {
-                // Meta's way: bridge with the motion model's prediction (fingers keep moving too).
-                h.joints = to_head(emm_mp(t, cur_ts_));
-                ++stats_.bridged;
-                ++stats_.emm_bridged;
-            } else if (bridge) {
+            if (bridge) {
                 float age = static_cast<float>(cur_ts_ - t.good_ts) * 1e-9f;
-                std::array<Vec3, kMpJoints> w = t.good_mp;
-                for (auto& q : w) q = q + t.good_vel * age;
-                h.joints = to_head(w);
+                auto predicted = t.good_mp;
+                Vec3 move = t.good_vel * age;
+                const float reach = length(move);
+                if (reach > 0.045f) move = move * (0.045f / reach);
+                for (auto& joint : predicted) joint = joint + move;
+                if (emm_on_ && emm_bridge_ && t.emm_n >= 2 && t.emm_ts == t.strict_ts) {
+                    const auto learned = emm_mp(t, cur_ts_);
+                    if (plausible_short_prediction(t.good_mp, learned)) {
+                        predicted = learned;
+                        ++stats_.emm_bridged;
+                    }
+                }
+                h.joints = to_head(predicted);
+                displayed[s] = predicted;
                 ++stats_.bridged;
             } else if (t.skip && t.fill_ok) {
                 // Half-rate frame with the motion model: its prediction for this frame (fingers keep moving).
@@ -735,25 +893,33 @@ public:
                 std::array<Vec3, kMpJoints> w = t.mp;
                 ease_view_change(t, w);
                 for (int j = 0; j < kMpJoints; ++j) shift[j] = w[j] - t.mp[j];
+                displayed[s] = w;
                 h.joints = to_head(w);
             }
             // No smoothing here: the drivers smooth in room space (head turns don't drag the hands).
             last_ns_[s] = ts;
             o.hands[s] = mediapipe::to_openxr(h, ts);
+            o.hands[s].pose_only = t.pose_only || bridge;
+            o.hands[s].predicted = bridge || t.skip;
             // Look-ahead (umetrack_emm_lookahead): the motion model's hand one frame later, so the drivers can blend
             // towards it instead of waiting for the next camera frame.
-            if (emm_on_ && emm_ahead_ && t.emm_n >= 2 && !t.guess) {
-                int64_t dt = static_cast<int64_t>(t.emm_dt * 1e9f);
+            if (emm_on_ && emm_ahead_ && t.emm_n >= 2 && !t.guess &&
+                !t.pose_only && !bridge && t.emm_ts == cur_ts_) {
+                int64_t dt = static_cast<int64_t>(std::clamp(t.emm_dt, 0.005f, 0.050f) * 1e9f);
                 std::array<Vec3, kMpJoints> pw = emm_mp(t, cur_ts_ + dt);
-                for (int j = 0; j < kMpJoints; ++j) pw[j] = pw[j] + shift[j];
-                Hand3D ha = h;
-                ha.joints = to_head(pw);
-                o.ahead[s] = mediapipe::to_openxr(ha, ts + dt);
-                o.has_ahead[s] = true;
-                ++stats_.emm_ahead;
+                if (plausible_short_prediction(t.mp, pw)) {
+                    for (int j = 0; j < kMpJoints; ++j) pw[j] = pw[j] + shift[j];
+                    Hand3D ha = h;
+                    ha.joints = to_head(pw);
+                    o.ahead[s] = mediapipe::to_openxr(ha, ts + dt);
+                    o.has_ahead[s] = true;
+                    ++stats_.emm_ahead;
+                }
             }
         }
-        debug_dump(img);
+        apply_close_recovery(o, displayed, ts);
+        if (independent_recovery_ && finish_recovery_frame()) start_background(in);
+        debug_dump();
         still_test();
         report();
         for (int s = 0; s < 2; ++s) {
@@ -765,34 +931,77 @@ public:
     }
 
 private:
-    std::vector<SourceCamera> world_cams(const Pose& world_from_head) const {
-        std::vector<SourceCamera> out = cams_;
+    void apply_close_recovery(BackendOutput& out, CloseHandRecovery::Points (&displayed)[2], int64_t ts) {
+        for (int s = 0; s < 2; ++s) {
+            auto& hand = out.hands[s];
+            const Track& track = tracks_[s];
+            auto& recovery = close_recovery_[s];
+            auto& shown = displayed[s];
+            if (paused_ & (1 << s)) continue;
+            if (!hand.tracked || (hand.predicted && !track.skip)) {
+                CloseHandRecovery::Points estimated;
+                if (recovery.predict(ts, close_bridge_ms_, world_from_head_.position, estimated)) {
+                    const auto& other = out.hands[1 - s];
+                    // Do not display a second estimated hand on top of a
+                    // different, successfully measured wrist.
+                    if (!other.tracked || other.predicted ||
+                        distance(transform(head_from_world_, estimated[0]), other.pos(Joint::Wrist)) >= 0.05f) {
+                        Hand3D h;
+                        h.right = s == 1;
+                        h.joints = to_head(estimated);
+                        hand = mediapipe::to_openxr(h, ts);
+                        hand.pose_only = hand.predicted = true;
+                        out.has_ahead[s] = false;
+                        shown = estimated;
+                        ++stats_.close_bridged;
+                    }
+                }
+                recovery.missed(hand.tracked, ts, shown);
+                continue;
+            }
+            if (hand.predicted) continue;  // deliberate half-rate update, not a tracking loss
+            if (recovery.recover(ts, close_blend_ms_, world_from_head_.position, shown)) {
+                Hand3D h;
+                h.right = s == 1;
+                h.presence = hand.confidence;
+                h.joints = to_head(shown);
+                hand = mediapipe::to_openxr(h, ts);
+                hand.pose_only = true;
+                out.has_ahead[s] = false;
+                ++stats_.close_blended;
+            }
+            if (track.strict_ts == ts && ts > 0)
+                recovery.measure(ts, track.mp, world_from_head_.position);
+        }
+    }
+
+    void world_cams(const Pose& world_from_head, std::vector<SourceCamera>& out) const {
+        out = cams_;
         Mat4 w = Mat4::from_pose(world_from_head);
         for (auto& c : out) c.head_from_camera = w * c.head_from_camera;  // now world-from-camera
-        return out;
+    }
+
+    void map_frames(const BackendInput& in, std::vector<const CameraFrame*>& out) const {
+        out.assign(cams_.size(), nullptr);
+        for (size_t k = 0; k < cams_.size(); ++k)
+            for (const auto& frame : in.frames)
+                if (frame.camera_index == cams_[k].index) out[k] = &frame;
     }
     // Resting hand (umetrack_low_hand_m): wrist that far below the eyes in the head's frame, and the thumb tip
     // further than microgesture_thumb_mm from the index finger: not starting a pinch, not in a microgesture pose
     // (thumb swipes on the index with the hand in your lap stay at full rate; the gesture model needs every frame).
     bool is_low(const Track& t) const {
-        Vec3 wrist = to_head(t.mp)[0];
+        Vec3 wrist = transform(head_from_world_, t.mp[0]);
         return wrist.y < -low_hand_m_ && thumb_to_index_mm(t.mp) > std::max(low_thumb_mm_, 1.0f);
     }
 
     std::array<Vec3, kMpJoints> to_head(const std::array<Vec3, kMpJoints>& world) const {
-        Pose inv = inverse(world_from_head_);
         std::array<Vec3, kMpJoints> out{};
-        for (int j = 0; j < kMpJoints; ++j) out[j] = transform(inv, world[j]);
+        for (int j = 0; j < kMpJoints; ++j) out[j] = transform(head_from_world_, world[j]);
         return out;
     }
 
-    static bool plausible(const std::array<Vec3, kMpJoints>& j) {
-        float span = distance(j[0], j[12]);
-        return j[0].z < 0.10f && length(j[0]) < 1.1f && span > 0.06f && span < 0.30f;
-    }
-
     struct BgJob {
-        std::vector<std::vector<uint8_t>> pixels;  // owned copies of the frames
         BackendInput in;
         bool search = false;
         struct Check {
@@ -816,6 +1025,8 @@ private:
         int search_on = 0;  // where the search ran (sampled at its start and end): 0 fast cores, 1 slow, 2 both
         Pose world_from_head;  // at this job's frame
         bool room = false;
+        uint64_t search_epoch = 0;
+        unsigned search_sides = 0;
     };
 
     // " (fast cores 24 ms x7, slow cores 52 ms x3, both 30 ms x1)": where searches ran (the Frame's slow cores are
@@ -848,7 +1059,14 @@ private:
             ++stats_.checks;
             Track& t = tracks_[c.side];
             if (!t.active || t.gen != c.gen) continue;
+            // A delayed landmark check can miss a curled or edge-on hand right
+            // next to the lens. Do not let it evict a current verified track.
+            if (has_existence_ && t.existence >= 0.80f && t.doubt == 0 && t.good_frames >= 3) {
+                t.misses = 0;
+                continue;
+            }
             t.last_presence = c.presence;
+            t.presence_ts = job->in.frames.empty() ? 0 : job->in.frames.front().timestamp_ns;
             if (c.presence >= 0 && c.presence < min_presence_) {
                 // MediaPipe's check is weak on some poses (palm towards you, fist, edge-on). When UmeTrack itself
                 // is confident about the hand, ask for more misses in a row before believing it's gone.
@@ -871,17 +1089,33 @@ private:
         }
         // Your own hands first: closest found hand first, and nothing beyond arm's reach (other people's hands are
         // almost always further away than your wrist can get from your head).
-        std::vector<const HandState*> found;
+        if (job->search_epoch != search_epoch_) return;
+        struct SearchFind {
+            const HandState* hand;
+            bool landmark_verified;
+            bool detector_fallback = false;
+        };
+        std::vector<SearchFind> found;
         for (const HandState& h : job->found.hands)
-            if (h.tracked) found.push_back(&h);
+            if (h.tracked) found.push_back({&h, job->in.verify_detector_seeds});
         auto wrist_dist = [](const HandState* h) { return length(h->joints[static_cast<int>(Joint::Wrist)].pose.position); };
-        std::sort(found.begin(), found.end(), [&](auto a, auto b) { return wrist_dist(a) < wrist_dist(b); });
-        for (const HandState* hp : found) {
-            const HandState& h = *hp;
+        std::sort(found.begin(), found.end(), [&](const SearchFind& a, const SearchFind& b) {
+            return wrist_dist(a.hand) < wrist_dist(b.hand);
+        });
+        for (const HandState& candidate : job->found.recovery_candidates)
+            found.push_back({&candidate, job->in.verify_detector_seeds});
+        for (const HandState& candidate : job->found.recovery_detector_fallbacks)
+            found.push_back({&candidate, false, true});
+        if (found.empty()) return;
+        std::vector<SourceCamera> wc;
+        world_cams(job->world_from_head, wc);
+        unsigned cache_rechecks = 0;
+        for (const SearchFind& find : found) {
+            const HandState& h = *find.hand;
             int side = h.side == Side::Right ? 1 : 0;
             if (job->room != room_) continue;  // switched frames since this job started
             auto mp_head = mediapipe::from_openxr(h);
-            if (!plausible(mp_head)) continue;
+            if (!plausible_hand(mp_head, visibility_)) continue;
             if (length(mp_head[0]) > max_reach_m_) {
                 ++stats_.out_of_reach;
                 continue;
@@ -894,7 +1128,7 @@ private:
                 bool near = false;
                 Vec3 fcen = center_of(mp);
                 for (int k = 0; k < 2; ++k)
-                    if (room_ && (ctl_valid_ & (1 << k)) && distance(fcen, ctl_[k]) < 0.20f) near = true;
+                    if (room_ && (paused_ & ctl_valid_ & (1 << k)) && distance(fcen, ctl_[k]) < 0.20f) near = true;
                 if (near) {
                     ++stats_.near_controller;
                     continue;
@@ -902,7 +1136,7 @@ private:
             }
             // MediaPipe sometimes calls a hand the wrong side when re-finding it. If it's where the *other* hand
             // was just lost (and not where this side's was), it's the other hand.
-            {
+            if (!independent_recovery_ || job->in.missing_side < 0) {
                 auto now = Clock::now();
                 auto recent = [&](int sd, float r) {
                     return seen_valid_[sd] && std::chrono::duration<double>(now - seen_at_[sd]).count() < 2.0 &&
@@ -914,8 +1148,14 @@ private:
                     ++stats_.relabels;
                 }
             }
+            if (independent_recovery_ && !(job->search_sides & (1u << side))) continue;
             if (paused_ & (1 << side)) continue;  // holding a controller
-            bool replace = tracks_[side].active && tracks_[side].doubt >= doubt_frames_;
+            const Track& track = tracks_[side];
+            // A directed result is new camera evidence for this slot. Wait
+            // through one doubtful frame on its own, then try that candidate.
+            const bool directed_reinit = independent_recovery_ && job->in.missing_side == side &&
+                                         !track.guess && (track.lost_views || track.doubt >= 2);
+            bool replace = track.active && (track.doubt >= doubt_frames_ || directed_reinit);
             // A track that strayed off the hand (Minty's log: the right hand ran 30 cm down and left while UmeTrack
             // stayed sure of it): MediaPipe's check on it fails, and a fresh find of that side is somewhere else.
             bool strayed = false;
@@ -928,15 +1168,11 @@ private:
             bool taken = false;  // already followed under the other side?
             for (int k = 0; k < 2; ++k)
                 if (k != side && tracks_[k].active && distance(tracks_[k].mp[0], mp[0]) < 0.05f) taken = true;
-            if (!replace)
-                for (int k = 0; k < 2; ++k)
-                    if (k == side && tracks_[k].active && distance(tracks_[k].mp[0], mp[0]) < 0.10f) taken = true;
             // Meta's detector finds come with a guessed depth (from the box size), so a find of the hand we already
             // follow can land well over 5 cm from it, become a guessed "other" hand, and cost extra tracking runs
             // until it's rejected. With one hand up that happened at every search and made frames late (Minty's log:
             // ~90 hitches per 10 s). Depth is what's uncertain, not direction from the camera that found it, so a find
             // lying along a camera's line of sight to a hand we follow is that hand.
-            std::vector<SourceCamera> wc = world_cams(job->world_from_head);
             Vec3 fc = center_of(mp);
             for (int k = 0; k < 2 && !taken; ++k) {
                 if (!tracks_[k].active || (k == side && replace)) continue;
@@ -945,14 +1181,20 @@ private:
                     ++stats_.dupes;
                 }
             }
-            if (!taken) {
+            if (!taken && !find.landmark_verified) {
                 auto now = Clock::now();
                 rest_spots_.erase(std::remove_if(rest_spots_.begin(), rest_spots_.end(),
                                                  [&](const Spot& sp) { return now >= sp.until; }),
                                   rest_spots_.end());
+                // Rejected guesses have estimated depth. Restrict this cache to the actual rejected region and
+                // never let it hide a hand returning near its last confirmed position.
+                bool returning = lost_valid_[side] && now - lost_at_[side] < std::chrono::seconds(3) &&
+                                 distance(fc, lost_pos_[side]) < 0.20f;
                 for (const Spot& sp : rest_spots_)
-                    if (distance(sp.pos, fc) < 0.08f || same_spot(fc, sp.pos, wc)) {
+                    if (!returning && distance(sp.pos, fc) < 0.08f) {
                         ++stats_.rest_skipped;
+                        if (independent_recovery_ && side == job->in.missing_side)
+                            cache_rechecks |= 1u << side;
                         taken = true;
                         break;
                     }
@@ -960,10 +1202,21 @@ private:
             if (!taken && strayed) ++stats_.strayed;
             if (!taken && replace) ++stats_.refound;
             if (taken) continue;
+            if (replace) remember_confirmed(side);
             start_track(side, mp);
+            cache_rechecks &= ~(1u << side);
+            if (job->in.keep_recovery_candidates && find.hand != &job->found.hands[side])
+                ++stats_.recovery_alternatives[side];
+            if (find.detector_fallback) ++stats_.recovery_detector_fallbacks[side];
             ++stats_.seeds;
             last_seed_ = Clock::now();
+            if (job->in.missing_side == side) break;
         }
+        for (int side = 0; side < 2; ++side)
+            if ((cache_rechecks & ~rejected_seeds_) & (1u << side)) ++stats_.recovery_rechecks[side];
+        // A cached box can hide a real hand after it moves. Verify this side
+        // on a newer image when every available candidate was blocked.
+        rejected_seeds_ |= cache_rechecks;
     }
 
     void start_background(const BackendInput& in) {
@@ -972,12 +1225,28 @@ private:
         auto check_failing = [&](const Track& t) {
             return strayed_m_ > 0 && t.misses >= 2;
         };
-        bool doubtful = (tracks_[0].active && (tracks_[0].doubt >= doubt_frames_ || check_failing(tracks_[0]))) ||
-                        (tracks_[1].active && (tracks_[1].doubt >= doubt_frames_ || check_failing(tracks_[1])));
-        // A side holding a controller isn't looked for; with both paused there's no search at all.
-        bool free_side = (!tracks_[0].active && !(paused_ & 1)) || (!tracks_[1].active && !(paused_ & 2)) || doubtful;
+        // Start looking on the first miss, while the old crop still has a chance to recover.
+        // An unconfirmed seed never replaces a settled hand, or triggers a second search of its own.
+        unsigned missing = 0, reliable = 0;
+        for (int s = 0; s < 2; ++s) {
+            if (paused_ & (1 << s)) continue;
+            const Track& t = tracks_[s];
+            if (!t.active || (!t.guess && (t.doubt || t.lost_views || check_failing(t)))) missing |= 1u << s;
+            else if (!t.guess && t.good_ts) reliable |= 1u << s;
+        }
+        const int target = (missing == 1 && reliable == 2) ? 0 : (missing == 2 && reliable == 1) ? 1 : -1;
+        const bool free_side = missing != 0;
         bool any = tracks_[0].active || tracks_[1].active;
         auto now = Clock::now();
+        // Only a reliable pose resets its side's burst, never a succession of rejected crops.
+        for (int s = 0; s < 2; ++s) if (reliable & (1u << s)) priority_start_[s] = {};
+        priority_side_ = target;
+        if (target >= 0 && priority_start_[target] == Clock::time_point{}) {
+            priority_start_[target] = now;
+            last_search_ = {};
+        }
+        const bool burst = target >= 0 && now - priority_start_[target] < std::chrono::seconds(2);
+        const bool urgent = independent_recovery_ && target >= 0 && recovery_[target].search_pending;
         double since = std::chrono::duration<double, std::milli>(now - last_search_).count();
         // A doubtful hand (UmeTrack's uncertainty jumped: fast move, occlusion) gets an immediate search, so it's
         // re-found from the image instead of waiting out the presence checks.
@@ -1012,20 +1281,47 @@ private:
                                     idle_after_s_, idle_search_ms_);
         }
         double interval = search_interval_ms_;
+        if (any && free_side) interval = std::min(interval, reacquire_ms_);
         if (after_find_s_ > 0 && std::chrono::duration<double>(now - last_seed_).count() < after_find_s_)
             interval = std::min(interval, after_find_ms_);
-        job->search = free_side && (pace > 0 ? since >= pace : !any || doubtful || since >= interval);
-        for (int side = 0; side < 2; ++side) {
+        if (burst) interval = std::min(interval, 60.0);
+        job->search = free_side && (urgent || (pace > 0 ? since >= pace : !any || missing == 3 || since >= interval));
+        const bool directed = job->search && target >= 0;
+        if (directed) {
+            job->in.missing_side = target;
+            job->in.keep_recovery_candidates = independent_recovery_;
+            job->in.followed_wrist = transform(head_from_world_, tracks_[1 - target].good_mp[0]);
+            if (!guess_seeds_) {
+                // A public UmeTrack model has no existence output. Ask the
+                // landmark finder to verify the region before starting a track.
+                auto& hint = recovery_[target];
+                const bool recent = hint.ts && cur_ts_ >= hint.ts && cur_ts_ - hint.ts < 2'000'000'000;
+                const unsigned phase = recent ? hint.attempts++ % 4 : 1;
+                if (phase % 2 == 0) {
+                    job->in.search_hint = to_head(hint.mp);
+                    if (independent_recovery_ && wide_recovery_ && phase == 2)
+                        job->in.search_hint_scale = 1.25f;
+                } else {
+                    auto across = to_head(tracks_[1 - target].good_mp);
+                    for (auto& p : across) p.x = -p.x;
+                    if (distance(across[0], job->in.followed_wrist) >= 0.12f) job->in.search_hint = across;
+                }
+            }
+        }
+        // Deliver the find before doing optional checks or shape measurements.
+        for (int side = 0; !directed && side < 2; ++side) {
             Track& t = tracks_[side];
             // Meta's tracker has no separate presence model (the pose network says whether there's a hand). We keep
             // MediaPipe's check as a second opinion, but ask it less often while UmeTrack is confident.
             int every = t.sigma > 0 && t.sigma < confident_sigma_ ? check_every_ * confident_check_factor_ : check_every_;
             if (check_every_ == 0 || !t.active || t.frames == 0 || t.frames - t.last_check_frame < every) continue;
+            if (independent_recovery_ && t.guess) continue;
+            if (has_existence_ && t.existence >= 0.80f && t.doubt == 0 && t.good_frames >= 3) continue;
             t.last_check_frame = t.frames;
             job->checks.push_back({side, t.gen, t.mp});
         }
         // Hand shape measurement: one hand per job, four times a second, until enough samples.
-        if (shape_target_ > 0 && static_cast<int>(shape_.size()) < shape_target_ &&
+        if (!directed && shape_target_ > 0 && static_cast<int>(shape_.size()) < shape_target_ &&
             std::chrono::duration<double>(now - last_shape_).count() >= 0.25) {
             for (int k = 0; k < 2; ++k) {
                 int side = (shape_turn_ + k) % 2;
@@ -1038,17 +1334,37 @@ private:
             }
         }
         if (!job->search && job->checks.empty() && job->measures.empty()) return;
-        if (job->search) last_search_ = now;
+        if (job->search) {
+            last_search_ = now;
+            job->search_sides = missing;
+            for (int s = 0; s < 2; ++s)
+                if (missing & (1u << s)) recovery_[s].search_pending = false;
+        }
         job->in.head = in.head;
         job->in.head_valid = in.head_valid;
+        // A rejected detector box can be a real hand seen at a poor angle. Occasionally give the pose
+        // network actual landmarks for the crop, instead of repeatedly trying the same guessed pose.
+        const bool check_last_pose = directed && independent_recovery_ && recovery_[target].lost &&
+                                     cur_ts_ >= recovery_[target].ts &&
+                                     cur_ts_ - recovery_[target].ts <= 6'000'000'000;
+        const unsigned verify_sides = (rejected_seeds_ & missing) | (check_last_pose ? (1u << target) : 0u);
+        const auto verify_interval = std::chrono::milliseconds(check_last_pose ? 300 : directed ? 140 : quiet ? 1500 : 400);
+        if (job->search && guess_seeds_ && verify_sides && now - last_verified_search_ >= verify_interval) {
+            job->in.verify_detector_seeds = true;
+            if (check_last_pose) {
+                job->in.search_hint = to_head(recovery_[target].mp);
+                ++stats_.recovery_local_checks[target];
+            }
+            last_verified_search_ = now;
+            rejected_seeds_ &= ~verify_sides;
+            for (int side = 0; side < 2; ++side)
+                if (verify_sides & (1u << side)) ++stats_.recovery_verified[side];
+        }
         job->world_from_head = world_from_head_;
         job->room = room_;
-        for (const CameraFrame& f : in.frames) {
-            job->pixels.emplace_back(f.data, f.data + static_cast<size_t>(f.stride) * f.height);
-            CameraFrame c = f;
-            c.data = job->pixels.back().data();
-            job->in.frames.push_back(c);
-        }
+        job->search_epoch = search_epoch_;
+        job->in.frames.reserve(in.frames.size());
+        for (const CameraFrame& f : in.frames) job->in.frames.push_back(f.retain());
         bg_ = std::async(std::launch::async, [this, j = std::move(job)]() mutable {
             // This thread and the per-camera threads it starts (they inherit it) yield to tracking, and leave the
             // fast cores to it (common/cpu_place.h).
@@ -1065,12 +1381,11 @@ private:
                 j->search_on = slow0 && slow1 ? 1 : slow0 || slow1 ? 2 : 0;
             }
             if (!j->checks.empty() || !j->measures.empty()) {
-                std::vector<const CameraFrame*> img(cams_.size(), nullptr);
-                for (size_t k = 0; k < cams_.size(); ++k)
-                    for (auto& f : j->in.frames)
-                        if (f.camera_index == cams_[k].index) img[k] = &f;
+                std::vector<const CameraFrame*> img;
+                map_frames(j->in, img);
                 auto t0 = Clock::now();
-                std::vector<SourceCamera> wc = world_cams(j->world_from_head);
+                std::vector<SourceCamera> wc;
+                world_cams(j->world_from_head, wc);
                 for (auto& c : j->checks) c.presence = check_presence(c.mp, img, wc);
                 for (auto& m : j->measures) m.ok = measure_shape(m.mp, img, wc, m.pts);
                 j->check_ms = ms_since(t0);
@@ -1086,8 +1401,8 @@ private:
         t.gen = gen;
         t.active = true;
         t.right = side == 1;
-        t.wrist = wrist_from_mediapipe(skel_, mp, t.right);
-        t.angles = skel_.neutral_angles();
+        t.wrist = wrist_from_mediapipe(open_crop_, mp, t.right);
+        t.angles = neutral_angles_;
         t.seed_points = mp;
         t.seeded = true;
         t.guess = guess_seeds_;
@@ -1100,13 +1415,14 @@ private:
         for (const Vec3& v : m) c = c + v;
         return c * (1.0f / kMpJoints);
     }
-    // True if a and b lie within dup_deg_ of each other as seen from any camera (a guessed find sits somewhere along
-    // its camera's line of sight; only its distance is a guess).
+    // Require two perspectives when available. Separate hands can overlap along one camera's line of sight.
     bool same_spot(const Vec3& a, const Vec3& b, const std::vector<SourceCamera>& wc) const {
         float lim = std::cos(dup_deg_ * 3.14159265f / 180.0f);
+        size_t matches = 0;
         for (const SourceCamera& c : wc) {
             Vec3 p = c.head_from_camera.apply(Vec3{0, 0, 0});
-            if (dot(normalize(a - p, {0, 0, -1}), normalize(b - p, {0, 0, -1})) > lim) return true;
+            if (dot(normalize(a - p, {0, 0, -1}), normalize(b - p, {0, 0, -1})) > lim &&
+                ++matches >= std::min<size_t>(2, wc.size())) return true;
         }
         return false;
     }
@@ -1126,19 +1442,96 @@ private:
         rest_spots_.push_back({center_of(t.mp), until});
     }
 
-    void drop(int side, const char* why) {
-        if (!tracks_[side].active) return;
-        if (tracks_[side].frames > 0) {  // remember where this hand was, to recognize it when it's found again
-            seen_pos_[side] = tracks_[side].mp[0];
-            seen_at_[side] = Clock::now();
-            seen_valid_[side] = true;
-            if (!tracks_[side].guess && tracks_[side].frames >= 10) {  // a real hand, not a find being checked
-                lost_pos_[side] = center_of(tracks_[side].mp);
-                lost_at_[side] = Clock::now();
-                lost_valid_[side] = true;
+    void remember_confirmed(int side) {
+        const Track& t = tracks_[side];
+        if (t.guess || t.hiding || !t.good_ts || t.good_frames < 2) return;
+        seen_pos_[side] = t.good_mp[0];
+        lost_pos_[side] = center_of(t.good_mp);
+        seen_at_[side] = lost_at_[side] = Clock::now();
+        seen_valid_[side] = lost_valid_[side] = true;
+        if (!independent_recovery_) {
+            recovery_[side].mp = t.good_mp;
+            recovery_[side].ts = t.good_ts;
+            recovery_[side].next = 0;
+            recovery_[side].attempts = 0;
+        }
+    }
+
+    bool finish_recovery_frame() {
+        bool new_loss = false;
+        for (int s = 0; s < 2; ++s) {
+            const Track& t = tracks_[s];
+            auto& hint = recovery_[s];
+            if (t.active && !t.guess && !t.probe && t.strict_ts && t.strict_ts == cur_ts_ &&
+                t.good_frames >= 2 && !t.doubt && !t.lost_views) {
+                hint.mp = t.good_mp;
+                hint.vel = t.good_vel;
+                hint.ts = cur_ts_;
+                hint.next = 0;
+                hint.attempts = 0;
+                hint.lost = false;
+                hint.search_pending = false;
+                rejected_seeds_ &= ~(1u << s);
+            } else if (!hint.lost && hint.ts && !(paused_ & (1 << s)) &&
+                       (!t.active || t.doubt || t.lost_views)) {
+                // Queue a search on the image that first lost this side. A
+                // rejected candidate cannot restart the burst.
+                hint.lost = hint.search_pending = true;
+                new_loss = true;
             }
         }
+        return new_loss;
+    }
+
+    // The detector runs alongside normal inference. In the meantime an empty slot in the
+    // two-hand batch can test a recent crop, or the corresponding region across the head.
+    // Both are image search hints only. No joint position gets copied into the output.
+    void try_recovery_crops() {
+        if (!guess_seeds_) return;
+        for (int s = 0; s < 2; ++s) {
+            if (tracks_[s].active || (paused_ & (1 << s))) continue;
+            const Track& other = tracks_[1 - s];
+            auto& hint = recovery_[s];
+            if (cur_ts_ < hint.next) continue;
+            const bool recent = hint.ts > 0 && cur_ts_ >= hint.ts && cur_ts_ - hint.ts < 2'000'000'000;
+            const bool paired = other.active && other.good_ts && !other.guess && !other.doubt;
+            if (!recent && !paired) continue;
+            // Keep the usual first attempt. Then alternate a wider last-wrist crop
+            // with normal local and mirrored crops without increasing inference cadence.
+            const bool vary_local_crop = independent_recovery_ && wide_recovery_ && recent;
+            const unsigned phase = hint.attempts % 4;
+            const bool wide = vary_local_crop && phase == 1;
+            const bool mirror = paired && (vary_local_crop ? phase == 3 : phase % 2 == 1);
+            auto mp = hint.mp;
+            if (independent_recovery_ && paired && recent && cur_ts_ - hint.ts <= 150'000'000 && !hint.attempts) {
+                Vec3 motion = hint.vel * (static_cast<float>(cur_ts_ - hint.ts) * 1e-9f);
+                if (float d = length(motion); d > 0.06f) motion = motion * (0.06f / d);
+                for (auto& p : mp) p = p + motion;
+            } else if (!recent || mirror) {
+                mp = to_head(other.good_mp);
+                for (auto& v : mp) {
+                    v.x = -v.x;
+                    v = transform(world_from_head_, v);
+                }
+            }
+            ++hint.attempts;
+            const bool quick = recent || (priority_side_ == s &&
+                Clock::now() - priority_start_[s] < std::chrono::seconds(2));
+            // Check up to 30 fresh images per second during recovery, then back off for power.
+            hint.next = cur_ts_ + (quick ? 30'000'000 : 180'000'000);
+            if (paired && distance(mp[0], other.good_mp[0]) < 0.12f) continue;
+            start_track(s, mp);
+            tracks_[s].probe = true;
+            tracks_[s].wide_probe = wide;
+        }
+    }
+
+    void drop(int side, const char* why) {
+        if (!tracks_[side].active) return;
+        bool confirmed = !tracks_[side].guess && tracks_[side].frames > 0;
+        if (confirmed) remember_confirmed(side);
         tracks_[side].active = false;
+        if (confirmed) last_search_ = {};
         ++stats_.drops;
         last_drop_ = std::string(side ? "right" : "left") + ": " + why;
     }
@@ -1149,27 +1542,34 @@ private:
     void ease_view_change(Track& t, std::array<Vec3, kMpJoints>& w) {
         int views = static_cast<int>(t.crops.size());
         Vec3 c = center_of(w);
+        // At 60 Hz the upper and lower pairs can alternate between one and two usable
+        // views. Decay the previous correction before a new handoff, even if the count
+        // changes again on the very next frame. Never feed the full offset back in.
+        Vec3 off{};
+        if (t.view_off_ts && view_ease_ms_ > 0 && cur_ts_ >= t.view_off_ts) {
+            float k = 1.0f - static_cast<float>(cur_ts_ - t.view_off_ts) * 1e-6f / view_ease_ms_;
+            if (k > 0) off = t.view_off * (k * k);
+            else t.view_off_ts = 0;
+        }
         if (view_ease_ms_ > 0 && views > 0) {
             if (t.last_views > 0 && views != t.last_views && t.out_ts && cur_ts_ > t.out_ts) {
                 float dt = static_cast<float>(cur_ts_ - t.out_ts) * 1e-9f;
-                Vec3 off = dt < 0.1f ? t.out_c + t.out_vel * dt - c : Vec3{};
+                off = dt < 0.1f ? t.out_c + off + t.out_vel * dt - c : Vec3{};
                 if (length(off) < 0.06f) {
+                    // A fast sweep should not spend a quarter second easing out a stale correction.
+                    float limit = 0.06f - 0.05f * std::clamp((length(t.vel) - 0.15f) / 0.85f, 0.0f, 1.0f);
+                    if (float d = length(off); d > limit) off = off * (limit / d);
                     t.view_off = off;
                     t.view_off_ts = cur_ts_;
                 } else {
+                    off = {};
                     t.view_off_ts = 0;
                 }
             }
             t.last_views = views;
         }
-        Vec3 off{};
-        if (t.view_off_ts) {
-            float k = 1.0f - static_cast<float>(cur_ts_ - t.view_off_ts) * 1e-6f / view_ease_ms_;
-            if (k > 0) off = t.view_off * (k * k);
-            else t.view_off_ts = 0;
-        }
         for (auto& q : w) q = q + off;
-        t.out_c = c + off;
+        t.out_c = c;
         t.out_vel = t.vel;
         t.out_ts = cur_ts_;
     }
@@ -1177,7 +1577,6 @@ private:
     // Picks up to 2 cameras and builds their crops + pixels. False if no camera sees the hand well enough.
     bool place_crops(Track& t, const std::vector<const CameraFrame*>& img) {
         t.crops.clear();
-        std::array<float, kJoints> zero{};
         // (seed points are in MediaPipe order; order doesn't matter for crops or visibility)
         bool emm = emm_on_ && emm_crops_ && !t.seeded && t.emm_n >= 2 && cur_ts_ > t.emm_ts;
         Mat4 wrist = t.wrist;
@@ -1191,68 +1590,94 @@ private:
             ++stats_.emm_crops;
         }
         const auto& current = emm ? predicted : t.seeded ? t.seed_points : t.landmarks_ume;
-        std::vector<Vec3> pts(current.begin(), current.end());
-        auto neutral = skel_.skin(skel_.neutral_angles(), wrist);
-        auto open = skel_.skin(zero, wrist);
-        pts.insert(pts.end(), neutral.begin(), neutral.end());
-        pts.insert(pts.end(), open.begin(), open.end());
+        std::array<Vec3, 3 * kLandmarks> pts;
+        auto out = std::copy(current.begin(), current.end(), pts.begin());
+        for (const auto& p : neutral_crop_) *out++ = wrist.apply(p);
+        for (const auto& p : open_crop_) *out++ = wrist.apply(p);
         // Fast hands: aim the crops where the hand will be (constant velocity since the last frame) and widen them,
         // so a quick move doesn't leave the hand outside its crop.
-        float speed = 0, focal = 0.95f;
+        const auto& hint = recovery_[t.right ? 1 : 0];
+        const bool recent = hint.ts > 0 && cur_ts_ >= hint.ts && cur_ts_ - hint.ts < 2'000'000'000;
+        float focal = t.probe && !recent ? 0.75f : 0.95f;
+        if (t.probe && t.wide_probe) focal = 0.72f;
         if (emm) {  // already aimed by the prediction; still widen for fast hands
-            float speed_now = length(t.vel);
-            speed = speed_now;
-            focal = 0.95f - 0.2f * std::clamp(speed_now / 1.0f, 0.0f, 1.0f);
+            focal -= 0.2f * std::min(length(t.vel), 1.0f);
         } else if (!t.seeded && t.pos_ts && cur_ts_ > t.pos_ts) {
             float dt = std::min(static_cast<float>(cur_ts_ - t.pos_ts) * 1e-9f, 0.1f);
             Vec3 ahead = t.vel * (dt * crop_lead_);
-            for (auto& q : pts) q = q + ahead;
-            speed = length(t.vel);
-            focal = 0.95f - 0.2f * std::clamp(speed / 1.0f, 0.0f, 1.0f);
+            for (auto& p : pts) p = p + ahead;
+            focal -= 0.2f * std::min(length(t.vel), 1.0f);
         }
-        std::vector<Vec3> vis_pts(pts.begin(), pts.begin() + kLandmarks);
         // Rank cameras by how much of the hand they see.
-        std::vector<std::pair<int, int>> ranked;  // (visible, camera)
+        auto& ranked = crop_rank_;
+        ranked.clear();
         for (size_t k = 0; k < cams_.size(); ++k) {
             if (!img[k]) continue;
-            int v = visible_points(fcams_[k], vis_pts.data(), kLandmarks);
+            int v = visible_points(fcams_[k], pts.data(), kLandmarks);
             if (v >= min_visible_) ranked.push_back({v, static_cast<int>(k)});
         }
         std::sort(ranked.begin(), ranked.end(), [](auto a, auto b) { return a.first > b.first; });
-        if (ranked.size() > 2) ranked.resize(2);
-        std::sort(ranked.begin(), ranked.end(), [](auto a, auto b) { return a.second < b.second; });
-        t.crop_cams.clear();
-        for (auto& r : ranked) {
+        const Vec3 reference = crop_up(up_world_, world_from_head_.orientation,
+                                       center_of(t.mp) - world_from_head_.position, ranked.size() >= 2);
+        constexpr int kClosePartialLandmarks = 17;
+        const bool close = close_crops_ && !t.seeded && !t.probe && t.good_frames >= 3 &&
+                           distance(current[5], world_from_head_.position) <= 0.35f;
+        for (const auto& [n_visible, camera] : ranked) {
+            const SourceCamera& source = fcams_[camera];
             CropCamera c;
-            if (!make_crop(fcams_[r.second], pts.data(), static_cast<int>(pts.size()), t.right, up_world_, focal, c))
-                continue;
-            t.crops.push_back(c);
-            t.crop_cams.push_back(r.second);
+            bool valid = make_crop(source, pts.data(), static_cast<int>(pts.size()), t.right, reference, focal, c);
+            if (close && valid && n_visible <= kClosePartialLandmarks) {
+                // Off-image fingertips and synthetic open-hand points can
+                // make a near crop much wider than the visible hand.
+                std::array<Vec3, 3 * kLandmarks> visible;
+                int count = visible_points(source, pts.data(), static_cast<int>(pts.size()), visible.data());
+                CropCamera tight;
+                if (make_crop(source, visible.data(), count, t.right, reference, focal, tight) &&
+                    tight.f > c.f * 1.08 && tight.f <= c.f * 1.60) {
+                    c = tight;
+                    ++stats_.close_crops;
+                }
+            } else if (close && !valid && n_visible >= kClosePartialLandmarks) {
+                // An established close hand can be mostly on camera while
+                // the synthetic open/neutral extension makes the crop invalid.
+                std::array<Vec3, kLandmarks> visible;
+                const int count = visible_points(source, pts.data(), kLandmarks, visible.data());
+                valid = make_crop(source, visible.data(), count, t.right, reference, focal, c);
+                if (valid) ++stats_.close_crops;
+            }
+            if (!valid) continue;
+            t.crops.push_back({c, camera});
+            if (t.crops.size() == 2) break;
         }
         if (t.crops.empty()) return false;
-        t.pixels.assign(t.crops.size() * kPx, 0.0f);
-        for (size_t v = 0; v < t.crops.size(); ++v) {
-            int k = t.crop_cams[v];
-            warp_crop(fcams_[k], t.crops[v], img[k]->data, img[k]->stride, t.pixels.data() + v * kPx);
-        }
+        // The first crop is the model's reference and memory coordinate frame.
+        if (t.crops.size() == 2 && t.crops[0].camera > t.crops[1].camera)
+            std::swap(t.crops[0], t.crops[1]);
         return true;
     }
 
     // Runs the 1- or 2-view network on the given hands (batched) and updates them.
-    void run_net(int vi, const std::vector<int>& sides) {
-        int V = vi + 1;
-        int64_t B = static_cast<int64_t>(sides.size());
-        Tensor images{"images", {B, V, kCropSize, kCropSize}, {}}, xf_view{"xf_view", {B, V, 4, 4}, {}},
-            xf_canon{"xf_canon", {B, 4, 4}, {}}, mem_in{"mem_in", {B, 18, mem_hw(), mem_hw()}, {}}, xf_mem{"xf_mem", {B, 4, 4}, {}},
-            axes{"skel_axes", {B, 22, 3}, {}}, rest{"skel_rest", {B, 22, 3}, {}};
-        std::vector<Mat4> cam0(sides.size());
+    std::string run_net(int vi, const std::vector<int>& sides, SplitNet::Timing& timing) {
+        const int V = vi + 1;
+        const bool gesture_features = mg_.loaded();
+        auto& batch = pose_tensors_[vi];
+        batch.prepare(static_cast<int64_t>(sides.size()), mem_hw_, has_existence_, gesture_features);
+        auto& images = batch.images;
+        auto& xf_view = batch.xf_view;
+        auto& xf_canon = batch.xf_canon;
+        auto& mem_in = batch.mem_in;
+        auto& xf_mem = batch.xf_mem;
+        auto& axes = batch.axes;
+        auto& rest = batch.rest;
+        std::array<Mat4, 2> cam0;
+        mem_in.data.reserve(sides.size() * mem_size_);
         for (size_t b = 0; b < sides.size(); ++b) {
             Track& t = tracks_[sides[b]];
-            images.data.insert(images.data.end(), t.pixels.begin(), t.pixels.end());
-            std::vector<Mat4> S(V), E(V);
+            std::array<Mat4, 2> S, E;
             for (int v = 0; v < V; ++v) {
-                S[v] = Mat4::scale(1, 1, t.crops[v].f / 200.0);
-                E[v] = t.crops[v].world_to_eye;
+                const auto& crop = t.crops[v].geometry;
+                S[v] = Mat4::scale(1, 1, crop.f / 200.0);
+                E[v] = crop.world_to_eye;
             }
             float m[16];
             if (V == 1) {
@@ -1287,25 +1712,32 @@ private:
         if (V == 2 && auto_scale_ && !shape_applied_ && size_.size() < static_cast<size_t>(size_final_) &&
             (size_.size() < static_cast<size_t>(size_samples_) || ++size_calls_ % 4 == 0))
             measure_size(images, xf_view, xf_canon, mem_in, xf_mem);
-        Tensor ja{"joint_angles", {}, {}}, wp{"wrist_pts", {}, {}}, sg{"sigmas", {}, {}}, mo{"mem_out", {}, {}},
-            he{"hand_existence", {}, {}};
-        std::vector<Tensor*> ins = {&images, &xf_view, &mem_in, &xf_mem, &axes, &rest};
-        if (V == 2) ins.insert(ins.begin() + 2, &xf_canon);
-        save_calibration(V, ins);
-        Tensor mvf{"mv_img_features", {}, {}};
-        std::vector<Tensor*> outs = {&ja, &wp, &sg, &mo};
-        if (has_existence_) outs.push_back(&he);
-        if (mg_.loaded()) outs.push_back(&mvf);
+        save_calibration(V, batch.inputs);
         std::string err;
-        if (!net_[vi].run(ins, outs, err) || ja.data.size() < sides.size() * 20 || wp.data.size() < sides.size() * 21) {
-            if (err != last_err_) std::fprintf(stderr, "fht-trackerd: umetrack: %s\n", err.c_str());
-            last_err_ = err;
-            for (int s : sides) drop(s, "network error");
-            return;
-        }
-        maybe_check(vi, ins, ja, wp, sides.size());
+        if (!net_[vi].run(batch.inputs, batch.outputs, err, nullptr, &timing))
+            return err.empty() ? "hand model inference failed" : err;
+        const auto& ja = batch.ja;
+        const auto& wp = batch.wp;
+        const auto& sg = batch.sg;
+        const auto& mo = batch.mo;
+        const auto& he = batch.he;
+        const auto& mvf = batch.mvf;
+        if (ja.data.size() < sides.size() * 20 || wp.data.size() < sides.size() * 21 ||
+            mo.data.size() < sides.size() * mem_size_ || sg.data.size() < sides.size() * 21)
+            return "hand model returned incomplete outputs";
+        maybe_check(vi, batch.inputs, ja, wp, sides.size());
         for (size_t b = 0; b < sides.size(); ++b) {
             Track& t = tracks_[sides[b]];
+            // Reject the affected batch slot before touching its last good pose or recurrent state.
+            // An absent score is only valid for a model with no existence output.
+            auto finite_row = [b](const Tensor& x, size_t n) {
+                auto first = x.data.begin() + b * n;
+                return std::all_of(first, first + n, [](float f) { return std::isfinite(f); });
+            };
+            t.invalid_output = (has_existence_ && (he.data.size() <= b || !std::isfinite(he.data[b]))) ||
+                               !finite_row(ja, 20) || !finite_row(wp, 21) || !finite_row(sg, 21) ||
+                               !finite_row(mo, mem_size_);
+            if (t.invalid_output) continue;
             for (int j = 0; j < 20; ++j) t.angles[j] = ja.data[b * 20 + j];
             t.angles[20] = t.angles[21] = 0;
             Vec3 pts[7];
@@ -1313,8 +1745,8 @@ private:
                 pts[i] = {wp.data[b * 21 + i * 3], wp.data[b * 21 + i * 3 + 1], wp.data[b * 21 + i * 3 + 2]};
             t.wrist = cam0[b].inverse() * procrustes(skel_.wrist_rigid_points.data(), pts, 7);
             t.mem.assign(mo.data.begin() + b * mem_size_, mo.data.begin() + (b + 1) * mem_size_);
-            t.existence = has_existence_ && he.data.size() > b ? he.data[b] : 1.0f;
-            if (mg_.loaded() && mvf.data.size() >= (b + 1) * MicroGestures::kFeatures) {
+            t.existence = has_existence_ ? he.data[b] : 1.0f;
+            if (gesture_features && mvf.data.size() >= (b + 1) * MicroGestures::kFeatures) {
                 std::copy_n(mvf.data.begin() + b * MicroGestures::kFeatures, MicroGestures::kFeatures, t.mv.begin());
                 t.mv_fresh = true;
             }
@@ -1339,6 +1771,13 @@ private:
                 t.pos_ts = cur_ts_;
             }
             t.mp = to_mediapipe_order(t.landmarks_ume, skel_.thumb_base(t.wrist));
+            t.implausible = !plausible_hand(to_head(t.mp), visibility_);
+            if (t.implausible) {
+                // A rejected pose must not replace the last image-confirmed
+                // recovery hint, even when the network was confident.
+                ++t.frames;
+                continue;
+            }
             {
                 float m = 0;
                 for (int j = 0; j < kMpJoints; ++j) {
@@ -1349,10 +1788,23 @@ private:
                 t.finger_move = t.frames > 0 ? m : 1.0f;
             }
             float sigma = 0;
-            for (int i = 0; i < 21 && b * 21 + i < sg.data.size(); ++i) sigma += sg.data[b * 21 + i];
+            for (int i = 0; i < 21; ++i) sigma += sg.data[b * 21 + i];
             t.sigma = sigma / 21;
             // Unsure: high landmark uncertainty, or (Meta's model) a low hand existence score, Meta's own gate.
             bool unsure = t.sigma > doubt_sigma_ || t.existence < existence_min_;
+            t.pose_only = false;
+            if (!unsure) {
+                t.strict_ts = cur_ts_;
+            } else if (!t.guess && !t.probe && t.strict_ts && t.existence >= existence_min_) {
+                const bool verified = t.presence_ts > 0 && cur_ts_ >= t.presence_ts &&
+                                      cur_ts_ - t.presence_ts <= 150'000'000 && t.misses == 0;
+                const float evidence = has_existence_ ? t.existence : verified ? t.last_presence : 0.0f;
+                const int64_t step = cur_ts_ - t.good_ts;
+                const Vec3 expected = t.good_mp[0] + t.good_vel * (static_cast<float>(step) * 1e-9f);
+                t.pose_only = continue_measured_pose(t.sigma, doubt_sigma_, evidence, t.good_frames,
+                                                     cur_ts_ - t.strict_ts, step, distance(t.mp[0], expected));
+                if (t.pose_only) unsure = false;
+            }
             t.doubt = unsure ? t.doubt + 1 : 0;
             if (!unsure) {
                 t.good_mp = t.mp;
@@ -1364,6 +1816,7 @@ private:
             }
             ++t.frames;
         }
+        return {};
     }
 
     // UmeTrack's sizing head on this frame's two-view crops: one sample per hand. The skeleton follows the median.
@@ -1372,7 +1825,6 @@ private:
     // result is used at a later frame. Skipped while the previous one is still running.
     void measure_size(const Tensor& images, const Tensor& xf_view, const Tensor& xf_canon, const Tensor& mem_in,
                       const Tensor& xf_mem) {
-        collect_size();
         if (size_job_.valid() || !auto_scale_) return;
         size_job_ = std::async(std::launch::async, [this, in = std::array<Tensor, 5>{images, xf_view, xf_canon, mem_in, xf_mem}]() mutable {
             unpin_thread();
@@ -1407,12 +1859,9 @@ private:
         float median = sorted[sorted.size() / 2];
         if (shape_applied_) return;  // the two-camera measurement has taken over
         scale_ = median;
-        skel_ = generic_.scaled(median).with_digits(digits_);
+        update_skeleton();
         if (n >= first) {
-            float lm = 0;
-            std::array<float, kJoints> zero{};
-            auto open = skel_.skin(zero, Mat4{});
-            lm = distance(open[5], open[2]);
+            const float lm = distance(open_crop_[5], open_crop_[2]);
             std::fprintf(stderr, "fht-trackerd: umetrack: hand size %s: %.2f x generic (wrist to middle fingertip %.0f mm, %zu samples)\n",
                          n == first ? "measured" : n >= static_cast<size_t>(size_final_) ? "final" : "refined", median,
                          lm * 1000, n);
@@ -1531,10 +1980,17 @@ private:
             scale_ = scale;
             shape_applied_ = true;  // the sizing network's later results no longer change the size
         }
-        skel_ = generic_.scaled(scale_).with_digits(digits_);
+        update_skeleton();
         std::fprintf(stderr, "fht-trackerd: umetrack: hand shape applied: size %.2f x generic (%s), digits: %s\n", scale_,
                      auto_scale_ ? "from the measurement" : "umetrack_hand_scale, unchanged",
                      !shape_digits_ ? "Meta's proportions (hand_shape_auto = size)" : changed.empty() ? "unchanged" : changed.c_str());
+    }
+
+    void update_skeleton() {
+        skel_ = generic_.scaled(scale_).with_digits(digits_);
+        neutral_angles_ = skel_.neutral_angles();
+        neutral_crop_ = skel_.skin(neutral_angles_, Mat4{});
+        open_crop_ = skel_.skin({}, Mat4{});
     }
 
     // MediaPipe landmark model on the camera that sees the hand best: presence 0-1, or -1 if it couldn't run.
@@ -1569,8 +2025,7 @@ private:
         return best;
     }
 
-    void debug_dump(const std::vector<const CameraFrame*>& img) {
-        (void)img;
+    void debug_dump() {
         if (debug_dir_.empty()) return;
         auto now = Clock::now();
         if (std::chrono::duration<double>(now - last_debug_).count() < 3.0) return;
@@ -1583,18 +2038,19 @@ private:
             const Track& t = tracks_[s];
             if (!t.active || t.crops.empty()) continue;
             for (size_t v = 0; v < t.crops.size(); ++v) {
+                const auto& crop = t.crops[v].geometry;
                 std::vector<uint8_t> px(kPx);
                 for (int i = 0; i < kPx; ++i)
-                    px[i] = static_cast<uint8_t>(std::clamp(t.pixels[v * kPx + i] * 200.0f, 0.0f, 200.0f));
+                    px[i] = static_cast<uint8_t>(std::clamp(t.debug_pixels[v * kPx + i] * 200.0f, 0.0f, 200.0f));
                 // The predicted joints (this frame's output) as white dots.
                 for (const Vec3& p : t.landmarks_ume) {
-                    Vec3 e = t.crops[v].world_to_eye.apply(p);
+                    Vec3 e = crop.world_to_eye.apply(p);
                     if (e.z <= 0) continue;
-                    int x = static_cast<int>(std::lround(t.crops[v].f * e.x / e.z + t.crops[v].c));
-                    int y = static_cast<int>(std::lround(t.crops[v].f * e.y / e.z + t.crops[v].c));
+                    int x = static_cast<int>(std::lround(crop.f * e.x / e.z + crop.c));
+                    int y = static_cast<int>(std::lround(crop.f * e.y / e.z + crop.c));
                     if (x >= 0 && y >= 0 && x < kCropSize && y < kCropSize) px[y * kCropSize + x] = 255;
                 }
-                std::string path = debug_dir_ + "/ume_" + stamp + (s ? "_right_" : "_left_") + names_[t.crop_cams[v]] + ".png";
+                std::string path = debug_dir_ + "/ume_" + stamp + (s ? "_right_" : "_left_") + names_[t.crops[v].camera] + ".png";
                 png::write_png(path, px.data(), kCropSize, kCropSize, 1);
             }
         }
@@ -1620,7 +2076,9 @@ private:
             for (size_t k = 0; k < fcams_.size(); ++k) {
                 Vec3 c = fcams_[k].head_from_camera.inverse().apply(w);  // camera frame, z forward
                 double off = std::atan2(std::sqrt(c.x * c.x + c.y * c.y), c.z) * 57.2958;
-                bool used = std::find(t.crop_cams.begin(), t.crop_cams.end(), static_cast<int>(k)) != t.crop_cams.end();
+                bool used = std::any_of(t.crops.begin(), t.crops.end(), [k](const SelectedCrop& c) {
+                    return c.camera == static_cast<int>(k);
+                });
                 std::snprintf(b, sizeof(b), " %s%s %.0fdeg", used ? "*" : "", names_[k].c_str(), off);
                 line += b;
             }
@@ -1633,7 +2091,9 @@ private:
     // user's own hands and cameras (tools/umetrack/quantize.py --from-frame). Binary: "FHTC", u32 views, u32 count,
     // then per tensor: u32 name length, name, u32 ndim, i64 dims, float32 data.
     void save_calibration(int V, const std::vector<Tensor*>& ins) {
-        if (calib_dir_.empty() || calib_saved_ >= calib_max_) return;
+        if (calib_dir_.empty()) return;
+        std::lock_guard<std::mutex> lock(calib_m_);
+        if (calib_saved_ >= calib_max_) return;
         if (++calib_tick_ % calib_every_ != 0) return;
         char path[512];
         std::snprintf(path, sizeof(path), "%s/calib_%dv_%05d.bin", calib_dir_.c_str(), V, calib_saved_);
@@ -1719,7 +2179,7 @@ private:
             if (!t.active) continue;
             char b[256];
             std::string cams;
-            for (int k : t.crop_cams) cams += (cams.empty() ? "" : "+") + names_[k];
+            for (const auto& crop : t.crops) cams += (cams.empty() ? "" : "+") + names_[crop.camera];
             Vec3 w = to_head(t.mp)[0];
             char exs[24] = "";
             if (has_existence_) std::snprintf(exs, sizeof(exs), " exists %.2f", t.existence);
@@ -1756,6 +2216,9 @@ private:
                                  (max_skips_ > 1 ? ", more than one in a row " + std::to_string(stats_.second_skipped) : std::string()) + ")"
                            : ""))
                          .c_str());
+        if (stats_.close_bridged || stats_.close_blended || stats_.close_crops)
+            std::fprintf(stderr, "fht-trackerd: umetrack: close hands: %d estimated, %d blending on return, %d adjusted crops\n",
+                         stats_.close_bridged, stats_.close_blended, stats_.close_crops);
         if (emm_on_ && stats_.emm_runs)
             std::fprintf(stderr, "fht-trackerd: umetrack: motion model: %.2f ms per run x%d, crops aimed %d, gaps bridged %d, "
                          "look-aheads sent %d, half-rate frames filled %d; look-ahead off by %.1f mm at the wrist (%.0f max), "
@@ -1786,9 +2249,25 @@ private:
         if (guess_seeds_ && (stats_.guesses_kept || stats_.guesses_rejected))
             std::fprintf(stderr, "fht-trackerd: umetrack: Meta's detector finds: %d became hands, %d weren't hands\n",
                          stats_.guesses_kept, stats_.guesses_rejected);
+        for (int s = 0; s < 2; ++s) {
+            if (stats_.recovery_alternatives[s] || stats_.recovery_rechecks[s] || stats_.recovery_verified[s])
+                std::fprintf(stderr, "fht-trackerd: umetrack: %s recovery: %d alternate seeds, %d cached-box rechecks requested, "
+                             "%d landmark verification searches (%d at the last pose), %d detector fallbacks seeded\n",
+                             s ? "right" : "left",
+                             stats_.recovery_alternatives[s], stats_.recovery_rechecks[s], stats_.recovery_verified[s],
+                             stats_.recovery_local_checks[s], stats_.recovery_detector_fallbacks[s]);
+            if (stats_.wide_probes[s])
+                std::fprintf(stderr, "fht-trackerd: umetrack: %s wider wrist probes: %d of %d accepted\n",
+                             s ? "right" : "left", stats_.wide_accepted[s], stats_.wide_probes[s]);
+        }
         if (stats_.net_frames)
             std::fprintf(stderr, "fht-trackerd: umetrack: the cameras a hand was seen with changed on %d%% of network runs (x%d)\n",
                          100 * stats_.cam_changes / stats_.net_frames, stats_.net_frames);
+        if (stats_.two_hand_net.count())
+            std::fprintf(stderr, "fht-trackerd: umetrack: two-hand p95: crops %.1f ms, inference %.1f ms "
+                                 "(longest backbone %.1f ms, longest model head or whole model %.1f ms; %u frames)\n",
+                         stats_.two_hand_crop.p95(), stats_.two_hand_net.p95(), stats_.two_hand_backbone.p95(),
+                         stats_.two_hand_head.p95(), static_cast<unsigned>(stats_.two_hand_net.count()));
         if (frame_n_[0] + frame_n_[1] > 0)
             std::fprintf(stderr, "fht-trackerd: umetrack: tracking frames while a search ran %.1f ms avg / %.1f max (x%d), "
                                  "with none %.1f ms avg / %.1f max (x%d)\n",
@@ -1810,9 +2289,14 @@ private:
 
     struct Stats {
         double crop_ms = 0, net_ms = 0, check_ms = 0, search_ms = 0;
+        LatencyWindow two_hand_crop, two_hand_net, two_hand_backbone, two_hand_head;
         double where_ms[3] = {0, 0, 0};  // search time by where it ran: fast cores, slow cores, both
         int where_n[3] = {0, 0, 0};
         int guesses_kept = 0, guesses_rejected = 0;
+        int recovery_alternatives[2]{}, recovery_rechecks[2]{}, recovery_verified[2]{};
+        int recovery_local_checks[2]{}, recovery_detector_fallbacks[2]{};
+        int wide_probes[2]{}, wide_accepted[2]{};
+        int close_bridged = 0, close_blended = 0, close_crops = 0;
         int emm_bridged = 0, emm_crops = 0, emm_runs = 0, emm_ahead = 0, emm_filled = 0, ahead_err_n = 0;
         double ahead_err = 0, ahead_err_max = 0, ahead_tip_err = 0;
         double ahead2_err = 0, ahead2_err_max = 0, ahead2_tip_err = 0, ahead_steady = 0, ahead2_steady = 0, ahead2_steady_max = 0;
@@ -1824,6 +2308,8 @@ private:
     } stats_;
 
     HandSkeleton skel_, generic_;
+    std::array<float, kJoints> neutral_angles_{};
+    std::array<Vec3, kLandmarks> neutral_crop_{}, open_crop_{};
     OrtSession scale_net_;
     bool auto_scale_ = true;
     int size_samples_ = 40;
@@ -1838,6 +2324,9 @@ private:
     Clock::time_point last_shape_{};
     std::vector<float> size_;
     SplitNet net_[2];
+    PoseTensors pose_tensors_[2]{PoseTensors{1}, PoseTensors{2}};  // The view batches can run side by side.
+    std::array<std::vector<int>, 2> view_hands_;  // hands grouped by one or two camera views
+    std::vector<std::pair<int, int>> crop_rank_;  // visible landmarks, camera index
     std::string backbone_mode_ = "onnx";  // umetrack_backbone
     // umetrack_backbone_check (maybe_check): every Nth network run, 0 = off.
     int check_every_n_ = 0, check_tick_ = 0;
@@ -1852,9 +2341,14 @@ private:
     mediapipe::HandModels checker_;
     std::unique_ptr<Backend> finder_;
     bool guess_seeds_ = false;
+    CameraRig visibility_;
     std::vector<SourceCamera> cams_;   // head-from-camera (factory calibration)
+    std::vector<CropProjection> projections_;
     std::vector<SourceCamera> fcams_;  // this frame: world-from-camera (= cams_ when head-relative)
+    std::vector<const CameraFrame*> frame_images_;  // reset before each foreground frame
     Pose world_from_head_{};
+    Pose head_from_world_{};
+    CloseHandRecovery close_recovery_[2];
     Vec3 up_world_{0, 1, 0};
     bool room_ = false;
     std::vector<std::string> names_;
@@ -1870,8 +2364,22 @@ private:
         Clock::time_point until;
     };
     std::vector<Spot> rest_spots_;
-    Clock::time_point last_fast_[2]{};  // last time a held controller's rest cleared rest spots (once per 5 s)
     double search_interval_ms_ = 250;
+    double reacquire_ms_ = 125;
+    int priority_side_ = -1;
+    bool independent_recovery_ = false;
+    bool wide_recovery_ = false;
+    struct RecoveryCrop {
+        std::array<Vec3, kMpJoints> mp{};
+        Vec3 vel{};
+        int64_t ts = 0, next = 0;
+        unsigned attempts = 0;
+        bool lost = false, search_pending = false;
+    } recovery_[2];
+    Clock::time_point priority_start_[2]{};
+    uint64_t search_epoch_ = 0;
+    unsigned rejected_seeds_ = 0;
+    Clock::time_point last_verified_search_{};
     double idle_after_s_ = 5, idle_search_ms_ = 100, held_search_ms_ = 500;
     uint8_t paused_ = 0;  // sides holding a controller (BackendInput::paused)
     uint8_t ctl_valid_ = 0;  // ... and where those controllers are (tracking space), when known
@@ -1933,6 +2441,15 @@ private:
     bool has_existence_ = false, has_mv_ = false;
     MicroGestures mg_;
     OrtSession emm_;
+    struct MotionTensors {
+        Tensor angles{"joint_angles", {2, 2, 20}, std::vector<float>(80)};
+        Tensor wrist{"wrist", {2, 2, 4, 4}, std::vector<float>(64)};
+        Tensor hidden{"hidden", {1, 2, 256}, std::vector<float>(512)};
+        Tensor next_angles{"angles", {}, {}}, translation{"translation", {}, {}}, rotation{"rotation", {}, {}},
+            next_hidden{"hidden_out", {}, {}};
+        std::vector<Tensor*> inputs{&angles, &wrist, &hidden};
+        std::vector<Tensor*> outputs{&next_angles, &translation, &rotation, &next_hidden};
+    } emm_tensors_;
     bool emm_on_ = false, emm_bridge_ = true, emm_crops_ = true, emm_ahead_ = true, emm_fill_ = true, third_rate_ = false;
 
     // Which predicted step (0-5 = 1-6 frames ahead) is closest to `ts`.
@@ -1985,7 +2502,8 @@ private:
         bool any = false;
         for (int s = 0; s < 2; ++s) {
             const Track& t = tracks_[s];
-            upd[s] = t.active && t.frames > 0 && (t.good_ts == cur_ts_ || (t.skip && emm_fill_ && t.emm_n >= 2));
+            upd[s] = t.active && t.frames > 0 && cur_ts_ > 0 &&
+                     (t.strict_ts == cur_ts_ || (t.skip && emm_fill_ && t.emm_n >= 2));
             any |= upd[s];
         }
         if (!any) return;
@@ -1995,7 +2513,7 @@ private:
         for (int s = 0; s < 2; ++s) {
             Track& t = tracks_[s];
             if (!upd[s]) continue;
-            if (t.good_ts == cur_ts_) {
+            if (t.strict_ts == cur_ts_) {
                 std::copy_n(t.angles.begin(), 20, cur_a[s].begin());
                 cur_w[s] = t.wrist;
             } else {
@@ -2004,11 +2522,12 @@ private:
                 t.fill_ok = true;
             }
         }
-        Tensor ja{"joint_angles", {2, 2, 20}, std::vector<float>(80, 0.0f)};
-        Tensor wr{"wrist", {2, 2, 4, 4}, std::vector<float>(64, 0.0f)};
-        Tensor hd{"hidden", {1, 2, 256}, std::vector<float>(512, 0.0f)};
-        auto put_wrist = [&](int time, int s, const Mat4& m) {
-            float* w = &wr.data[(time * 2 + s) * 16];
+        auto& [ja, wr, hd, a, tr, rot, h2, ins, outs] = emm_tensors_;
+        std::fill(ja.data.begin(), ja.data.end(), 0.0f);
+        std::fill(hd.data.begin(), hd.data.end(), 0.0f);
+        float* wrist_data = wr.data.data();
+        auto put_wrist = [wrist_data](int time, int s, const Mat4& m) {
+            float* w = wrist_data + (time * 2 + s) * 16;
             for (int r = 0; r < 4; ++r)
                 for (int c = 0; c < 4; ++c) w[r * 4 + c] = static_cast<float>(m.m[r][c] * (c == 3 && r < 3 ? 1000.0 : 1.0));
         };
@@ -2026,8 +2545,6 @@ private:
             put_wrist(1, s, cur_w[s]);
             std::copy(t.emm_h.begin(), t.emm_h.end(), hd.data.begin() + s * 256);
         }
-        Tensor a{"angles", {}, {}}, tr{"translation", {}, {}}, rot{"rotation", {}, {}}, h2{"hidden_out", {}, {}};
-        std::vector<Tensor*> ins = {&ja, &wr, &hd}, outs = {&a, &tr, &rot, &h2};
         std::string err;
         auto t0 = Clock::now();
         if (!emm_.run(ins, outs, err) || a.data.size() < 240 || tr.data.size() < 36 || rot.data.size() < 108 ||
@@ -2041,6 +2558,21 @@ private:
         for (int s = 0; s < 2; ++s) {
             if (!upd[s]) continue;
             Track& t = tracks_[s];
+            auto finite = [](const float* p, int count) {
+                return std::all_of(p, p + count, [](float value) { return std::isfinite(value); });
+            };
+            bool valid = finite(h2.data.data() + s * 256, 256);
+            for (int k = 0; k < 6 && valid; ++k) {
+                const int i = k * 2 + s;
+                valid = finite(a.data.data() + i * 20, 20) && finite(tr.data.data() + i * 3, 3) &&
+                        finite(rot.data.data() + i * 9, 9);
+            }
+            if (!valid) {
+                t.emm_h.fill(0.0f);
+                t.emm_n = 0;
+                t.emm_ts = 0;
+                continue;
+            }
             t.emm_ja_old = t.emm_ja;
             t.emm_w_old = t.emm_w;
             t.emm_ts_old = t.emm_ts;
@@ -2070,8 +2602,9 @@ private:
     int gesture_[2] = {0, 0};  // this frame's microgesture per side, for the output
     float existence_min_ = 0.5f;
     int mem_hw_ = 6;
-    int64_t mem_hw() const { return mem_hw_; }
-    double bridge_ms_ = 150;
+    double bridge_ms_ = 40;
+    double close_bridge_ms_ = 90, close_blend_ms_ = 55;
+    bool close_crops_ = false;
     int confident_check_factor_ = 2;
     int64_t cur_ts_ = 0;
     int confident_factor_ = 10;
@@ -2084,6 +2617,7 @@ private:
     Clock::time_point lost_at_[2]{};
     bool lost_valid_[2] = {false, false};
     std::string calib_dir_;
+    std::mutex calib_m_;
     int calib_every_ = 6, calib_max_ = 600, calib_saved_ = 0, calib_tick_ = 0;
     Clock::time_point last_still_{};
     Clock::time_point last_report_ = Clock::now(), last_debug_{};

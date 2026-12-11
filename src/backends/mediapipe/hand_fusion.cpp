@@ -1,4 +1,5 @@
 #include "backends/mediapipe/hand_fusion.h"
+#include "common/rigid_rotation.h"
 
 #include <algorithm>
 #include <cmath>
@@ -48,7 +49,7 @@ std::array<Vec3, kMpJoints> place_mono(const CameraHand& h) {
 }
 
 bool triangulate(const std::vector<Vec3>& origins, const std::vector<Vec3>& dirs, Vec3& out) {
-    if (origins.size() < 2) return false;
+    if (origins.size() < 2 || origins.size() != dirs.size()) return false;
     // Rays must not be nearly parallel (> ~1 degree apart), else depth is unreliable.
     float best = 0;
     for (size_t i = 0; i < dirs.size(); ++i)
@@ -58,7 +59,10 @@ bool triangulate(const std::vector<Vec3>& origins, const std::vector<Vec3>& dirs
     for (size_t i = 0; i < origins.size(); ++i) add_ray(A, b, origins[i], dirs[i]);
     double x[3];
     if (!solve3(A, b, x)) return false;
-    out = {static_cast<float>(x[0]), static_cast<float>(x[1]), static_cast<float>(x[2])};
+    Vec3 point{static_cast<float>(x[0]), static_cast<float>(x[1]), static_cast<float>(x[2])};
+    for (size_t i = 0; i < origins.size(); ++i)
+        if (!(dot(point - origins[i], dirs[i]) > 0)) return false;
+    out = point;
     return true;
 }
 
@@ -82,26 +86,7 @@ Pose fit_rigid(const std::array<Vec3, kMpJoints>& from, const std::array<Vec3, k
         for (int r = 0; r < 3; ++r)
             for (int c = 0; c < 3; ++c) S[r][c] += weight[i] * pa[r] * qa[c];
     }
-    double xx = S[0][0], xy = S[0][1], xz = S[0][2], yx = S[1][0], yy = S[1][1], yz = S[1][2], zx = S[2][0],
-           zy = S[2][1], zz = S[2][2];
-    double N[4][4] = {{xx + yy + zz, yz - zy, zx - xz, xy - yx},
-                      {yz - zy, xx - yy - zz, xy + yx, zx + xz},
-                      {zx - xz, xy + yx, -xx + yy - zz, yz + zy},
-                      {xy - yx, zx + xz, yz + zy, -xx - yy + zz}};
-    // Largest eigenvector by power iteration (shifted so every eigenvalue is positive).
-    double shift = 0;
-    for (auto& row : N)
-        for (double v : row) shift += std::fabs(v);
-    for (int i = 0; i < 4; ++i) N[i][i] += shift;
-    double q[4] = {1, 0, 0, 0};
-    for (int it = 0; it < 100; ++it) {
-        double n[4] = {};
-        for (int r = 0; r < 4; ++r)
-            for (int c = 0; c < 4; ++c) n[r] += N[r][c] * q[c];
-        double len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2] + n[3] * n[3]);
-        if (len < 1e-12) break;
-        for (int r = 0; r < 4; ++r) q[r] = n[r] / len;
-    }
+    const auto q = rigid_rotation(S);
     out.orientation = {static_cast<float>(q[0]), static_cast<float>(q[1]), static_cast<float>(q[2]),
                        static_cast<float>(q[3])};
     out.position = cb - rotate(out.orientation, ca);
@@ -144,6 +129,8 @@ std::vector<Hand3D> fuse(const std::vector<CameraHand>& views, float max_gap, co
     });
     if (groups.size() > 4) groups.resize(4);
     const Group* by_side[2] = {nullptr, nullptr};
+    std::array<const Group*, 4> alternatives{};
+    size_t n_alternatives = 0;
     bool kept[2] = {false, false};  // side carried over from last frame
     // 1. A hand that was followed last frame keeps its side (nearest first).
     if (prev) {
@@ -164,8 +151,29 @@ std::vector<Hand3D> fuse(const std::vector<CameraHand>& views, float max_gap, co
             kept[bs] = true;
         }
     }
+    // A directed search already knows which wrist is being tracked. A separate group can
+    // occupy the missing side even when the detector labels both hands alike or they cross.
+    // The caller still checks camera-ray duplicates and confirms the crop with the pose model.
+    bool directed = false;
+    if (prev && (prev->missing_side == 0 || prev->missing_side == 1)) {
+        const int side = prev->missing_side;
+        const int known = 1 - side;
+        if (prev->valid[known]) {
+            directed = true;
+            for (const auto& g : groups) {
+                if (&g == by_side[known] || distance(g.wrist, prev->wrist[known]) < 0.075f) continue;
+                if (!by_side[side]) by_side[side] = &g;
+                else alternatives[n_alternatives++] = &g;
+                if (!prev->keep_recovery_candidates) break;
+            }
+            // A detection of the followed hand is never a new seed.
+            by_side[known] = nullptr;
+            kept[side] = true;
+        }
+    }
     // 2. New hands: the cameras' vote if clear, else which side of the head the wrist is on.
     for (auto& g : groups) {
+        if (directed) break;
         if (&g == by_side[0] || &g == by_side[1]) continue;
         int want = std::fabs(g.vote) > 0.15f ? (g.vote > 0 ? 1 : 0) : (g.wrist.x > 0 ? 1 : 0);
         if (!by_side[want]) {
@@ -182,9 +190,7 @@ std::vector<Hand3D> fuse(const std::vector<CameraHand>& views, float max_gap, co
         std::swap(by_side[0], by_side[1]);
 
     std::vector<Hand3D> out;
-    for (int side = 0; side < 2; ++side) {
-        const Group* best = by_side[side];
-        if (!best) continue;
+    auto append = [&](const Group* best, int side) {
         Hand3D h;
         h.right = side == 1;
         h.presence = best->presence;
@@ -197,14 +203,13 @@ std::vector<Hand3D> fuse(const std::vector<CameraHand>& views, float max_gap, co
             // Triangulate what the views allow, then lay the lead view's metric hand shape onto those points.
             std::array<Vec3, kMpJoints> tri = h.joints;
             std::array<float, kMpJoints> w{};
+            std::vector<Vec3> origins, dirs(best->members.size());
+            origins.reserve(best->members.size());
+            for (int m : best->members) origins.push_back(views[m].origin);
             int good = 0;
             for (int j = 0; j < kMpJoints; ++j) {
-                std::vector<Vec3> o, d;
-                for (int m : best->members) {
-                    o.push_back(views[m].origin);
-                    d.push_back(views[m].rays[j]);
-                }
-                if (triangulate(o, d, tri[j])) {
+                for (size_t i = 0; i < best->members.size(); ++i) dirs[i] = views[best->members[i]].rays[j];
+                if (triangulate(origins, dirs, tri[j])) {
                     // Palm points are steadier than fingertips: trust them more.
                     w[j] = (j == 0 || j == 1 || j == 5 || j == 9 || j == 13 || j == 17) ? 2.0f : 1.0f;
                     ++good;
@@ -216,7 +221,10 @@ std::vector<Hand3D> fuse(const std::vector<CameraHand>& views, float max_gap, co
             }
         }
         out.push_back(h);
-    }
+    };
+    for (int side = 0; side < 2; ++side)
+        if (by_side[side]) append(by_side[side], side);
+    for (size_t i = 0; i < n_alternatives; ++i) append(alternatives[i], prev->missing_side);
     return out;
 }
 

@@ -89,6 +89,7 @@ bool HandModels::load(const std::string& dir, bool lite, int threads, std::strin
 
 std::vector<Palm> HandModels::detect_palms(const Image& img, int quarter_turns, float min_score, const Region* region) {
     auto t0 = std::chrono::steady_clock::now();
+    last_detect_ms = 0;
     // Letterbox the (turned) image, or a square region of it, into 192x192. Detector pixel (u, v) -> image pixel via M.
     float s = static_cast<float>(kDetSize) / (region ? region->side : std::max(img.width, img.height));
     float a = quarter_turns * kPi / 2, c = std::cos(a), sn = std::sin(a);
@@ -99,7 +100,9 @@ std::vector<Palm> HandModels::detect_palms(const Image& img, int quarter_turns, 
     std::vector<Tensor*> outs = {&det_out_[0], &det_out_[1]};
     std::string err;
     std::vector<Palm> found;
-    if (!(ncnn_ ? detector_ncnn_.run(det_in_, outs, err) : detector_.run({&det_in_}, outs, err))) return found;
+    if (!(ncnn_ ? detector_ncnn_.run(det_in_, outs, err) : detector_.run({&det_in_}, outs, err)) ||
+        det_out_[0].data.size() < kAnchors * 18 || det_out_[1].data.size() < kAnchors)
+        return found;
     const float* raw = det_out_[0].data.data();
     const float* sc = det_out_[1].data.data();
     auto map = [&](float nx, float ny, float& x, float& y) {  // normalized detector coords -> image pixels
@@ -109,8 +112,9 @@ std::vector<Palm> HandModels::detect_palms(const Image& img, int quarter_turns, 
     };
     for (int i = 0; i < kAnchors; ++i) {
         float score = 1.0f / (1.0f + std::exp(-std::clamp(sc[i], -100.0f, 100.0f)));
-        if (score < min_score) continue;
+        if (!std::isfinite(score) || score < min_score) continue;
         const float* r = raw + static_cast<size_t>(i) * 18;
+        if (r[2] <= 0 || r[3] <= 0 || !std::all_of(r, r + 18, [](float x) { return std::isfinite(x); })) continue;
         Palm p;
         p.score = score;
         float ax = anchors_[i][0], ay = anchors_[i][1];
@@ -135,6 +139,7 @@ std::vector<Palm> HandModels::detect_palms(const Image& img, int quarter_turns, 
 
 HandLandmarks HandModels::landmarks(const Image& img, const HandRect& r, int slot) {
     slot = slot ? 1 : 0;
+    slot_ms[slot] = 0;
     Tensor& lm_in = lm_in_[slot];
     Tensor* lm_out = lm_out_[slot];
     auto t0 = std::chrono::steady_clock::now();
@@ -149,6 +154,7 @@ HandLandmarks HandModels::landmarks(const Image& img, const HandRect& r, int slo
         return out;
     out.presence = lm_out[1].data[0];
     out.right_score = lm_out[2].data[0];
+    if (!std::isfinite(out.presence) || !std::isfinite(out.right_score)) return {};
     for (int j = 0; j < kLandmarks; ++j) {
         float u = lm_out[0].data[3 * j], v = lm_out[0].data[3 * j + 1];
         out.px[2 * j] = M[0] * u + M[1] * v + M[2];
@@ -157,10 +163,12 @@ HandLandmarks HandModels::landmarks(const Image& img, const HandRect& r, int slo
         // World landmarks come in crop axes: turn them back into image axes.
         float wx = lm_out[3].data[3 * j], wy = lm_out[3].data[3 * j + 1], wz = lm_out[3].data[3 * j + 2];
         out.world[j] = {c * wx - s * wy, s * wx + c * wy, wz};
+        if (!std::isfinite(out.px[2 * j]) || !std::isfinite(out.px[2 * j + 1]) || !std::isfinite(out.rel_z[j]) ||
+            !std::isfinite(out.world[j].x) || !std::isfinite(out.world[j].y) || !std::isfinite(out.world[j].z))
+            return {};
     }
     out.valid = true;
     slot_ms[slot] = static_cast<float>(ms_since(t0));
-    last_landmark_ms = slot_ms[slot];
     return out;
 }
 

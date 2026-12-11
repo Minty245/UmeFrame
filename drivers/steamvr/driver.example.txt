@@ -26,6 +26,11 @@ render_model = {fht}fht_hand_invisible
 # speed over swipe_accel_s seconds. 0 = always full speed. Try 1.5 and 0.4.
 swipe_accel_s = 0
 swipe_accel_start = 0.4
+# Close either hand over dashboard content, then sweep or flick it vertically. Faster movement scrolls farther.
+# Open after a flick for a brief coast. Close your fist again to stop it.
+fist_scroll = 0
+# Scale the scroll speed, including momentum. Applies live.
+fist_scroll_speed = 0.65
 # Pointing (index finger straight, the others curled) touches the thumbstick, so games show your thumb on it.
 # pointing_click = 1 also presses the stick, as Steam Link's hand tracking does; off because a stick press while
 # pointing set off other apps' stick-click shortcuts (e.g. Framecorder's clip on the left stick).
@@ -127,11 +132,13 @@ meta_filter_preset = vr
 aim_filter = meta_pointer
 aim_min_cutoff_hz = 1.0
 aim_beta = 1.5
+# Smooth the dashboard and Room View pointer at display rate, separately from hand motion.
+ui_cursor_smoothing = 1
 
 # --- Motion -----------------------------------------------------------------------------------------------------------
-# The hand is shown a fixed time behind the cameras, blended between the two camera frames around that moment, so it
-# moves evenly on a 90-120 Hz display. interp_delay_ms: 0 = auto, or a fixed lag (lower = snappier, but late frames
-# then make it carry on along the last step for up to interp_extrapolate_ms).
+# Blend camera frames for each display update. Zero adapts to recent packet arrivals on both hands.
+# A positive value fixes the delay in ms relative to the quickest recent delivery. A lower value responds
+# sooner but can cause more brief pauses if a late packet exceeds interp_extrapolate_ms.
 interp_delay_ms = 0
 interp_extrapolate_ms = 20
 # interp_velocity: SteamVR is given this share of the hand's velocity and carries it on to each displayed frame

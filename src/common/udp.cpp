@@ -159,8 +159,14 @@ std::vector<uint32_t> UdpSocket::local_ipv4() {
 
 bool UdpSocket::send(const void* buf, size_t len) {
     if (fd_ < 0) return false;
-    return ::send(ns(fd_), static_cast<const char*>(buf), static_cast<int>(len), 0) ==
-           static_cast<int>(len);
+    // Connected sockets carry live poses. A congested Wi-Fi peer can block a
+    // blocking UDP send for seconds, starving even the local SteamVR driver.
+#ifdef _WIN32
+    constexpr int flags = 0;
+#else
+    constexpr int flags = MSG_DONTWAIT;
+#endif
+    return ::send(ns(fd_), static_cast<const char*>(buf), static_cast<int>(len), flags) == static_cast<int>(len);
 }
 
 }  // namespace fht

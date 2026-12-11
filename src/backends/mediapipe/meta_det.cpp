@@ -1,25 +1,15 @@
 #include "backends/mediapipe/meta_det.h"
+#include "backends/mediapipe/detector_input.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <utility>
 
 namespace fht::mediapipe {
 
 namespace {
-constexpr int kW = 160, kH = 128, kSlots = 4;
-
-// Oriented input point (0-1) -> source image point (0-1). Each orientation's own inverse is what's needed here.
-void to_source(const std::string& o, float u, float v, float& su, float& sv) {
-    if (o == "rot180") { su = 1 - u; sv = 1 - v; }
-    else if (o == "flip_h") { su = 1 - u; sv = v; }
-    else if (o == "flip_v") { su = u; sv = 1 - v; }
-    else if (o == "rot90cw") { su = v; sv = 1 - u; }
-    else if (o == "rot90ccw") { su = 1 - v; sv = u; }
-    else { su = u; sv = v; }
-}
-bool mirrored(const std::string& o) { return o == "flip_h" || o == "flip_v"; }
-bool transposed(const std::string& o) { return o == "rot90cw" || o == "rot90ccw"; }
+constexpr int kW = kDetectorWidth, kH = kDetectorHeight, kSlots = 4;
 }  // namespace
 
 bool MetaDetector::load(const std::string& path, int threads, const std::string& backbone, int check_every,
@@ -59,7 +49,9 @@ MetaDetector::Feed MetaDetector::feed_for(const std::string& camera) {
     if (camera == "slam_left") return {0, "rot180", {180, 90, 135, 225}};
     if (camera == "slam_right") return {2, "none", {180, 225, 135, 270}};
     if (camera == "upper_left") return {0, "flip_h", {135, 90, 180, 45}};
-    if (camera == "upper_right") return {0, "flip_h", {225, 270, 180, 315}};  // untested (doesn't reach the tracker yet)
+    // Separate this view from the left feeds. The original shared slot could
+    // discard both upper views even when all four images had arrived together.
+    if (camera == "upper_right") return {3, "rot90ccw", {225, 270, 180, 315}};
     return {0, "none", {180, 90, 270, 0}};
 }
 
@@ -98,7 +90,7 @@ HandLandmarks guess_hand(float cx, float cy, float box_size, float deg, bool rig
 
 std::vector<MetaDetector::Found> MetaDetector::find(const Image& img, const Feed& f, float min_score) {
     auto r = find_multi({View{&img, f}}, min_score);
-    return r.empty() ? std::vector<Found>{} : r[0];
+    return std::move(r.front());
 }
 
 std::vector<std::vector<MetaDetector::Found>> MetaDetector::find_multi(const std::vector<View>& views, float min_score) {
@@ -108,33 +100,24 @@ std::vector<std::vector<MetaDetector::Found>> MetaDetector::find_multi(const std
     std::fill(in_.data.begin(), in_.data.end(), 0.0f);
     std::vector<int> slot_of(views.size(), -1);
     bool used[kSlots] = {};
+    DetectorOrientation orientations[kSlots];
     for (size_t n = 0; n < views.size(); ++n) {
+        if (!views[n].img) continue;
         const Image& img = *views[n].img;
         const Feed& f = views[n].feed;
         int slot = std::clamp(f.slot, 0, kSlots - 1);
-        if (img.width <= 0 || img.height <= 0 || used[slot]) continue;
+        if (!img.data || img.width <= 0 || img.height <= 0 || img.stride < img.width || used[slot]) continue;
         used[slot] = true;
         slot_of[n] = slot;
         float* dst = in_.data.data() + static_cast<size_t>(slot) * kH * kW;
-        // Area-average the oriented image into 160x128 (4x4 samples per input pixel), 0-1.
-        constexpr int k = 4;
-        for (int y = 0; y < kH; ++y)
-            for (int x = 0; x < kW; ++x) {
-                int sum = 0;
-                for (int j = 0; j < k; ++j)
-                    for (int i = 0; i < k; ++i) {
-                        float u = (x + (i + 0.5f) / k) / kW, v = (y + (j + 0.5f) / k) / kH, su, sv;
-                        to_source(f.orient, u, v, su, sv);
-                        int px = std::clamp(static_cast<int>(su * img.width), 0, img.width - 1);
-                        int py = std::clamp(static_cast<int>(sv * img.height), 0, img.height - 1);
-                        sum += img.data[static_cast<size_t>(py) * img.stride + px];
-                    }
-                dst[y * kW + x] = sum / (k * k * 255.0f);
-            }
+        orientations[slot] = DetectorOrientation::from_name(f.orient);
+        sample_detector(img.data, img.width, img.height, img.stride, orientations[slot], dst);
     }
+    if (std::none_of(std::begin(used), std::end(used), [](bool slot) { return slot; })) return out;
     std::vector<Tensor*> outs = {&xy_, &size_, &score_};
     std::string err;
-    if (!net_.run({&in_}, outs, err)) return out;
+    if (!net_.run({&in_}, outs, err, used)) return out;
+    if (score_.data.size() < kSlots * 2 || size_.data.size() < kSlots * 2 || xy_.data.size() < kSlots * 4) return out;
     if (check_every_ && ++check_tick_ % check_every_ == 0) {
         // The same input through the whole model in ONNX Runtime: how far the scores and positions are apart, and
         // whether the two agree on what counts as a find (score >= min_score), for the used slots.
@@ -166,20 +149,22 @@ std::vector<std::vector<MetaDetector::Found>> MetaDetector::find_multi(const std
         int slot = slot_of[n];
         if (slot < 0) continue;
         const Image& img = *views[n].img;
-        const Feed& f = views[n].feed;
-        float span = static_cast<float>(transposed(f.orient) ? img.height : img.width);  // oriented width, source px
+        const auto& orientation = orientations[slot];
+        float span = static_cast<float>(orientation.transpose ? img.height : img.width);
         for (int side = 0; side < 2; ++side) {
-            float sc = score_.data[slot * 2 + side];
-            if (sc < min_score) continue;
-            float u = xy_.data[(slot * 2 + side) * 2], v = xy_.data[(slot * 2 + side) * 2 + 1], su, sv;
-            to_source(f.orient, u, v, su, sv);
+            int i = slot * 2 + side;
+            float sc = score_.data[i], size = size_.data[i];
+            float u = xy_.data[i * 2], v = xy_.data[i * 2 + 1], su, sv;
+            if (sc < min_score || !std::isfinite(sc) || !std::isfinite(size) || !std::isfinite(u) || !std::isfinite(v))
+                continue;
+            orientation.to_source(u, v, su, sv);
             Found h;
             h.score = sc;
             h.cx = su * img.width;
             h.cy = sv * img.height;
             // Crop side: the landmark model confirmed most finds with a crop ~1.8x the detector's size (recording sweep).
-            h.size = std::clamp(1.8f * size_.data[slot * 2 + side], 0.08f, 0.5f) * span;
-            h.right = (side == 1) != mirrored(f.orient);
+            h.size = std::clamp(1.8f * size, 0.08f, 0.5f) * span;
+            h.right = (side == 1) != orientation.mirrored();
             out[n].push_back(h);
         }
     }

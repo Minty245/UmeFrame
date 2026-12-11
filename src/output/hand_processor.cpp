@@ -16,6 +16,17 @@ void HandProcessor::configure(const Config& c) {
     pin_.set_settings(AimPinSettings::from(c));
     dash_s_ = DashboardSettings::from(c);
     dashboard_.set_settings(dash_s_);
+    const auto pair = TwoHandPinchSettings::from(c);
+    pairing_ns_ = pair.enabled && pair.start_window_ms > 0 ? int64_t(pair.start_window_ms) * 1'000'000 : 0;
+    recenter_hold_ns_ = int64_t(std::max(0, c.get_int("dashboard_recenter_hold_ms", 0))) * 1'000'000;
+    if (recenter_hold_ns_) recenter_hold_ns_ = std::max(recenter_hold_ns_, kNativeRecenterNs);
+    else recenter_ready_ = false, release_until_ = 0;
+    if (!dash_s_.enabled) {
+        dashboard_pending_ = false;
+        recenter_ready_ = false;
+        system_until_ = 0;
+        release_until_ = 0;
+    }
     other_on_ = static_cast<float>(c.get_double("pinch_on", other_on_));
     grip_on_ = static_cast<float>(c.get_double("grip_on", grip_on_));
     system_pulse_ms_ = c.get_int("system_pulse_ms", system_pulse_ms_);
@@ -54,24 +65,48 @@ void HandProcessor::configure(const Config& c) {
     value_max_unclicked_ = static_cast<float>(c.get_double("pinch_value_max_unclicked", value_max_unclicked_));
 }
 
+HandFrame HandProcessor::look_ahead(const HandState& hand, const Pose& head, const Pose& measured_aim) const {
+    HandFrame frame;
+    frame.hand = hand;
+    frame.hand.side = side_;
+    // Click stabilization depends on measured input. For other frames, sample
+    // only the pointer filter and leave its live state unchanged.
+    if (pin_.stabilizing()) frame.aim = measured_aim;
+    else {
+        AimRay aim = aim_;
+        frame.aim = aim.update(hand, head);
+    }
+    return frame;
+}
+
 HandFrame HandProcessor::process(const HandState& in, const Pose& head) {
     notes.clear();
     HandFrame f;
     f.hand = in;
     f.hand.side = side_;
     static constexpr Joint kTips[4] = {Joint::IndexTip, Joint::MiddleTip, Joint::RingTip, Joint::LittleTip};
-    if (!in.tracked) {
+    if (!in.tracked || in.pose_only) {
+        // Keep the pointer filter on the live hand. Treat gesture state as
+        // released, so a less certain finger shape cannot start a click.
+        if (in.tracked) f.aim = aim_.update(f.hand, head);
+        f.hand.tracked = false;
         index_.update(f.hand);
         for (int i = 0; i < 4; ++i) meta_[i].update(f.hand, kTips[i]);
-        aim_.reset();
+        f.hand.tracked = in.tracked;
+        palm_pinch_ = false;
+        dashboard_pending_ = false;
+        recenter_ready_ = false;
+        if (!in.tracked) aim_.reset();
         pin_.reset();
         prev_buttons_ = prev_gestures_ = 0;
         // A palm turned towards you is often hidden for a moment as unsure (UmeTrack's own model especially); keep
         // the dashboard gesture through short gaps so the hold doesn't start over with a now-closed hand.
         if (in.timestamp_ns - last_tracked_ns_ > int64_t(dashboard_gap_ms_) * 1000000) dashboard_.reset();
         system_until_ = 0;
+        release_until_ = 0;
         for (auto& u : gesture_until_) u = 0;
         pointing_ = false;
+        fist_ = false;
         tap_click_until_ = 0;
         hybrid_on_[0] = hybrid_on_[1] = false;
         ml_start_until_[0] = ml_start_until_[1] = 0;
@@ -126,20 +161,41 @@ HandFrame HandProcessor::process(const HandState& in, const Pose& head) {
 
     // With the palm towards you Meta's gesture model rarely says "pinch start" (hybrid would block it), and a swipe
     // can't click anything while the gesture is armed anyway: the dashboard uses the pinch rule directly.
-    if (dashboard_.update(f.hand, head, rule_pinch)) {
-        if (dashboard_blocked_) {
-            notes.push_back("dashboard gesture skipped: both hands pinching (passthrough)");
-        } else {
-            system_until_ = in.timestamp_ns + static_cast<int64_t>(system_pulse_ms_) * 1000000;
-            notes.push_back("dashboard gesture fired");
-        }
-    }
+    const bool was_pinching = palm_pinch_;
+    if (dashboard_.update(f.hand, head, rule_pinch) && !dashboard_blocked_) dashboard_pending_ = true;
     // The open-palm pinch for the passthrough gesture, with the dashboard gesture's angle (10 degrees more once
     // pinching, so a wobble doesn't cancel it) and openness (only to start: the hand closes a little as it pinches).
     {
         float angle = dash_s_.palm_angle_deg + (palm_pinch_ ? 10.0f : 0.0f);
         palm_pinch_ = f.hand.tracked && rule_pinch.click && DashboardGesture::palm_faces(f.hand, head, angle) &&
                       (palm_pinch_ || DashboardGesture::openness(f.hand) >= dash_s_.min_openness);
+    }
+
+    if (palm_pinch_ && !was_pinching) pinch_start_ns_ = in.timestamp_ns;
+    // Pass the held menu pinch to SteamVR's long-press action. It draws the
+    // stock progress indicator and performs the recenter on release.
+    if (dashboard_pending_) {
+        const int64_t held_ns = in.timestamp_ns - pinch_start_ns_;
+        const int64_t pulse_ns = static_cast<int64_t>(system_pulse_ms_) * 1000000;
+        if ((!palm_pinch_ && rule_pinch.click) || held_ns < 0) {
+            dashboard_pending_ = false;
+            recenter_ready_ = false;
+        } else if (!rule_pinch.click && (!recenter_hold_ns_ || !in.predicted)) {
+            dashboard_pending_ = false;
+            if (recenter_hold_ns_) release_until_ = in.timestamp_ns + pulse_ns;
+            if (!recenter_ready_) {
+                system_until_ = in.timestamp_ns + pulse_ns;
+                notes.push_back("dashboard gesture fired");
+            }
+            recenter_ready_ = false;
+        } else if (!recenter_hold_ns_ && (!pairing_ns_ || held_ns > pairing_ns_)) {
+            dashboard_pending_ = false;
+            system_until_ = in.timestamp_ns + pulse_ns;
+            notes.push_back("dashboard gesture fired");
+        } else if (recenter_hold_ns_) {
+            if (held_ns >= recenter_hold_ns_ && held_ns > pairing_ns_ && !in.predicted) recenter_ready_ = true;
+            f.recenter = held_ns >= recenter_hold_ns_ - kNativeRecenterNs;
+        }
     }
 
     uint8_t b = 0;
@@ -154,6 +210,7 @@ HandFrame HandProcessor::process(const HandState& in, const Pose& head) {
     if (other_click[3]) b |= wire::kPinkyPinch;
     if (f.grip >= grip_on_) b |= wire::kGrip;
     if (in.timestamp_ns < system_until_) b |= wire::kSystem;
+    f.recenter_release = !f.recenter && in.timestamp_ns < release_until_;
     f.buttons = b;
     const bool rule_click = (b & wire::kIndexPinch) != 0;
     // Taps right after a swipe (the thumb coming back) don't count. (Weak taps at a swipe's start are dropped
@@ -222,6 +279,12 @@ HandFrame HandProcessor::process(const HandState& in, const Pose& head) {
         else
             pointing_ = !pinching && idx >= point_index_on_ - 0.05f && f.grip >= point_curl_on_ - 0.1f;
         if (pointing_) f.gestures |= wire::kIndexPoint;
+        // Grip measures the other three fingers. The index must also curl to distinguish a fist from pointing.
+        if (!in.predicted && idx > 0 && std::isfinite(f.grip)) {
+            fist_ = idx <= (fist_ ? 0.76f : 0.68f) && f.grip >= (fist_ ? 0.65f : 0.78f);
+            f.fist_scroll = fist_;
+            f.fist_measured = true;
+        }
     }
     {
         // What started or stopped this frame, for the log (which input clicked what).
