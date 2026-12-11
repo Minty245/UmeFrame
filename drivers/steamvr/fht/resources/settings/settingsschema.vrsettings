@@ -1,0 +1,848 @@
+[
+  {
+    "title": "UmeFrame",
+    "show_without_hmd": true,
+    "values": [
+      {
+        "control": "label",
+        "label": "Camera switch in progress. Try Apply again when it finishes.",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/has_pending_changes": true,
+          "/settings/driver_fht/apply_status": "camera_busy"
+        }
+      },
+      {
+        "control": "label",
+        "label": "Couldn't save hand tracking settings. Try Apply again.",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/has_pending_changes": true,
+          "/settings/driver_fht/apply_status": "save_failed"
+        }
+      },
+      {
+        "name": "/settings/driver_fht/commit_changes",
+        "type": "int",
+        "control": "segment",
+        "label": "Apply pending changes?",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/has_pending_changes": true
+        },
+        "options": [
+          {
+            "value": -1,
+            "label": "Undo"
+          },
+          {
+            "value": 0,
+            "label": ""
+          },
+          {
+            "value": 1,
+            "label": "Apply"
+          }
+        ]
+      },
+      {
+        "name": "/settings/driver_fht/selected_tab",
+        "type": "int",
+        "control": "select",
+        "label": "Tab",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true
+        },
+        "options": [
+          {
+            "value": 0,
+            "label": "Tracking"
+          },
+          {
+            "value": 1,
+            "label": "Hand model"
+          },
+          {
+            "value": 2,
+            "label": "Gestures"
+          }
+        ]
+      },
+      {
+        "control": "label",
+        "label": "⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅ ⋅\n ",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true
+        }
+      },
+      {
+        "control": "label",
+        "label": "Settings for hand tracking are available in your Frame's SteamVR settings!",
+        "requires": {
+          "/settings/driver_fht/frame_settings": false
+        }
+      },
+      {
+        "control": "label",
+        "label": "Tracking off",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 0,
+          "/settings/driver_fht/tracking_status": 0
+        }
+      },
+      {
+        "control": "label",
+        "label": "Tracking on",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 0,
+          "/settings/driver_fht/tracking_status": 1
+        }
+      },
+      {
+        "control": "label",
+        "label": "Tracking on, 45 Hz",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 0,
+          "/settings/driver_fht/tracking_status": 2
+        }
+      },
+      {
+        "control": "label",
+        "label": "Tracking on, 60 Hz",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 0,
+          "/settings/driver_fht/tracking_status": 3
+        }
+      },
+      {
+        "control": "label",
+        "label": "Tracking on, 90 Hz",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 0,
+          "/settings/driver_fht/tracking_status": 4
+        }
+      },
+      {
+        "control": "label",
+        "label": "Active model: Meta’s models",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 0,
+          "/settings/driver_fht/active_model_status": 1
+        }
+      },
+      {
+        "control": "label",
+        "label": "Active model: UmeTrack",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 0,
+          "/settings/driver_fht/active_model_status": 2
+        }
+      },
+      {
+        "control": "label",
+        "label": "Active model: MediaPipe only",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 0,
+          "/settings/driver_fht/active_model_status": 3
+        }
+      },
+      {
+        "control": "label",
+        "label": "Active model: Custom (handtracking.conf)",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 0,
+          "/settings/driver_fht/active_model_status": 4
+        }
+      },
+      {
+        "control": "label",
+        "label": "Active model: starting…",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 0,
+          "/settings/driver_fht/active_model_status": 5
+        }
+      },
+      {
+        "control": "label",
+        "label": "Chosen model: Meta’s models",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 0,
+          "/settings/driver_fht/chosen_model_status": 1
+        }
+      },
+      {
+        "control": "label",
+        "label": "Chosen model: UmeTrack",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 0,
+          "/settings/driver_fht/chosen_model_status": 2
+        }
+      },
+      {
+        "control": "label",
+        "label": "Chosen model: MediaPipe only",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 0,
+          "/settings/driver_fht/chosen_model_status": 3
+        }
+      },
+      {
+        "control": "label",
+        "label": "Chosen model: Custom (handtracking.conf)",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 0,
+          "/settings/driver_fht/chosen_model_status": 4
+        }
+      },
+      {
+        "control": "label",
+        "label": "Using a fallback tracking model",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 0,
+          "/settings/driver_fht/model_fallback": true
+        }
+      },
+      {
+        "control": "label",
+        "label": "Tracker not running",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 0,
+          "/settings/driver_fht/tracker_stopped": true
+        }
+      },
+      {
+        "control": "label",
+        "label": " ",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 0
+        }
+      },
+      {
+        "name": "/settings/driver_fht/tracking_enabled",
+        "type": "bool",
+        "control": "toggle",
+        "label": "Hand tracking",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 0
+        }
+      },
+      {
+        "control": "label",
+        "label": " ",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 0
+        }
+      },
+      {
+        "name": "/settings/driver_fht/backend",
+        "type": "string",
+        "control": "select",
+        "label": "Tracking models",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 0
+        },
+        "options": [
+          {
+            "value": "auto",
+            "label": "Auto"
+          },
+          {
+            "value": "meta",
+            "label": "Meta’s"
+          },
+          {
+            "value": "umetrack",
+            "label": "UmeTrack"
+          },
+          {
+            "value": "mediapipe",
+            "label": "MediaPipe"
+          },
+          {
+            "value": "custom",
+            "label": "Custom (handtracking.conf)"
+          }
+        ]
+      },
+      {
+        "control": "label",
+        "label": "Meta’s models are missing. Run the installer again to build them.",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 0,
+          "/settings/driver_fht/missing_backend": "meta"
+        }
+      },
+      {
+        "control": "label",
+        "label": "UmeTrack’s models are missing. Run the installer again to install them.",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 0,
+          "/settings/driver_fht/missing_backend": "umetrack"
+        }
+      },
+      {
+        "control": "label",
+        "label": "Auto will pick the best model available, in order: Meta, UmeTrack, MediaPipe.",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 0
+        }
+      },
+      {
+        "control": "label",
+        "label": " ",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 0
+        }
+      },
+      {
+        "name": "/settings/driver_fht/umetrack_emm",
+        "type": "bool",
+        "control": "toggle",
+        "label": "Motion look-ahead",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 0,
+          "/settings/driver_fht/has_motion_model": true
+        }
+      },
+      {
+        "control": "label",
+        "label": "Reduces latency by predicting motion with another model.",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 0,
+          "/settings/driver_fht/has_motion_model": true
+        }
+      },
+      {
+        "control": "label",
+        "label": "This requires Meta's motion model. Select the optional second firmware in the installer.",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 0,
+          "/settings/driver_fht/has_motion_model": false
+        }
+      },
+      {
+        "control": "label",
+        "label": " ",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 0
+        }
+      },
+      {
+        "name": "/settings/driver_fht/fast_hands",
+        "type": "string",
+        "control": "select",
+        "label": "Tracking frequency",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 0
+        },
+        "options": [
+          {
+            "value": "off",
+            "label": "Default"
+          },
+          {
+            "value": "60",
+            "label": "60 Hz"
+          },
+          {
+            "value": "90",
+            "label": "90 Hz"
+          },
+          {
+            "value": "custom",
+            "label": "Custom (XRService settings)"
+          }
+        ]
+      },
+      {
+        "control": "label",
+        "label": "The higher this is, the more power is consumed. 90hz disables controller tracking.",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 0
+        }
+      },
+      {
+        "name": "/settings/driver_fht/hand_model_when",
+        "type": "string",
+        "control": "select",
+        "label": "Visibility",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 1
+        },
+        "options": [
+          {
+            "value": "auto",
+            "label": "Dashboard & No App"
+          },
+          {
+            "value": "dashboard",
+            "label": "Dashboard Only"
+          },
+          {
+            "value": "always",
+            "label": "Always"
+          }
+        ]
+      },
+      {
+        "control": "label",
+        "label": " ",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 1
+        }
+      },
+      {
+        "name": "/settings/driver_fht/hand_model",
+        "type": "string",
+        "control": "select",
+        "label": "Hand model",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 1
+        },
+        "options": [
+          {
+            "value": "off",
+            "label": "Off"
+          },
+          {
+            "value": "ghost",
+            "label": "Ghost"
+          },
+          {
+            "value": "solid",
+            "label": "Solid"
+          },
+          {
+            "value": "capsules",
+            "label": "Capsules"
+          },
+          {
+            "value": "glove",
+            "label": "Glove"
+          },
+          {
+            "value": "custom",
+            "label": "Custom (driver.txt)"
+          }
+        ]
+      },
+      {
+        "name": "/settings/driver_fht/hand_color",
+        "type": "string",
+        "control": "select",
+        "label": "Model tint",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 1
+        },
+        "options": [
+          {
+            "value": "auto",
+            "label": "Auto"
+          },
+          {
+            "value": "8CC7FF",
+            "label": "Pale blue"
+          },
+          {
+            "value": "4FE0C8",
+            "label": "Mint"
+          },
+          {
+            "value": "FF7EB6",
+            "label": "Pink"
+          },
+          {
+            "value": "F4F4F8",
+            "label": "White"
+          },
+          {
+            "value": "FFB35C",
+            "label": "Amber"
+          },
+          {
+            "value": "A78BFA",
+            "label": "Violet"
+          },
+          {
+            "value": "303132",
+            "label": "Gray"
+          },
+          {
+            "value": "custom",
+            "label": "Custom"
+          }
+        ]
+      },
+      {
+        "name": "/settings/driver_fht/hand_color_red",
+        "type": "int",
+        "control": "slider",
+        "label": "Red",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 1,
+          "/settings/driver_fht/hand_color": "custom"
+        },
+        "min": 0,
+        "max": 255,
+        "step": 1,
+        "decimals": 0
+      },
+      {
+        "name": "/settings/driver_fht/hand_color_green",
+        "type": "int",
+        "control": "slider",
+        "label": "Green",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 1,
+          "/settings/driver_fht/hand_color": "custom"
+        },
+        "min": 0,
+        "max": 255,
+        "step": 1,
+        "decimals": 0
+      },
+      {
+        "name": "/settings/driver_fht/hand_color_blue",
+        "type": "int",
+        "control": "slider",
+        "label": "Blue",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 1,
+          "/settings/driver_fht/hand_color": "custom"
+        },
+        "min": 0,
+        "max": 255,
+        "step": 1,
+        "decimals": 0
+      },
+      {
+        "control": "label",
+        "label": " ",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 1
+        }
+      },
+      {
+        "name": "/settings/driver_fht/debug_skeleton",
+        "type": "bool",
+        "control": "toggle",
+        "label": "Debug skeleton",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 1
+        }
+      },
+      {
+        "control": "label",
+        "label": "Overlays tracked joints + the SteamVR skeleton.",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 1
+        }
+      },
+      {
+        "name": "/settings/driver_fht/dashboard_gesture",
+        "type": "bool",
+        "control": "toggle",
+        "label": "Dashboard gesture",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 2
+        }
+      },
+      {
+        "name": "/settings/driver_fht/dashboard_hand",
+        "type": "string",
+        "control": "select",
+        "label": "Dashboard hand",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 2
+        },
+        "options": [
+          {
+            "value": "either",
+            "label": "Either"
+          },
+          {
+            "value": "left",
+            "label": "Left"
+          },
+          {
+            "value": "right",
+            "label": "Right"
+          }
+        ]
+      },
+      {
+        "control": "label",
+        "label": "Looking at your palm, pinch your thumb and index finger, then release.",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 2,
+          "/settings/driver_fht/palm_pinch_recenter": true
+        }
+      },
+      {
+        "control": "label",
+        "label": "Looking at your palm, pinch your thumb and index finger.",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 2,
+          "/settings/driver_fht/palm_pinch_recenter": false
+        }
+      },
+      {
+        "control": "label",
+        "label": " ",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 2
+        }
+      },
+      {
+        "name": "/settings/driver_fht/palm_pinch_recenter",
+        "type": "bool",
+        "control": "toggle",
+        "label": "Recenter Gesture",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 2,
+          "/settings/driver_fht/dashboard_gesture": true
+        }
+      },
+      {
+        "control": "label",
+        "label": "Hold the dashboard gesture until the recenter indicator fills, then release.",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 2,
+          "/settings/driver_fht/dashboard_gesture": true
+        }
+      },
+      {
+        "control": "label",
+        "label": " ",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 2
+        }
+      },
+      {
+        "name": "/settings/driver_fht/passthrough_pinch",
+        "type": "bool",
+        "control": "toggle",
+        "label": "Passthrough gesture",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 2
+        }
+      },
+      {
+        "control": "label",
+        "label": "Hold an open-palm pinch with both hands.",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 2
+        }
+      },
+      {
+        "control": "label",
+        "label": " ",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 2
+        }
+      },
+      {
+        "name": "/settings/driver_fht/streaming_hands",
+        "type": "string",
+        "control": "select",
+        "label": "While streaming from a PC, prioritize",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 2
+        },
+        "options": [
+          {
+            "value": "frame",
+            "label": "Hands"
+          },
+          {
+            "value": "controllers",
+            "label": "Controllers"
+          }
+        ]
+      },
+      {
+        "control": "label",
+        "label": "This is the default behaviour.\nTurn your controllers on before starting SteamVR streaming.\nHand tracking always works for both Frame and the PC.",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 2,
+          "/settings/driver_fht/streaming_hands": "frame"
+        }
+      },
+      {
+        "control": "label",
+        "label": "This option may help some games recognise your controllers consistently.\nBut, you may not be able to interact with the dashboard using your hands.\nHand tracking always works on the PC side.",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 2,
+          "/settings/driver_fht/streaming_hands": "controllers"
+        }
+      },
+      {
+        "control": "label",
+        "label": " ",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 2
+        }
+      },
+      {
+        "name": "/settings/driver_fht/laser_direction_preset",
+        "type": "int",
+        "control": "select",
+        "label": "Laser direction",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 2
+        },
+        "options": [
+          {
+            "value": 20,
+            "label": "Shoulders"
+          },
+          {
+            "value": 100,
+            "label": "Hands"
+          }
+        ]
+      },
+      {
+        "name": "/settings/driver_fht/aim_hand_blend",
+        "type": "float",
+        "control": "slider",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 2
+        },
+        "min": 0,
+        "max": 1,
+        "step": 0.05,
+        "decimals": 2
+      },
+      {
+        "control": "label",
+        "label": "Blend pointer influence between shoulders (0), and hands (1)",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 2
+        }
+      },
+      {
+        "name": "/settings/driver_fht/commit_changes",
+        "type": "int",
+        "control": "segment",
+        "label": "Apply pending changes?",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/has_pending_changes": true
+        },
+        "options": [
+          {
+            "value": -1,
+            "label": "Undo"
+          },
+          {
+            "value": 0,
+            "label": ""
+          },
+          {
+            "value": 1,
+            "label": "Apply"
+          }
+        ]
+      },
+      {
+        "name": "/settings/driver_fht/frame_settings",
+        "type": "bool"
+      },
+      {
+        "name": "/settings/driver_fht/has_pending_changes",
+        "type": "bool"
+      },
+      {
+        "name": "/settings/driver_fht/apply_status",
+        "type": "string"
+      },
+      {
+        "name": "/settings/driver_fht/tracking_status",
+        "type": "int"
+      },
+      {
+        "name": "/settings/driver_fht/active_model_status",
+        "type": "int"
+      },
+      {
+        "name": "/settings/driver_fht/chosen_model_status",
+        "type": "int"
+      },
+      {
+        "name": "/settings/driver_fht/model_fallback",
+        "type": "bool"
+      },
+      {
+        "name": "/settings/driver_fht/tracker_stopped",
+        "type": "bool"
+      },
+      {
+        "name": "/settings/driver_fht/missing_backend",
+        "type": "string"
+      },
+      {
+        "name": "/settings/driver_fht/has_motion_model",
+        "type": "bool"
+      }
+    ]
+  }
+]
