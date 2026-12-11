@@ -64,9 +64,9 @@ struct HandSkeleton {
 // UmeTrack landmarks -> MediaPipe's 21 (wrist, thumb CMC/MCP/IP/tip, then 4 per finger MCP/PIP/DIP/tip).
 std::array<Vec3, kLandmarks> to_mediapipe_order(const std::array<Vec3, kLandmarks>& ume, Vec3 thumb_base);
 
-// Wrist transform placing the skeleton's open (zero-angle) palm onto MediaPipe-order 3D landmarks. For a right hand
-// the result includes the mirror.
-Mat4 wrist_from_mediapipe(const HandSkeleton& skel, const std::array<Vec3, kLandmarks>& mp, bool right);
+// Fit the precomputed zero-angle landmarks (UmeTrack order) to the observed palm (MediaPipe order).
+// For a right hand the result includes the mirror.
+Mat4 wrist_from_mediapipe(const std::array<Vec3, kLandmarks>& open, const std::array<Vec3, kLandmarks>& mp, bool right);
 
 // A Frame camera as the crops see it.
 struct SourceCamera {

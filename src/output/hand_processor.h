@@ -89,6 +89,7 @@ private:
     int64_t last_pinch_ns_ = INT64_MIN / 2;  // last frame the index pinch rule was clicked
     int64_t tap_click_until_ = 0;
     bool pointing_ = false;       // hysteresis state of the pointing pose
+    bool fist_ = false;
     uint8_t prev_buttons_ = 0, prev_gestures_ = 0;
     float point_index_on_ = 0.90f, point_curl_on_ = 0.6f;
     uint8_t gesture_bit_[10] = {};

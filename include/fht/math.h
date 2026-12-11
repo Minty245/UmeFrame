@@ -30,6 +30,12 @@ struct Quat {
     float w = 1, x = 0, y = 0, z = 0;
 };
 
+inline Quat rotation_degrees(Vec3 axis, float degrees) {
+    const float half_angle = degrees * 0.00872665f;
+    const float s = std::sin(half_angle);
+    return {std::cos(half_angle), axis.x * s, axis.y * s, axis.z * s};
+}
+
 inline Quat operator*(Quat a, Quat b) {
     return {a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
             a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,

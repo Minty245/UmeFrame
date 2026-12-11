@@ -66,6 +66,8 @@ enum HandFlags : uint8_t {
     kPcHasController = 1 << 1,  // the PC has a controller for this hand (Steam Link's copy of the Frame's)
     kRecenter = 1 << 2,         // menu pinch is held for the compositor's long-press binding
     kRecenterRelease = 1 << 3,  // a camera measurement confirmed that the menu pinch ended
+    kFistScroll = 1 << 4,       // a camera measurement confirmed a closed fist for dashboard scrolling
+    kFistMeasured = 1 << 5,    // open vs closed was measured; prediction-only samples never release a flick
 };
 
 #pragma pack(push, 1)

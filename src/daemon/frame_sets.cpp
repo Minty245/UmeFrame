@@ -116,14 +116,19 @@ void FrameSetBuilder::flush(int64_t newest, const std::function<void(const Frame
     std::sort(open_.begin(), open_.end(), [](const FrameSet& a, const FrameSet& b) { return a.timestamp_ns < b.timestamp_ns; });
     for (auto it = open_.begin(); it != open_.end();) {
         int accounted = static_cast<int>(it->members.size() + it->absent.size());
+        const int64_t limit = it->timestamp_ns + kSameMomentNs;
         // Cameras with nothing due at this moment: already past it, or next frame due after it (steady rhythm).
         for (auto& [cam, r] : rhythm_) {
             if (accounted >= expected_) break;
             bool in = std::any_of(it->members.begin(), it->members.end(), [&](const SetMember& x) { return x.camera == cam; }) ||
                       std::find(it->absent.begin(), it->absent.end(), cam) != it->absent.end();
             if (in || newest - r.last_ts > 1'000'000'000) continue;  // in the set, or not running
-            int64_t due = next_due(r);
-            if (r.last_ts > it->timestamp_ns + kSameMomentNs || (due && due > it->timestamp_ns + kSameMomentNs)) ++accounted;
+            if (r.last_ts > limit) {
+                ++accounted;
+                continue;
+            }
+            const int64_t due = next_due(r);
+            if (due && due > limit) ++accounted;
         }
         bool done = accounted >= expected_;
         bool stale = newest - it->timestamp_ns > kMaxWaitNs;

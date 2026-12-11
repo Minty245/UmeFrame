@@ -106,6 +106,7 @@ HandFrame HandProcessor::process(const HandState& in, const Pose& head) {
         release_until_ = 0;
         for (auto& u : gesture_until_) u = 0;
         pointing_ = false;
+        fist_ = false;
         tap_click_until_ = 0;
         hybrid_on_[0] = hybrid_on_[1] = false;
         ml_start_until_[0] = ml_start_until_[1] = 0;
@@ -278,6 +279,12 @@ HandFrame HandProcessor::process(const HandState& in, const Pose& head) {
         else
             pointing_ = !pinching && idx >= point_index_on_ - 0.05f && f.grip >= point_curl_on_ - 0.1f;
         if (pointing_) f.gestures |= wire::kIndexPoint;
+        // Grip measures the other three fingers. The index must also curl to distinguish a fist from pointing.
+        if (!in.predicted && idx > 0 && std::isfinite(f.grip)) {
+            fist_ = idx <= (fist_ ? 0.76f : 0.68f) && f.grip >= (fist_ ? 0.65f : 0.78f);
+            f.fist_scroll = fist_;
+            f.fist_measured = true;
+        }
     }
     {
         // What started or stopped this frame, for the log (which input clicked what).

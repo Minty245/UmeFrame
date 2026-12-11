@@ -43,12 +43,15 @@ public:
             deadlines[i] = e.offset + e.gap;
             gaps[i] = e.gap;
         }
-        std::sort(deadlines.begin(), deadlines.begin() + count_);
         std::nth_element(gaps.begin(), gaps.begin() + count_ / 2, gaps.begin() + count_);
         interval_ = std::clamp(gaps[count_ / 2], 5.0, 100.0);
         // Nearest-rank p90. Ignore the largest observation even during warmup.
         const int penultimate = std::max(0, count_ - 2);
-        usual_ = deadlines[std::min(penultimate, count_ - 1 - count_ / 10)];
+        const int usual_rank = std::min(penultimate, count_ - 1 - count_ / 10);
+        std::nth_element(deadlines.begin(), deadlines.begin() + penultimate, deadlines.begin() + count_);
+        if (usual_rank < penultimate)
+            std::nth_element(deadlines.begin(), deadlines.begin() + usual_rank, deadlines.begin() + penultimate);
+        usual_ = deadlines[usual_rank];
         tail_ = deadlines[penultimate];
         return false;
     }

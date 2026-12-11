@@ -165,9 +165,10 @@ bool SplitNet::run(const std::vector<Tensor*>& inputs, std::vector<Tensor*>& out
         timing->backbone_ms = std::chrono::duration<double, std::milli>(end - start).count();
         start = end;
     }
-    std::vector<Tensor*> with = inputs;
-    with.push_back(&features_);
-    return run_head(with);
+    head_inputs_.reserve(inputs.size() + 1);
+    head_inputs_.assign(inputs.begin(), inputs.end());
+    head_inputs_.push_back(&features_);
+    return run_head(head_inputs_);
 }
 
 }  // namespace fht

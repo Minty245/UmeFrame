@@ -176,6 +176,34 @@
               "output": "/actions/scroll_discrete/in/scroll"
             }
           }
+        },
+        {
+          "path": "/user/hand/left/input/fist_scroll",
+          "mode": "scroll",
+          "inputs": {
+            "scroll": {
+              "output": "/actions/scroll_discrete/in/scroll"
+            }
+          },
+          "parameters": {
+            "scroll_mode": "discrete",
+            "discrete_scroll_joystick_ratefactor": "2.0",
+            "discrete_scroll_joystick_scalefactor": "1.5"
+          }
+        },
+        {
+          "path": "/user/hand/right/input/fist_scroll",
+          "mode": "scroll",
+          "inputs": {
+            "scroll": {
+              "output": "/actions/scroll_discrete/in/scroll"
+            }
+          },
+          "parameters": {
+            "scroll_mode": "discrete",
+            "discrete_scroll_joystick_ratefactor": "2.0",
+            "discrete_scroll_joystick_scalefactor": "1.5"
+          }
         }
       ]
     },
@@ -203,6 +231,36 @@
           },
           "parameters": {
             "scroll_mode": "smooth"
+          }
+        },
+        {
+          "path": "/user/hand/left/input/fist_scroll",
+          "mode": "scroll",
+          "inputs": {
+            "scroll": {
+              "output": "/actions/scroll_smooth/in/scroll"
+            }
+          },
+          "parameters": {
+            "scroll_mode": "smooth",
+            "smooth_scroll_multiplier": "23.3",
+            "smooth_scroll_joystick_max_scroll_velocity": "40.0",
+            "smooth_scroll_joystick_min_input_magnitude": "0.01"
+          }
+        },
+        {
+          "path": "/user/hand/right/input/fist_scroll",
+          "mode": "scroll",
+          "inputs": {
+            "scroll": {
+              "output": "/actions/scroll_smooth/in/scroll"
+            }
+          },
+          "parameters": {
+            "scroll_mode": "smooth",
+            "smooth_scroll_multiplier": "23.3",
+            "smooth_scroll_joystick_max_scroll_velocity": "40.0",
+            "smooth_scroll_joystick_min_input_magnitude": "0.01"
           }
         }
       ]

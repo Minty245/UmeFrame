@@ -14,6 +14,8 @@ struct HandFrame {
     uint8_t gestures = 0;           // wire::Gestures
     bool recenter = false;
     bool recenter_release = false;
+    bool fist_scroll = false;
+    bool fist_measured = false;
 };
 
 wire::Packet make_packet(const HandFrame& left, const HandFrame& right, uint32_t sequence, int64_t timestamp_ns);

@@ -6,7 +6,6 @@
 namespace fht {
 namespace {
 
-Quat conj(Quat q) { return {q.w, -q.x, -q.y, -q.z}; }
 
 // SteamVR bone -> OpenXR joint (for bones 1..25).
 Joint source_joint(int bone) {
@@ -91,7 +90,7 @@ Quat from_to(Vec3 a, Vec3 b) {
 }
 
 BoneTransform relative(const BoneTransform& parent, const BoneTransform& child) {
-    Quat pinv = conj(parent.orientation);
+    Quat pinv = conjugate(parent.orientation);
     return {rotate(pinv, child.position - parent.position), pinv * child.orientation};
 }
 
@@ -105,7 +104,7 @@ static void reaim(std::array<BoneTransform, kSteamVRBoneCount>& local, int m, Ve
     if (length(old_dir) < 0.5f || length(knuckle - base) < 1e-4f) return;
     Quat before = local[m].orientation;
     local[m].orientation = from_to(old_dir, new_dir) * before;
-    local[m + 1].orientation = conj(local[m].orientation) * before * local[m + 1].orientation;
+    local[m + 1].orientation = conjugate(local[m].orientation) * before * local[m + 1].orientation;
     local[m + 1].position = normalize(local[m + 1].position, {-mirror, 0, 0}) * length(knuckle - base);
     local[m].position = base;
 }
@@ -212,7 +211,7 @@ std::array<BoneTransform, kSteamVRBoneCount> to_steamvr_skeleton(const HandState
                         local[b].orientation = roll * local[b].orientation;
                     }
                     // Keep the finger itself pointing where it was tracked (only the palm bone turns).
-                    local[b + 1].orientation = conj(local[b].orientation) * before * local[b + 1].orientation;
+                    local[b + 1].orientation = conjugate(local[b].orientation) * before * local[b + 1].orientation;
                 }
                 local[b].position = base;
                 float keep = std::clamp(fix.palm_keep_knuckles, 0.0f, 1.0f);
@@ -252,8 +251,9 @@ std::array<BoneTransform, kSteamVRBoneCount> to_steamvr_skeleton(const HandState
                     Quat q = local[b].orientation;
                     Quat want = from_to(rotate(r, axis), rotate(q, axis)) * r;  // q's direction, Valve's twist
                     Quat q2 = nlerp(q, want, tf);
-                    local[b + 1].orientation = conj(q2) * q * local[b + 1].orientation;
-                    local[b + 1].position = rotate(conj(q2) * q, local[b + 1].position);
+                    const Quat correction = conjugate(q2) * q;
+                    local[b + 1].orientation = correction * local[b + 1].orientation;
+                    local[b + 1].position = rotate(correction, local[b + 1].position);
                     local[b].orientation = q2;
                 }
         }
@@ -278,7 +278,7 @@ std::array<BoneTransform, kSteamVRBoneCount> to_steamvr_skeleton(const HandState
         for (int m : {6, 11, 16, 21}) {
             Quat r = kRefMetaRot[(m - 6) / 5];
             if (hand.side == Side::Left) r = Quat{r.w, r.x, -r.y, -r.z} * Quat{0, 1, 0, 0};
-            Quat d = local[m].orientation * conj(r);  // our palm bone vs Valve's, in the wrist's frame
+            Quat d = local[m].orientation * conjugate(r);  // our palm bone vs Valve's, in the wrist's frame
             if (sum.w * d.w + sum.x * d.x + sum.y * d.y + sum.z * d.z < 0) d = {-d.w, -d.x, -d.y, -d.z};
             sum = {sum.w + d.w, sum.x + d.x, sum.y + d.y, sum.z + d.z};
         }
@@ -286,8 +286,8 @@ std::array<BoneTransform, kSteamVRBoneCount> to_steamvr_skeleton(const HandState
         fix.wrist_fit_deg = 2.0f * std::acos(std::clamp(std::fabs(delta.w), 0.0f, 1.0f)) * 57.29578f;
         local[1].orientation = local[1].orientation * delta;
         for (int c : {2, 6, 11, 16, 21}) {
-            local[c].orientation = conj(delta) * local[c].orientation;
-            local[c].position = rotate(conj(delta), local[c].position);
+            local[c].orientation = conjugate(delta) * local[c].orientation;
+            local[c].position = rotate(conjugate(delta), local[c].position);
         }
     }
     // wrist_fit_position: move the wrist bone so the four finger palm bones start, on average, where they do from
@@ -312,20 +312,18 @@ std::array<BoneTransform, kSteamVRBoneCount> to_steamvr_skeleton(const HandState
     if (fix.wrist_turn_deg.x != 0 || fix.wrist_turn_deg.y != 0 || fix.wrist_turn_deg.z != 0) {
         auto knuckle_of = [&](int m) { return local[m].position + rotate(local[m].orientation, local[m + 1].position); };
         Vec3 fwd = normalize(knuckle_of(11), {0, 0, -1});  // wrist to the middle knuckle, in the wrist's frame
-        Vec3 up = rotate(conj(fix.wrist), Vec3{0, 1, 0});  // OpenXR's +y: out of the back of the hand
+        Vec3 up = rotate(conjugate(fix.wrist), Vec3{0, 1, 0});  // OpenXR's +y: out of the back of the hand
         up = normalize(up - fwd * dot(up, fwd), {0, 1, 0});
         Vec3 t = knuckle_of(6) - knuckle_of(21);  // towards the thumb
         t = normalize(t - fwd * dot(t, fwd) - up * dot(t, up), cross(up, fwd));
-        auto turn = [](Vec3 axis, float deg) {
-            float h = deg * 0.00872665f;  // half the angle, radians
-            return Quat{std::cos(h), axis.x * std::sin(h), axis.y * std::sin(h), axis.z * std::sin(h)};
-        };
-        Quat q = turn(cross(fwd, up), fix.wrist_turn_deg.x) * turn(cross(fwd, t), fix.wrist_turn_deg.y) *
-                 turn(cross(up, t), fix.wrist_turn_deg.z);
+        Quat q = rotation_degrees(cross(fwd, up), fix.wrist_turn_deg.x) *
+                 rotation_degrees(cross(fwd, t), fix.wrist_turn_deg.y) *
+                 rotation_degrees(cross(up, t), fix.wrist_turn_deg.z);
         local[1].orientation = local[1].orientation * q;
+        const Quat undo = conjugate(q);
         for (int c : {2, 6, 11, 16, 21}) {
-            local[c].orientation = conj(q) * local[c].orientation;
-            local[c].position = rotate(conj(q), local[c].position);
+            local[c].orientation = undo * local[c].orientation;
+            local[c].position = rotate(undo, local[c].position);
         }
     }
     // The wrist fits kept the thumb's palm bone where it was in the room; put its base back at Valve's spot from the
@@ -354,7 +352,7 @@ std::array<BoneTransform, kSteamVRBoneCount> to_steamvr_skeleton(const HandState
             Vec3 knuckle = knuckle_of(m);
             Vec3 dir = normalize(knuckle - local[m].position, {0, 0, 0});
             if (length(dir) < 0.5f) continue;
-            Vec3 up = rotate(conj(fix.wrist), Vec3{0, 1, 0});  // OpenXR's +y: out of the back of the hand
+            Vec3 up = rotate(conjugate(fix.wrist), Vec3{0, 1, 0});  // OpenXR's +y: out of the back of the hand
             up = normalize(up - dir * dot(up, dir), {0, 0, 0});
             Vec3 side = thumbward - dir * dot(thumbward, dir) - up * dot(thumbward, up);
             side = normalize(side, {0, 0, 0});
@@ -390,14 +388,11 @@ Pose index_device_pose(const HandState& hand, const SkeletonFix& fix, Vec3 offse
                          : Quat{-0.055147f, -0.078608f, 0.920279f, -0.379296f};
     const Pose& w = hand.joints[static_cast<int>(Joint::Wrist)].pose;
     Quat wr = w.orientation * fix.wrist;  // the wrist bone in the room
-    Quat r = wr * conj(lq);
+    Quat r = wr * conjugate(lq);
     Vec3 pos = w.position - rotate(r, lp);
     pos = pos + rotate(r, offset_mm * 0.001f);
-    auto turn = [](Vec3 axis, float deg) {
-        float h = deg * 0.00872665f;
-        return Quat{std::cos(h), axis.x * std::sin(h), axis.y * std::sin(h), axis.z * std::sin(h)};
-    };
-    r = r * turn({1, 0, 0}, turn_deg.x) * turn({0, 1, 0}, turn_deg.y) * turn({0, 0, 1}, turn_deg.z);
+    r = r * rotation_degrees({1, 0, 0}, turn_deg.x) * rotation_degrees({0, 1, 0}, turn_deg.y) *
+        rotation_degrees({0, 0, 1}, turn_deg.z);
     return {pos, r};
 }
 
@@ -412,7 +407,7 @@ void thumb_frames_from_bend(HandState& hs, ThumbAxis& st) {
     // A clear bend (over ~15 degrees) defines the axis; a straight thumb keeps the last one. Never flip its sign
     // (a thumb bent slightly backwards), and blend gently so the frames don't twitch.
     if (scale > 1e-8f && length(n) > 0.25f * scale) {
-        Vec3 axis = rotate(conj(wq), normalize(-n, {1, 0, 0}));
+        Vec3 axis = rotate(conjugate(wq), normalize(-n, {1, 0, 0}));
         if (!st.have || dot(axis, st.local) > 0) {
             st.local = st.have ? normalize(st.local * 0.7f + axis * 0.3f, axis) : axis;
             st.have = true;

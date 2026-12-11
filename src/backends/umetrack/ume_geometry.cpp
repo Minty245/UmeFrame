@@ -243,9 +243,7 @@ std::array<Vec3, kLandmarks> to_mediapipe_order(const std::array<Vec3, kLandmark
             u[13], u[2],      u[14], u[15], u[16], u[3], u[17], u[18], u[19], u[4]};
 }
 
-Mat4 wrist_from_mediapipe(const HandSkeleton& skel, const std::array<Vec3, kLandmarks>& mp, bool right) {
-    std::array<float, kJoints> zero{};
-    auto open = skel.skin(zero, Mat4{});
+Mat4 wrist_from_mediapipe(const std::array<Vec3, kLandmarks>& open, const std::array<Vec3, kLandmarks>& mp, bool right) {
     // Wrist and the four finger bases: the palm, which doesn't bend.
     Vec3 src[5] = {open[5], open[8], open[11], open[14], open[17]};
     Vec3 dst[5] = {mp[0], mp[5], mp[9], mp[13], mp[17]};

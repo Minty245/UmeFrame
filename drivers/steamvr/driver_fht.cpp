@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -37,6 +38,7 @@
 #include "fht/debug_view.h"
 #include "gestures/angular_velocity.h"
 #include "output/controller_handover.h"
+#include "output/fist_scroll_motion.h"
 #include "output/hand_playout.h"
 #include "output/packet.h"
 #include "output/short_hand_hold.h"
@@ -123,17 +125,15 @@ Pose openxr_grip(const HandState& hs, Vec3 off_mm, Vec3 turn_deg) {
         turn_deg.y = -turn_deg.y;
         turn_deg.z = -turn_deg.z;
     }
-    auto turn = [](Vec3 axis, float deg) {
-        float a = deg * 0.00872665f;
-        return Quat{std::cos(a), axis.x * std::sin(a), axis.y * std::sin(a), axis.z * std::sin(a)};
-    };
     // Fitted by Minty in Beat Saber, checked in Cubism (2026-12-09): 15 mm further to the palm side, 7 mm to the thumb
     // side, 50 mm towards the fingers, turned 55 degrees about x (the handle across the palm rather than along the
     // forearm). The settings nudge from there.
     const Vec3 fit_mm{right ? -15.0f : 15.0f, 7.0f, -50.0f};
     Quat q = palm.orientation * base;
     Vec3 pos = palm.position + rotate(palm.orientation, Vec3{0, -0.025f, 0}) + rotate(q, (fit_mm + off_mm) * 0.001f);
-    q = q * turn({1, 0, 0}, 55.0f) * turn({1, 0, 0}, turn_deg.x) * turn({0, 1, 0}, turn_deg.y) * turn({0, 0, 1}, turn_deg.z);
+    const auto fit_turn = rotation_degrees({1, 0, 0}, 55.0f);
+    q = q * fit_turn * rotation_degrees({1, 0, 0}, turn_deg.x) * rotation_degrees({0, 1, 0}, turn_deg.y) *
+        rotation_degrees({0, 0, 1}, turn_deg.z);
     return {pos, q};
 }
 
@@ -158,6 +158,11 @@ vr::HmdMatrix34_t relative_matrix(const Pose& base, const Pose& p) {
 
 Quat quat_from_matrix(const float m[3][4]) {
     return quat_from_basis({m[0][0], m[1][0], m[2][0]}, {m[0][1], m[1][1], m[2][1]}, {m[0][2], m[1][2], m[2][2]});
+}
+
+Pose pose_from_matrix(const vr::HmdMatrix34_t& matrix) {
+    const auto& m = matrix.m;
+    return {{m[0][3], m[1][3], m[2][3]}, quat_from_matrix(m)};
 }
 
 // Recent headset poses, recorded every RunFrame, so hands can be attached to where the head was when the cameras
@@ -238,6 +243,11 @@ class HandDevice : public vr::ITrackedDeviceServerDriver {
         HandState hs;
         Pose aim;
     };
+    struct PlaybackStep {
+        size_t index;
+        float blend;
+        bool late;
+    };
 
 public:
     HandDevice(Side side, std::string profile) : side_(side), profile_(std::move(profile)) {}
@@ -300,6 +310,12 @@ public:
                                   vr::VRScalarUnits_NormalizedTwoSided);
         in->CreateBooleanComponent(c, "/input/ui_scroll/click", &ui_click_);
         in->CreateBooleanComponent(c, "/input/ui_scroll/touch", &ui_touch_);
+        in->CreateScalarComponent(c, "/input/fist_scroll/x", &fist_x_, vr::VRScalarType_Absolute,
+                                  vr::VRScalarUnits_NormalizedTwoSided);
+        in->CreateScalarComponent(c, "/input/fist_scroll/y", &fist_y_, vr::VRScalarType_Absolute,
+                                  vr::VRScalarUnits_NormalizedTwoSided);
+        in->CreateBooleanComponent(c, "/input/fist_scroll/touch", &fist_touch_);
+        send_scalar(fist_x_, 0);
         vr::EVRInputError e = in->CreateSkeletonComponent(
             c, left ? "/input/skeleton/left" : "/input/skeleton/right",
             left ? "/skeleton/hand/left" : "/skeleton/hand/right", "/pose/raw", vr::VRSkeletalTracking_Full,
@@ -357,8 +373,7 @@ public:
     // Where this hand's palm is in the room (no smoothing or prediction), from a packet; false if not tracked.
     static bool palm_in_room(const wire::Hand& w, const vr::TrackedDevicePose_t& hmd, Vec3& out) {
         if (!w.tracked || !hmd.bPoseIsValid) return false;
-        const auto& m = hmd.mDeviceToAbsoluteTracking.m;
-        Pose head{{m[0][3], m[1][3], m[2][3]}, quat_from_matrix(m)};
+        const Pose head = pose_from_matrix(hmd.mDeviceToAbsoluteTracking);
         out = (head * to_pose(w.joints[static_cast<int>(Joint::Palm)].pose)).position;
         return true;
     }
@@ -375,17 +390,11 @@ public:
             pre_buf_.assign(interp_buf_.begin(), interp_buf_.end());  // what was shown before this bunch
             have_pre_ = true;
         }
-        const auto& m = hmd.mDeviceToAbsoluteTracking.m;
-        Pose head{{m[0][3], m[1][3], m[2][3]}, quat_from_matrix(m)};
-        HandState hs = to_hand_state(*w);
-        thumb_frames_from_bend(hs, thumb_axis_);
+        const Pose head = pose_from_matrix(hmd.mDeviceToAbsoluteTracking);
+        HandState hs = decode_hand(*w);
         Pose aim = head * to_pose(w->aim);
         for (auto& j : hs.joints) j.pose = head * j.pose;
-        if (smooth_) {
-            smooth_meta(hs, ts, packet_flags);
-            smooth_aim(aim, ts);
-        }
-        last_smoothed_ts_ = ts;
+        smooth_sample(hs, aim, ts, packet_flags);
         add_frame(hs, aim, ts);
         ++ingested_;
     }
@@ -458,10 +467,8 @@ public:
         } else if (tracked) {
             // Place the hand in the room with the head pose at capture time, then smooth it there: smoothing
             // head-relative data would make the hands lag behind every head turn.
-            const auto& m = hmd.mDeviceToAbsoluteTracking.m;
-            Pose head{{m[0][3], m[1][3], m[2][3]}, quat_from_matrix(m)};
-            HandState hs = to_hand_state(*w);
-            thumb_frames_from_bend(hs, thumb_axis_);  // thumb bone frames from its bend plane (SteamVR's convention)
+            const Pose head = pose_from_matrix(hmd.mDeviceToAbsoluteTracking);
+            HandState hs = decode_hand(*w);
             if (fix_.reference_lengths && scale_to_hand_) {
                 // Reference proportions sized to this hand (slowly averaged: finger lengths barely change).
                 float k = std::clamp(steamvr_reference_scale(hs), 0.7f, 1.3f);
@@ -470,17 +477,12 @@ public:
             } else {
                 fix_.reference_scale = 1.0f;
             }
-            Pose aim = to_pose(w->aim);
+            Pose aim = head * to_pose(w->aim);
             for (auto& j : hs.joints) j.pose = head * j.pose;
-            aim = head * aim;
             const HandState raw = hs;
             const Pose raw_aim = aim;
             if (ts > last_smoothed_ts_ || interp_buf_.empty()) {
-                if (smooth_) {
-                    smooth_meta(hs, ts, packet_flags);
-                    smooth_aim(aim, ts);
-                }
-                last_smoothed_ts_ = ts;
+                smooth_sample(hs, aim, ts, packet_flags);
             } else if (interp_buf_.back().ts == ts) {
                 hs = interp_buf_.back().hs;
                 aim = interp_buf_.back().aim;
@@ -502,8 +504,7 @@ public:
             float look_w = std::clamp((look_speed_ - look_still_) / (look_full_ - look_still_), 0.0f, 1.0f);
             bool use_ahead = ahead && interp_look_ && ahead_ts > ts;
             if (use_ahead) {
-                HandState a = to_hand_state(*ahead);
-                thumb_frames_from_bend(a, thumb_axis_);
+                HandState a = decode_hand(*ahead);
                 Pose aa = head * to_pose(ahead->aim);
                 auto carry = [look_w](const Pose& from, const Pose& to, const Pose& base) {
                     Quat d = to.orientation * conjugate(from.orientation);
@@ -530,6 +531,21 @@ public:
             // (Auto: what fht_handview says SteamVR shows; without it, the dashboard's open / close events). Without
             // pose components the laser's pose was the device pose in those moments.
             const bool game_pose = !room_view && (shown_known_ ? !shown_dash_ && shown_game_ : !dashboard_);
+            const auto ui = dashboard_input(*w, packet_flags, side_ == Side::Left ? 0 : 1);
+            const bool ui_click = (ui & (kUiPrimary | kUiSecondary)) != 0;
+            using ScrollSample = FistScrollMotion::Sample;
+            ScrollSample scroll_sample = ScrollSample::Canceled;
+            if (fist_scrolling_ && (room_view || (shown_known_ ? shown_dash_ : dashboard_)) &&
+                !(w->buttons & wire::kDashboardArmed)) {
+                if (w->flags & wire::kFistScroll) scroll_sample = ScrollSample::Closed;
+                else if (!ui_click)
+                    scroll_sample = (w->flags & wire::kFistMeasured) ? ScrollSample::Open : ScrollSample::Unavailable;
+            }
+            // Follow the measured laser tip at one metre, including both ray rotation and origin travel.
+            const float scroll_y = scroll_sample == ScrollSample::Closed
+                ? transform(raw_aim, {0, 0, -1}).y : 0.0f;
+            const auto scroll = fist_scroll_.update(scroll_sample, scroll_y, ts, display_ns);
+            const bool ui_scroll = scroll.active;
             const bool index_pose = device_mode_ == DeviceMode::Index || (device_mode_ == DeviceMode::Auto && game_pose);
             // With a tip pose the device pose is always the hand's (Index-style) and the laser goes on /pose/tip:
             // Meta's pointer ray while the dashboard laser is in use, else the device pose itself (as games had it).
@@ -645,10 +661,11 @@ public:
             send_bool(passthrough_click_, pt_active_);
             bool sys = system_button_ && (w->buttons & wire::kSystem) != 0;
             send_bool(dashboard_click_, sys);
-            const auto ui = dashboard_input(*w, packet_flags, side_ == Side::Left ? 0 : 1);
-            send_bool(ui_primary_, ui & kUiPrimary);
-            send_bool(ui_secondary_, ui & kUiSecondary);
-            update_gestures(room_view ? uint8_t(ui & kUiGestures) : w->gestures, room_view);
+            send_fist_scroll(scroll);
+            fist_blocks_click_ = ui_scroll || (fist_blocks_click_ && ui_click);
+            send_bool(ui_primary_, !fist_blocks_click_ && (ui & kUiPrimary));
+            send_bool(ui_secondary_, !fist_blocks_click_ && (ui & kUiSecondary));
+            update_gestures(room_view ? uint8_t(ui & kUiGestures) : w->gestures, room_view, ui_scroll);
             const bool ui_press = room_view && (ui & (kUiPrimary | kUiSecondary));
             if (ui_press && !room_press_) log("%s Room View dashboard click, game controls released", serial());
             room_press_ = ui_press;
@@ -771,6 +788,10 @@ public:
     }
 
     void set_ui_cursor_smoothing(bool on) { ui_cursor_smoothing_ = on; }
+    void set_fist_scrolling(bool on, float speed) {
+        fist_scrolling_ = on;
+        fist_scroll_speed_ = std::isfinite(speed) ? std::clamp(speed, 0.1f, 2.0f) : 0.65f;
+    }
 
     // Adaptive velocity window: below calm_mps of disagreement between the short- and long-window velocities the long
     // one is used, from react_mps on the short one, blended in between.
@@ -861,6 +882,21 @@ public:
         interp_extra_ms_ = std::max(0.0f, extrapolate_ms);
     }
 
+    HandState decode_hand(const wire::Hand& hand) {
+        HandState state = to_hand_state(hand);
+        // SteamVR takes the thumb bone axes from its bend plane.
+        thumb_frames_from_bend(state, thumb_axis_);
+        return state;
+    }
+
+    void smooth_sample(HandState& hand, Pose& aim, int64_t ts, uint32_t packet_flags) {
+        if (smooth_) {
+            smooth_meta(hand, ts, packet_flags);
+            smooth_aim(aim, ts);
+        }
+        last_smoothed_ts_ = ts;
+    }
+
     void add_frame(const HandState& hs, const Pose& aim, int64_t ts) {
         interp_buf_.push_back({ts, hs, aim});
         // Keep the frames by time, not count: at 90 a second four frames are only ~33 ms, less than a stream's
@@ -896,17 +932,18 @@ public:
         seq.clear();
         for (const auto& smp : interp_buf_) seq.push_back(&smp);
         if (look) seq.push_back(ahead);
-        bool late = false;
-        if (!eval_at(seq, show, hs, aim, late)) {
+        if (seq.empty()) {
             look_last_ok_ = false;
             return;
         }
+        const auto step = find_step(seq, show);
+        eval_at(seq, show, step, hs, aim);
         // When the hand stops at the end of the extrapolation window, include the extra wait
         // in the age statistic. With only one sample the pose cannot move yet.
         const double last = seq.back()->ts + (seq.size() > 1 ? interp_extra_ms_ * 1e6 : 0);
         const double used = std::clamp(show, static_cast<double>(seq.front()->ts), last);
         buffer_ms_.add(std::max(0.0, (now - used) * 1e-6 - timing.fastest_ms()));
-        if (late) {
+        if (step && step->late) {
             ++interp_late_;
             if (show > last) ++interp_capped_;
         }
@@ -919,21 +956,19 @@ public:
             if (look_last_.ts > pre_buf_.back().ts) os.push_back(&look_last_);
             HandState ohs = hs;
             Pose oaim = aim;
-            bool ol = false;
-            if (eval_at(os, show, ohs, oaim, ol)) {
-                apply_snap(ohs, oaim, now);  // the old view as it was shown, with its own easing
-                for (int j = 0; j < kJointCount; ++j) {
-                    snap_pos_[j] = ohs.joints[j].pose.position - hs.joints[j].pose.position;
-                    snap_rot_[j] = ohs.joints[j].pose.orientation * conjugate(hs.joints[j].pose.orientation);
-                }
-                snap_aim_ = {oaim.position - aim.position, oaim.orientation * conjugate(aim.orientation)};
-                snap_ns_ = now;
+            eval_at(os, show, find_step(os, show), ohs, oaim);
+            apply_snap(ohs, oaim, now);  // the old view as it was shown, with its own easing
+            for (int j = 0; j < kJointCount; ++j) {
+                snap_pos_[j] = ohs.joints[j].pose.position - hs.joints[j].pose.position;
+                snap_rot_[j] = ohs.joints[j].pose.orientation * conjugate(hs.joints[j].pose.orientation);
             }
+            snap_aim_ = {oaim.position - aim.position, oaim.orientation * conjugate(aim.orientation)};
+            snap_ns_ = now;
         }
         apply_snap(hs, aim, now);
         look_last_ok_ = look;
         if (look) look_last_ = *ahead;
-        velocity_at(seq, show);
+        velocity_at(seq, step);
     }
 
     // Adds what's left of the last snap correction (fading out over look_ease_ms).
@@ -956,45 +991,40 @@ public:
     }
 
     // The pose at `show` (camera clock) from the frames in `seq`: blended between the two around it, carried on
-    // past the newest for up to interp_extrapolate_ms (`late`), or held at the first/last. False if `seq` is empty.
-    bool eval_at(const std::vector<const Sample*>& seq, double show, HandState& hs, Pose& aim, bool& late) const {
-        if (seq.empty()) return false;
-        size_t ia = 0;
-        float t = 0;
-        if (!find_step(seq, show, ia, t, late)) {
+    // past the newest for up to interp_extrapolate_ms, or held at the first/last.
+    static void eval_at(const std::vector<const Sample*>& seq, double show, const std::optional<PlaybackStep>& step,
+                        HandState& hs, Pose& aim) {
+        if (!step) {
             const Sample& o = show < static_cast<double>(seq.front()->ts) ? *seq.front() : *seq.back();
             hs = o.hs;
             aim = o.aim;
-            return true;
+            return;
         }
-        const Sample* a = seq[ia];
-        const Sample* b = seq[ia + 1];
+        const Sample* a = seq[step->index];
+        const Sample* b = seq[step->index + 1];
         hs = b->hs;
-        for (int j = 0; j < kJointCount; ++j) hs.joints[j].pose = lerp_pose(a->hs.joints[j].pose, b->hs.joints[j].pose, t);
-        aim = lerp_pose(a->aim, b->aim, t);
-        return true;
+        for (int j = 0; j < kJointCount; ++j)
+            hs.joints[j].pose = lerp_pose(a->hs.joints[j].pose, b->hs.joints[j].pose, step->blend);
+        aim = lerp_pose(a->aim, b->aim, step->blend);
     }
 
-    bool find_step(const std::vector<const Sample*>& seq, double show, size_t& ia, float& t, bool& late) const {
-        late = false;
+    std::optional<PlaybackStep> find_step(const std::vector<const Sample*>& seq, double show) const {
         for (size_t i = 0; i + 1 < seq.size(); ++i)
             if (static_cast<double>(seq[i]->ts) <= show && show <= static_cast<double>(seq[i + 1]->ts)) {
-                ia = i;
-                t = static_cast<float>((show - static_cast<double>(seq[i]->ts)) /
-                                       static_cast<double>(seq[i + 1]->ts - seq[i]->ts));
-                return true;
+                float t = static_cast<float>((show - static_cast<double>(seq[i]->ts)) /
+                                             static_cast<double>(seq[i + 1]->ts - seq[i]->ts));
+                return PlaybackStep{i, t, false};
             }
         if (seq.size() >= 2 && show > static_cast<double>(seq.back()->ts)) {
             // Newest frame is late: carry on along the last step for a little while, then hold.
-            ia = seq.size() - 2;
+            const size_t ia = seq.size() - 2;
             const Sample* a = seq[ia];
             const Sample* b = seq.back();
             double over = std::min((show - static_cast<double>(b->ts)) * 1e-6, static_cast<double>(interp_extra_ms_));
-            t = 1.0f + static_cast<float>(over * 1e6 / static_cast<double>(b->ts - a->ts));
-            late = true;
-            return true;
+            float t = 1.0f + static_cast<float>(over * 1e6 / static_cast<double>(b->ts - a->ts));
+            return PlaybackStep{ia, t, true};
         }
-        return false;
+        return std::nullopt;
     }
 
     static Pose lerp_pose(const Pose& p, const Pose& q, float k) {
@@ -1038,12 +1068,10 @@ public:
     }
 
     // Velocity of the shown motion at `show` (iv_, iw_), for SteamVR's carry-on.
-    void velocity_at(const std::vector<const Sample*>& seq, double show) {
+    void velocity_at(const std::vector<const Sample*>& seq, const std::optional<PlaybackStep>& step) {
         iv_ = iw_ = {};
-        size_t ia = 0;
-        float t = 0;
-        bool late = false;
-        if (!find_step(seq, show, ia, t, late)) return;
+        if (!step) return;
+        const size_t ia = step->index;
         // Velocity of the shown motion: this step's, blended in from the previous step's over the step, so it doesn't
         // jump at each camera frame (a jump would make SteamVR's carry-on step too). Capped like Meta's preset.
         auto over = [&](size_t i, int64_t window_ns, Vec3& v, Vec3& w) {
@@ -1084,12 +1112,12 @@ public:
         step_vel(ia, vc, wc);
         if (ia > 0) step_vel(ia - 1, vp, wp);
         else vp = vc, wp = wc;
-        float k = std::clamp(t, 0.0f, 1.0f);
+        float k = std::clamp(step->blend, 0.0f, 1.0f);
         iv_ = vp + (vc - vp) * k;
         iw_ = wp + (wc - wp) * k;
         float sp = length(iv_);
         if (sp > max_speed_) iv_ = iv_ * (max_speed_ / sp);
-        if (late) iv_ = iw_ = {};  // never predict past the cap, including when extrapolation is disabled
+        if (step->late) iv_ = iw_ = {};  // never predict past the cap, including when extrapolation is disabled
         brake();
     }
 private:
@@ -1264,6 +1292,10 @@ private:
     vr::VRInputComponentHandle_t grip_value_{}, grip_click_{}, system_click_{}, passthrough_click_{}, skeleton_{};
     vr::VRInputComponentHandle_t tap_click_{}, swipe_x_{}, swipe_y_{}, swipe_click_{}, swipe_touch_{};
     vr::VRInputComponentHandle_t ui_primary_{}, ui_secondary_{}, ui_x_{}, ui_y_{}, ui_click_{}, ui_touch_{};
+    vr::VRInputComponentHandle_t fist_x_{}, fist_y_{}, fist_touch_{};
+    bool fist_scrolling_ = false, fist_blocks_click_ = false;
+    FistScrollMotion fist_scroll_;
+    float fist_axis_ = 0, fist_scroll_speed_ = 0.65f;
     vr::VRInputComponentHandle_t dashboard_click_{};
     std::chrono::steady_clock::time_point recenter_pressed_{};
     bool recenter_canceled_ = false;
@@ -1275,10 +1307,10 @@ private:
     std::unordered_map<vr::VRInputComponentHandle_t, float> sent_;
     // Analog values (pinch strengths, grip) wobble a little every frame: skip steps under 2%, but always send
     // 0 and 1 so a full press or release is never held back.
-    void send_scalar(vr::VRInputComponentHandle_t h, float v) {
+    void send_scalar(vr::VRInputComponentHandle_t h, float v, float tolerance = 0.02f) {
         if (!h) return;
         auto it = sent_.find(h);
-        if (it != sent_.end() && (it->second == v || (std::fabs(v - it->second) < 0.02f && v > 0.0f && v < 1.0f)))
+        if (it != sent_.end() && (it->second == v || (std::fabs(v - it->second) < tolerance && v > 0.0f && v < 1.0f)))
             return;
         sent_[h] = v;
         vr::VRDriverInput()->UpdateScalarComponent(h, v, 0);
@@ -1320,6 +1352,9 @@ private:
         send_bool(passthrough_click_, false);
         send_bool(ui_primary_, false);
         send_bool(ui_secondary_, false);
+        fist_scroll_.reset();
+        send_fist_scroll({});
+        fist_blocks_click_ = false;
         room_press_ = false;
         pt_active_ = false;
         update_gestures(0);
@@ -1332,7 +1367,16 @@ public:
         swipe_accel_start_ = std::clamp(start, 0.0f, 1.0f);
     }
 private:
-    void update_gestures(uint8_t g, bool room = false) {
+    void send_fist_scroll(FistScrollMotion::Output scroll) {
+        send_bool(fist_touch_, scroll.active);
+        const float axis = std::clamp(scroll.axis * fist_scroll_speed_, -1.0f, 1.0f);
+        if (std::abs(axis - fist_axis_) >= 0.004f || (axis == 0 && fist_axis_ != 0)) {
+            fist_axis_ = axis;
+            send_scalar(fist_y_, axis, 0.0f);
+        }
+    }
+
+    void update_gestures(uint8_t g, bool room = false, bool fist = false) {
         float x = (g & wire::kSwipeRight) ? 1.0f : (g & wire::kSwipeLeft) ? -1.0f : 0.0f;
         float y = (g & wire::kSwipeUp) ? 1.0f : (g & wire::kSwipeDown) ? -1.0f : 0.0f;
         // Optional scroll acceleration (swipe_accel_s, off by default): the stick starts at swipe_accel_start and
@@ -1350,15 +1394,15 @@ private:
         send_bool(tap_click_, !room && (g & wire::kThumbTap) != 0);
         send_scalar(swipe_x_, room ? 0 : x);
         send_scalar(swipe_y_, room ? 0 : y);
-        send_scalar(ui_x_, x);
-        send_scalar(ui_y_, y);
+        send_scalar(ui_x_, fist ? 0 : x);
+        send_scalar(ui_y_, fist ? 0 : y);
         bool point = (g & wire::kIndexPoint) != 0;
         // Pointing presses the thumbstick only with pointing_click = 1 (Steam Link's way). Off by default: a stick
         // press while pointing set off other apps' stick-click shortcuts (Framecorder's clip, users 2026-12-08).
         send_bool(swipe_click_, !room && point && point_click_);
         send_bool(swipe_touch_, !room && point);
-        send_bool(ui_click_, point && point_click_);
-        send_bool(ui_touch_, point);
+        send_bool(ui_click_, !fist && point && point_click_);
+        send_bool(ui_touch_, !fist && point);
         uint8_t fresh = g & ~last_gestures_ & ~wire::kIndexPoint;
         if (fresh)
             log("%s microgesture:%s%s%s%s%s", serial(), (fresh & wire::kThumbTap) ? " tap (a)" : "",
@@ -1972,6 +2016,8 @@ private:
             hands_[s]->set_pointer_filter(cfg_.get_string("aim_filter", "meta_pointer") != "classic",
                                           meta_hand_filter_preset("pointer"));
             hands_[s]->set_ui_cursor_smoothing(cfg_.get_bool("ui_cursor_smoothing", true));
+            hands_[s]->set_fist_scrolling(cfg_.get_bool("fist_scroll", false),
+                                         static_cast<float>(cfg_.get_double("fist_scroll_speed", 0.65)));
             hands_[s]->set_interpolation(static_cast<float>(cfg_.get_double("interp_delay_ms", 0)),
                                          static_cast<float>(cfg_.get_double("interp_extrapolate_ms", 20)),
                                          interp_velocity_setting(),

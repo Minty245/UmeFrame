@@ -56,6 +56,7 @@ private:
     OrtSession session_;  // the whole network, or its head
     std::shared_ptr<Backbone> backbone_;
     Tensor features_{"backbone_features", {}, {}};
+    std::vector<Tensor*> head_inputs_;
 };
 
 }  // namespace fht

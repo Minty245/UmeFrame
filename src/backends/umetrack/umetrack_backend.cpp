@@ -69,6 +69,11 @@ float thumb_to_index_mm(const std::array<Vec3, kMpJoints>& mp) {
     return best * 1000.0f;
 }
 
+struct SelectedCrop {
+    CropCamera geometry;
+    int camera;
+};
+
 struct Track {
     bool active = false;
     bool right = false;
@@ -136,10 +141,9 @@ struct Track {
     Vec3 view_off{}, out_c{}, out_vel{};
     int64_t view_off_ts = 0, out_ts = 0;
     // this frame's work
-    std::vector<CropCamera> crops;
-    std::vector<int> crop_cams;
-    std::vector<int> prev_cams;  // the cameras the last network run used (for the log)
-    std::vector<float> pixels;
+    std::vector<SelectedCrop> crops;
+    std::array<int, 2> prev_cams{-1, -1};  // the cameras the last network run used (for the log)
+    std::vector<float> debug_pixels;
 };
 
 struct PoseTensors {
@@ -155,7 +159,7 @@ struct PoseTensors {
         mem_in.shape[2] = mem_in.shape[3] = mem_hw;
         for (auto* t : inputs) {
             t->shape[0] = hands;
-            t->data.clear();
+            if (t != &images) t->data.clear();  // the crops were written directly into images
         }
         outputs.assign({&ja, &wp, &sg, &mo});
         if (existence) outputs.push_back(&he);
@@ -569,10 +573,7 @@ public:
         world_cams(world_from_head_, fcams_);
         up_world_ = rotate(world_from_head_.orientation, {0, 1, 0});
         auto& img = frame_images_;
-        img.assign(cams_.size(), nullptr);
-        for (size_t k = 0; k < cams_.size(); ++k)
-            for (auto& f : in.frames)
-                if (f.camera_index == cams_[k].index) img[k] = &f;
+        map_frames(in, img);
 
         // 1. Results from the background work (MediaPipe search and presence checks), then start the next batch.
         //    It runs beside the tracking so its 15-50 ms never delay a frame.
@@ -583,6 +584,7 @@ public:
 
         // 2. Crops for every followed hand.
         auto t_crop = Clock::now();
+        for (auto& sides : view_hands_) sides.clear();
         for (int s = 0; s < 2; ++s) {
             Track& t = tracks_[s];
             t.skip = false;
@@ -627,18 +629,34 @@ public:
             t.lost_views = 0;
             if (t.probe && t.wide_probe) ++stats_.wide_probes[s];
             ++stats_.net_frames;
-            if (!t.prev_cams.empty() && t.crop_cams != t.prev_cams) ++stats_.cam_changes;
-            t.prev_cams = t.crop_cams;
+            const std::array<int, 2> cameras{t.crops.front().camera, t.crops.size() == 2 ? t.crops.back().camera : -1};
+            if (t.prev_cams[0] >= 0 && cameras != t.prev_cams) ++stats_.cam_changes;
+            t.prev_cams = cameras;
+            view_hands_[t.crops.size() - 1].push_back(s);
+        }
+        for (size_t vi = 0; vi < view_hands_.size(); ++vi) {
+            const auto& sides = view_hands_[vi];
+            if (sides.empty()) continue;
+            const size_t views = vi + 1;
+            auto& pixels = pose_tensors_[vi].images.data;
+            pixels.resize(sides.size() * views * kPx);
+            for (size_t b = 0; b < sides.size(); ++b) {
+                Track& t = tracks_[sides[b]];
+                auto dst = pixels.data() + b * views * kPx;
+                for (size_t v = 0; v < views; ++v) {
+                    const auto& crop = t.crops[v];
+                    const int k = crop.camera;
+                    warp_crop(fcams_[k], projections_[k], crop.geometry, img[k]->data, img[k]->stride, dst + v * kPx);
+                }
+                if (!debug_dir_.empty()) t.debug_pixels.assign(dst, dst + views * kPx);
+            }
         }
         const double crop_ms = ms_since(t_crop);
         stats_.crop_ms += crop_ms;
 
         // 3. Network: hands batched by how many views they have (1 or 2), both batches at once.
         auto t_net = Clock::now();
-        std::vector<int> by_views[2];
-        for (int s = 0; s < 2; ++s)
-            if (tracks_[s].active && !tracks_[s].skip && !tracks_[s].crops.empty())
-                by_views[tracks_[s].crops.size() - 1].push_back(s);
+        const auto& by_views = view_hands_;
         std::string net_error[2];
         SplitNet::Timing timing[2];
         std::future<std::string> other;
@@ -901,7 +919,7 @@ public:
         }
         apply_close_recovery(o, displayed, ts);
         if (independent_recovery_ && finish_recovery_frame()) start_background(in);
-        debug_dump(img);
+        debug_dump();
         still_test();
         report();
         for (int s = 0; s < 2; ++s) {
@@ -961,6 +979,13 @@ private:
         out = cams_;
         Mat4 w = Mat4::from_pose(world_from_head);
         for (auto& c : out) c.head_from_camera = w * c.head_from_camera;  // now world-from-camera
+    }
+
+    void map_frames(const BackendInput& in, std::vector<const CameraFrame*>& out) const {
+        out.assign(cams_.size(), nullptr);
+        for (size_t k = 0; k < cams_.size(); ++k)
+            for (const auto& frame : in.frames)
+                if (frame.camera_index == cams_[k].index) out[k] = &frame;
     }
     // Resting hand (umetrack_low_hand_m): wrist that far below the eyes in the head's frame, and the thumb tip
     // further than microgesture_thumb_mm from the index finger: not starting a pinch, not in a microgesture pose
@@ -1356,10 +1381,8 @@ private:
                 j->search_on = slow0 && slow1 ? 1 : slow0 || slow1 ? 2 : 0;
             }
             if (!j->checks.empty() || !j->measures.empty()) {
-                std::vector<const CameraFrame*> img(cams_.size(), nullptr);
-                for (size_t k = 0; k < cams_.size(); ++k)
-                    for (auto& f : j->in.frames)
-                        if (f.camera_index == cams_[k].index) img[k] = &f;
+                std::vector<const CameraFrame*> img;
+                map_frames(j->in, img);
                 auto t0 = Clock::now();
                 std::vector<SourceCamera> wc;
                 world_cams(j->world_from_head, wc);
@@ -1378,7 +1401,7 @@ private:
         t.gen = gen;
         t.active = true;
         t.right = side == 1;
-        t.wrist = wrist_from_mediapipe(skel_, mp, t.right);
+        t.wrist = wrist_from_mediapipe(open_crop_, mp, t.right);
         t.angles = neutral_angles_;
         t.seed_points = mp;
         t.seeded = true;
@@ -1586,7 +1609,8 @@ private:
             focal -= 0.2f * std::min(length(t.vel), 1.0f);
         }
         // Rank cameras by how much of the hand they see.
-        std::vector<std::pair<int, int>> ranked;  // (visible, camera)
+        auto& ranked = crop_rank_;
+        ranked.clear();
         for (size_t k = 0; k < cams_.size(); ++k) {
             if (!img[k]) continue;
             int v = visible_points(fcams_[k], pts.data(), kLandmarks);
@@ -1598,7 +1622,6 @@ private:
         constexpr int kClosePartialLandmarks = 17;
         const bool close = close_crops_ && !t.seeded && !t.probe && t.good_frames >= 3 &&
                            distance(current[5], world_from_head_.position) <= 0.35f;
-        t.crop_cams.clear();
         for (const auto& [n_visible, camera] : ranked) {
             const SourceCamera& source = fcams_[camera];
             CropCamera c;
@@ -1623,21 +1646,13 @@ private:
                 if (valid) ++stats_.close_crops;
             }
             if (!valid) continue;
-            t.crops.push_back(c);
-            t.crop_cams.push_back(camera);
+            t.crops.push_back({c, camera});
             if (t.crops.size() == 2) break;
         }
         if (t.crops.empty()) return false;
         // The first crop is the model's reference and memory coordinate frame.
-        if (t.crops.size() == 2 && t.crop_cams[0] > t.crop_cams[1]) {
+        if (t.crops.size() == 2 && t.crops[0].camera > t.crops[1].camera)
             std::swap(t.crops[0], t.crops[1]);
-            std::swap(t.crop_cams[0], t.crop_cams[1]);
-        }
-        t.pixels.resize(t.crops.size() * kPx);
-        for (size_t v = 0; v < t.crops.size(); ++v) {
-            int k = t.crop_cams[v];
-            warp_crop(fcams_[k], projections_[k], t.crops[v], img[k]->data, img[k]->stride, t.pixels.data() + v * kPx);
-        }
         return true;
     }
 
@@ -1655,15 +1670,14 @@ private:
         auto& axes = batch.axes;
         auto& rest = batch.rest;
         std::array<Mat4, 2> cam0;
-        images.data.reserve(sides.size() * V * kPx);
         mem_in.data.reserve(sides.size() * mem_size_);
         for (size_t b = 0; b < sides.size(); ++b) {
             Track& t = tracks_[sides[b]];
-            images.data.insert(images.data.end(), t.pixels.begin(), t.pixels.end());
             std::array<Mat4, 2> S, E;
             for (int v = 0; v < V; ++v) {
-                S[v] = Mat4::scale(1, 1, t.crops[v].f / 200.0);
-                E[v] = t.crops[v].world_to_eye;
+                const auto& crop = t.crops[v].geometry;
+                S[v] = Mat4::scale(1, 1, crop.f / 200.0);
+                E[v] = crop.world_to_eye;
             }
             float m[16];
             if (V == 1) {
@@ -2011,8 +2025,7 @@ private:
         return best;
     }
 
-    void debug_dump(const std::vector<const CameraFrame*>& img) {
-        (void)img;
+    void debug_dump() {
         if (debug_dir_.empty()) return;
         auto now = Clock::now();
         if (std::chrono::duration<double>(now - last_debug_).count() < 3.0) return;
@@ -2025,18 +2038,19 @@ private:
             const Track& t = tracks_[s];
             if (!t.active || t.crops.empty()) continue;
             for (size_t v = 0; v < t.crops.size(); ++v) {
+                const auto& crop = t.crops[v].geometry;
                 std::vector<uint8_t> px(kPx);
                 for (int i = 0; i < kPx; ++i)
-                    px[i] = static_cast<uint8_t>(std::clamp(t.pixels[v * kPx + i] * 200.0f, 0.0f, 200.0f));
+                    px[i] = static_cast<uint8_t>(std::clamp(t.debug_pixels[v * kPx + i] * 200.0f, 0.0f, 200.0f));
                 // The predicted joints (this frame's output) as white dots.
                 for (const Vec3& p : t.landmarks_ume) {
-                    Vec3 e = t.crops[v].world_to_eye.apply(p);
+                    Vec3 e = crop.world_to_eye.apply(p);
                     if (e.z <= 0) continue;
-                    int x = static_cast<int>(std::lround(t.crops[v].f * e.x / e.z + t.crops[v].c));
-                    int y = static_cast<int>(std::lround(t.crops[v].f * e.y / e.z + t.crops[v].c));
+                    int x = static_cast<int>(std::lround(crop.f * e.x / e.z + crop.c));
+                    int y = static_cast<int>(std::lround(crop.f * e.y / e.z + crop.c));
                     if (x >= 0 && y >= 0 && x < kCropSize && y < kCropSize) px[y * kCropSize + x] = 255;
                 }
-                std::string path = debug_dir_ + "/ume_" + stamp + (s ? "_right_" : "_left_") + names_[t.crop_cams[v]] + ".png";
+                std::string path = debug_dir_ + "/ume_" + stamp + (s ? "_right_" : "_left_") + names_[t.crops[v].camera] + ".png";
                 png::write_png(path, px.data(), kCropSize, kCropSize, 1);
             }
         }
@@ -2062,7 +2076,9 @@ private:
             for (size_t k = 0; k < fcams_.size(); ++k) {
                 Vec3 c = fcams_[k].head_from_camera.inverse().apply(w);  // camera frame, z forward
                 double off = std::atan2(std::sqrt(c.x * c.x + c.y * c.y), c.z) * 57.2958;
-                bool used = std::find(t.crop_cams.begin(), t.crop_cams.end(), static_cast<int>(k)) != t.crop_cams.end();
+                bool used = std::any_of(t.crops.begin(), t.crops.end(), [k](const SelectedCrop& c) {
+                    return c.camera == static_cast<int>(k);
+                });
                 std::snprintf(b, sizeof(b), " %s%s %.0fdeg", used ? "*" : "", names_[k].c_str(), off);
                 line += b;
             }
@@ -2163,7 +2179,7 @@ private:
             if (!t.active) continue;
             char b[256];
             std::string cams;
-            for (int k : t.crop_cams) cams += (cams.empty() ? "" : "+") + names_[k];
+            for (const auto& crop : t.crops) cams += (cams.empty() ? "" : "+") + names_[crop.camera];
             Vec3 w = to_head(t.mp)[0];
             char exs[24] = "";
             if (has_existence_) std::snprintf(exs, sizeof(exs), " exists %.2f", t.existence);
@@ -2309,6 +2325,8 @@ private:
     std::vector<float> size_;
     SplitNet net_[2];
     PoseTensors pose_tensors_[2]{PoseTensors{1}, PoseTensors{2}};  // The view batches can run side by side.
+    std::array<std::vector<int>, 2> view_hands_;  // hands grouped by one or two camera views
+    std::vector<std::pair<int, int>> crop_rank_;  // visible landmarks, camera index
     std::string backbone_mode_ = "onnx";  // umetrack_backbone
     // umetrack_backbone_check (maybe_check): every Nth network run, 0 = off.
     int check_every_n_ = 0, check_tick_ = 0;
