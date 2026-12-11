@@ -200,21 +200,25 @@ struct Page::Impl {
                                               : "Off: no hands until it's back on",
                                       enabled));
                 std::string b = backend_choice();
-                Row m = choice("backend", "Tracking models", "Auto: Meta's if installed, else UmeTrack", b,
-                               {{"auto", "Auto"}, {"meta", "Meta's"}, {"umetrack", "UmeTrack"}, {"mediapipe", "MediaPipe"}});
+                Row m = choice("backend", "Tracking models", "Auto will pick the best model available, in order: Meta, UmeTrack, MediaPipe.", b,
+                               {{"auto", "Auto"}, {"meta", "Meta’s"}, {"umetrack", "UmeTrack"}, {"mediapipe", "MediaPipe"}});
                 for (Opt& o : m.options) {
                     if (o.id == "meta") o.off = !have_meta();
                     if (o.id == "umetrack") o.off = !have_umetrack();
                 }
                 m.pending = pending.count("backend") != 0;
-                if (m.options[1].off) m.note = "Meta's models aren't installed (the installer builds them)";
+                if (m.options[1].off) m.note = "Meta’s models are missing. Run the installer again to build them.";
+                if (m.options[2].off) {
+                    if (!m.note.empty()) m.note += " ";
+                    m.note += "UmeTrack’s models are missing. Run the installer again to install them.";
+                }
                 if (std::none_of(m.options.begin(), m.options.end(), [](const Opt& o) { return o.on; }))
                     m.note = "handtracking.conf has backend = " + b + " (a test setting): pick one to change it";
                 rows.push_back(m);
-                Row e = toggle("umetrack_emm", "Motion look-ahead", "Hands about 35 ms sooner. Only works if Meta's models exist",
+                Row e = toggle("umetrack_emm", "Motion look-ahead", "Reduces latency by predicting motion with another model.",
                                flag(File::Tracker, "umetrack_emm", false));
                 e.off = !have("emm_v1_q.onnx");
-                if (e.off) e.hint = "Needs Meta's motion model (the installer's optional second firmware)";
+                if (e.off) e.note = "This requires Meta's motion model. Select the optional second firmware in the installer.";
                 e.pending = pending.count("umetrack_emm") != 0;
                 rows.push_back(e);
                 // Fast hands: more camera frames for the hands, switched live through camtap (fast_hands.sh). 60 keeps
@@ -222,9 +226,9 @@ struct Page::Impl {
                 // frames. 45 was dropped: controller mode ignores it. One description whatever it's set to (a user who read it while off didn't know why their
                 // controllers stopped tracking at 90, 2026-12-09).
                 std::string fh = pending.count("fast_hands") ? pending["fast_hands"] : fast;
-                Row f = choice("fast_hands", "Fast hands",
-                               "More hand frames, more battery. 90 Hz turns the controllers off",
-                               fh == "45" ? std::string("off") : fh, {{"off", "Off"}, {"60", "60 Hz"}, {"90", "90 Hz"}});
+                Row f = choice("fast_hands", "Tracking frequency",
+                               "The higher this is, the more power is consumed. 90 Hz disables controller tracking.",
+                               fh == "45" ? std::string("off") : fh, {{"off", "Default"}, {"60", "60 Hz"}, {"90", "90 Hz"}});
                 f.pending = pending.count("fast_hands") != 0;
                 if (!paths.xrservice_settings.empty() && !hooks.fast_hands) f.off = true;
                 if (fh.rfind("mode ", 0) == 0) f.note = "XRService's settings have camera " + fh + " (set by hand)";
@@ -252,7 +256,7 @@ struct Page::Impl {
                 rows.push_back(look);
                 rows.push_back(c);
                 std::string col = lower(value(File::Driver, "hand_color", "auto"));
-                Row s{"hand_color", "Color", "Auto: the look's own", "swatches"};
+                Row s{"hand_color", "Model tint", "Auto: the look's own", "swatches"};
                 s.options.push_back({"auto", "Auto", "", col == "auto"});
                 for (auto& k : kColors) {
                     std::string id = k[0];
@@ -264,34 +268,45 @@ struct Page::Impl {
                 if (std::none_of(s.options.begin(), s.options.end(), [](const Opt& o) { return o.on; }))
                     s.note = "driver.txt has hand_color = " + value(File::Driver, "hand_color", "");
                 rows.push_back(s);
-                rows.push_back(choice("hand_model_when", "When it shows", "Auto: in the dashboard, and when no game runs",
+                rows.push_back(choice("hand_model_when", "Visibility", "",
                                       word(File::Driver, "hand_model_when", "auto"),
-                                      {{"auto", "Auto"}, {"dashboard", "Dashboard"}, {"always", "Always"}}));
-                rows.push_back(toggle("debug_skeleton", "Debug skeleton", "Tracked joints and the SteamVR skeleton, over the hand",
+                                      {{"auto", "Dashboard & No App"}, {"dashboard", "Dashboard Only"}, {"always", "Always"}}));
+                rows.push_back(toggle("debug_skeleton", "Debug skeleton", "Overlays tracked joints + the SteamVR skeleton.",
                                       flag(File::Driver, "debug_skeleton", false)));
             } else {
-                rows.push_back(toggle("dashboard_gesture", "Dashboard gesture", "Palm towards you, then pinch",
-                                      flag(File::Tracker, "dashboard_gesture", true)));
+                bool dashboard = flag(File::Tracker, "dashboard_gesture", true);
+                bool recenter = flag(File::Tracker, "palm_pinch_recenter", true);
+                rows.push_back(toggle("dashboard_gesture", "Dashboard gesture",
+                                      recenter ? "Looking at your palm, pinch your thumb and index finger, then release."
+                                               : "Looking at your palm, pinch your thumb and index finger.",
+                                      dashboard));
                 std::string dh = word(File::Tracker, "dashboard_hand", "either");
                 rows.push_back(choice("dashboard_hand", "Dashboard hand", "Which hand opens the dashboard",
                                       dh == "both" ? "either" : dh,  // the tracker reads both as either
                                       {{"either", "Either"}, {"left", "Left"}, {"right", "Right"}}));
-                rows.push_back(toggle("passthrough_pinch", "Passthrough gesture", "Both hands' open-palm pinch, held a moment",
+                if (dashboard)
+                    rows.push_back(toggle("palm_pinch_recenter", "Recenter Gesture",
+                                          "Hold the dashboard gesture until the recenter indicator fills, then release.",
+                                          recenter));
+                rows.push_back(toggle("passthrough_pinch", "Passthrough gesture", "Hold an open-palm pinch with both hands.",
                                       flag(File::Tracker, "passthrough_pinch", true)));
                 // streaming_hands (driver.txt): Steam Link builds each PC controller once, from what holds that hand
                 // on the Frame, so the Frame's hands and late controllers can't both work while streaming.
                 std::string sh = lower(value(File::Driver, "streaming_hands", "frame"));
-                Row st = choice("streaming_hands", "While streaming to a PC",
-                                sh == "controllers" ? "Controllers can join any time; the Frame's own windows need a controller"
-                                                    : "Hands work in the Frame's own windows; controllers must be on before you stream",
+                Row st = choice("streaming_hands", "While streaming from a PC, prioritize",
+                                sh == "controllers" ? "This option may help some games recognise your controllers consistently. "
+                                                      "But, you may not be able to interact with the dashboard using your hands. "
+                                                      "Hand tracking always works on the PC side."
+                                                    : "This is the default behaviour. Turn your controllers on before starting "
+                                                      "SteamVR streaming. Hand tracking always works for both Frame and the PC.",
                                 sh == "controllers" ? "controllers" : "frame", {{"frame", "Hands"}, {"controllers", "Controllers"}});
                 rows.push_back(st);
                 // aim_hand_blend: 0.2 (default) = Meta's ray from the shoulder through the hand, 1 = along the hand.
                 std::string ab = value(File::Tracker, "aim_hand_blend", "0.2");
                 double abv = std::atof(ab.c_str());
                 std::string cur = abv >= 0.99 ? "1" : std::fabs(abv - 0.2) < 0.01 ? "0.2" : "";
-                Row l = choice("aim_hand_blend", "Laser direction", "Shoulder: steady, from your shoulder through the hand",
-                               cur, {{"0.2", "Shoulder"}, {"1", "Hand"}});
+                Row l = choice("aim_hand_blend", "Laser direction", "Shoulders aim through your hand. Hands aim along your hand.",
+                               cur, {{"0.2", "Shoulders"}, {"1", "Hands"}});
                 if (cur.empty()) l.note = "handtracking.conf has aim_hand_blend = " + ab;
                 rows.push_back(l);
             }
@@ -319,7 +334,8 @@ struct Page::Impl {
         // The model chip shows what the tracker really runs (after any fallback), green for Meta's or UmeTrack,
         // red for MediaPipe alone (much weaker; usually means the other models are missing or didn't start).
         auto name = [](const std::string& m) -> std::string {
-            return m == "meta" ? "Meta's models" : m == "umetrack" ? "UmeTrack" : m == "mediapipe" ? "MediaPipe only" : m;
+            return m == "meta" ? "Meta’s models" : m == "umetrack" ? "UmeTrack" : m == "mediapipe" ? "MediaPipe only"
+                 : "Custom (handtracking.conf)";
         };
         if (running == 1 && !active.empty()) {
             std::string t = "Active model: " + name(active);
@@ -328,7 +344,7 @@ struct Page::Impl {
             if (rank(b) > rank(active)) t += " (fallback)";
             chips.push_back({t, active == "meta" || active == "umetrack" ? 4 : active == "mediapipe" ? 5 : 3});
         } else if (running == 1 && enabled) {
-            chips.push_back({"Active model: starting...", 3});
+            chips.push_back({"Active model: starting…", 3});
         } else {
             chips.push_back({"Chosen model: " + name(b), 3});  // nothing running: what will run
         }
@@ -373,7 +389,8 @@ struct Page::Impl {
             return;
         }
         static const std::map<std::string, bool> kDefaults = {
-            {"umetrack_emm", false}, {"debug_skeleton", false}, {"dashboard_gesture", true}, {"passthrough_pinch", true}};
+            {"umetrack_emm", false}, {"debug_skeleton", false}, {"dashboard_gesture", true},
+            {"palm_pinch_recenter", true}, {"passthrough_pinch", true}};
         auto it = kDefaults.find(key);
         if (it == kDefaults.end()) return;
         set(key, flag(file_of(key), key, it->second) ? "0" : "1");
