@@ -37,6 +37,7 @@ enum Gestures : uint8_t {
     kSwipeLeft = 1 << 3,
     kSwipeRight = 1 << 4,
     kIndexPoint = 1 << 5,  // pointing: index straight, the other fingers curled (Steam Link's index_point)
+    kRecenterHeld = 1 << 6,  // the dashboard gesture's pinch still held: SteamVR's quick recenter (1 s long press)
 };
 
 enum PacketFlags : uint32_t {

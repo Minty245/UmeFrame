@@ -74,6 +74,15 @@
       ],
       "order": 0
     },
+    "/input/recenter": {
+      "type": "button",
+      "click": true,
+      "binding_image_point": [
+        50,
+        94
+      ],
+      "order": 0
+    },
     "/input/skeleton/left": {
       "type": "skeleton",
       "side": "left",

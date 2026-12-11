@@ -14,7 +14,7 @@ PC games streamed to the Frame with Steam Link.
 - **Pinch to click**: point with the laser and pinch to click, in the SteamVR dashboard and in games.
 - **Controller and hand switching**: pick up a Frame controller and it takes over that hand; put it down and your
   hand takes over again, one hand at a time.
-- **Gestures**: open the dashboard and toggle passthrough without a controller.
+- **Gestures**: open the dashboard, recenter and toggle passthrough without a controller.
 - **A hand you can see**: a hand model drawn over your real hand in the dashboard and SteamVR Home. Use the default
   see-through hand, Valve's glove, The Lab's robot hands (from your own copy), or [your own `.glb`](docs/HAND_MODELS.md).
 - **A settings page** in the SteamVR dashboard: tracking on/off, models, hand model and colour, gestures.
@@ -130,7 +130,8 @@ Steam Link still need the PC installer.
 |---|---|
 | Point, pinch thumb and index | Click with the laser |
 | Pinky pinch | Right click (dashboard) / menu (games) |
-| Open palm towards you, pinch | Open or close the SteamVR dashboard |
+| Open palm towards you, pinch and let go | Open or close the SteamVR dashboard |
+| Open palm towards you, pinch and keep holding | Recenter (like holding the Steam button: let go once the indicator is ready) |
 | Both open palms towards you, pinch both, hold still a moment | Toggle passthrough |
 | Thumb swipes (Meta's models) | Scroll |
 

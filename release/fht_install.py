@@ -11,15 +11,16 @@ Started by install.bat / install.sh (which run it with the bundled uv), or direc
 
   install.bat                                     asks everything
   install.sh --target steamos@192.168.1.50 --models meta --firmware https://<your firmware archive>/
-  install.sh --target steamos@frame.local --yes   UmeTrack's models, no questions
+  install.sh --target steamos@frame.local --yes   no questions: UmeTrack's models, or keeps Meta's if the Frame has them
   install.sh --pc-only                            just this PC's SteamVR driver
   install.sh --target steamos@frame.local --uninstall
   uninstall.bat / uninstall.sh                    the same as --uninstall (asks where, and whether to keep settings)
 
 Options (anything not given is asked, unless --yes):
   --target USER@HOST     the Frame's SSH address (default: the last one used, else steamos@frame.local)
-  --models M             umetrack (default), meta (Meta's, built here from firmware; UmeTrack comes too, as the
-                         fallback), mediapipe (MediaPipe alone), or keep (leave the Frame's setting as it is).
+  --models M             umetrack (default; keep if the Frame already has Meta's), meta (Meta's, built here from
+                         firmware; UmeTrack comes too, as the fallback), mediapipe (MediaPipe alone), or keep (leave
+                         the Frame's setting as it is).
                          UmeTrack's models are installed whichever you pick.
   --firmware URL         for meta: the BASE URL of your firmware archive (its main address), not a
                          link to one firmware file. The builds needed are picked from it and only
@@ -802,13 +803,16 @@ def main():
             else: why_no_key(target)
 
     # ---- questions first, so the rest can run on its own
+    # An update on a Frame that already runs Meta's models keeps them by default (Enter / --yes used to switch it
+    # back to UmeTrack on every update, Minty 2026-12-11).
+    has_meta = not (a.firmware or a.firmware_zip) and frame_meta_state(target) in ('ncnn', 'onnx')
     models = a.models or ask.choice(
         'Which hand tracking models?',
         [('umetrack', 'UmeTrack (Meta\'s public model, built here from their GitHub release; non-commercial license)'),
          ('meta', 'Meta\'s Quest 3 models (built here from Quest firmware you provide; best tracking, microgestures). '
                   'UmeTrack comes too, as the fallback'),
          ('keep', 'Keep what the Frame uses now (UmeTrack\'s models are still installed or updated)')],
-        'meta' if a.firmware or a.firmware_zip else 'umetrack')
+        'meta' if a.firmware or a.firmware_zip else 'keep' if has_meta else 'umetrack')
     firmware = [p.strip().strip('"') for f in a.firmware for p in f.split(',') if p.strip()]
     for f in firmware:
         if is_single_file(f):

@@ -63,6 +63,11 @@ private:
     float value_max_unclicked_ = 0.1f;  // the SteamVR dashboard clicks well below half
     int system_pulse_ms_ = 120;
     int64_t system_until_ = 0;
+    // With palm_pinch_recenter, the dashboard gesture holds a separate recenter button (SteamVR's own 1 s long press
+    // and indicator) while its pinch is held, and opens the dashboard on letting go only if that was within 1 s.
+    bool palm_held_ = false;
+    int64_t palm_held_since_ = 0;
+    bool palm_pinch_recenter_ = true;
     // Microgestures -> wire::Gestures bits, each held for gesture_hold_ms_. gesture_bit_[g]: the bit for Meta's
     // MicrogestureType g (from settings: thumb_tap / swipe_to_tip ... = a, up, down, left, right or none).
     int gesture_hold_ms_ = 75;   // thumb tap: how long its button is held (Minty's tuning, 2026-11-24)

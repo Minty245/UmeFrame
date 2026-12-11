@@ -282,6 +282,7 @@ public:
                                   vr::VRScalarUnits_NormalizedOneSided);
         in->CreateBooleanComponent(c, "/input/grip/click", &grip_click_);
         in->CreateBooleanComponent(c, "/input/system/click", &system_click_);
+        in->CreateBooleanComponent(c, "/input/recenter/click", &recenter_click_);
         in->CreateBooleanComponent(c, "/input/passthrough/click", &passthrough_click_);
         // Meta's microgestures: thumb tap (also sent as the index pinch by default); swipes = thumbstick flicks.
         // The stick's click and touch are pointing (index out, others curled), as Steam Link's index_point.
@@ -586,6 +587,7 @@ public:
             bool sys = system_button_ && (w->buttons & wire::kSystem) != 0;
             send_bool(system_click_, sys);
             update_gestures(w->gestures);
+            send_bool(recenter_click_, system_button_ && (w->gestures & wire::kRecenterHeld) != 0);
             if (sys != last_system_) log("%s system button %s", serial(), sys ? "DOWN" : "up");
             last_system_ = sys;
 
@@ -625,6 +627,7 @@ public:
             send_scalar(grip_value_, 0);
             send_bool(grip_click_, false);
             send_bool(system_click_, false);
+            send_bool(recenter_click_, false);
             send_bool(passthrough_click_, false);
             pt_active_ = false;
             if (debug_view_ && debug_was_valid_) send_debug(false, {}, {}, {});
@@ -1263,7 +1266,7 @@ private:
     std::chrono::steady_clock::time_point gap_start_{};
     const char* gap_why_ = "";
     vr::VRInputComponentHandle_t pinch_value_[4]{}, pinch_click_[4]{};
-    vr::VRInputComponentHandle_t grip_value_{}, grip_click_{}, system_click_{}, passthrough_click_{}, skeleton_{};
+    vr::VRInputComponentHandle_t grip_value_{}, grip_click_{}, system_click_{}, recenter_click_{}, passthrough_click_{}, skeleton_{};
     vr::VRInputComponentHandle_t tap_click_{}, swipe_x_{}, swipe_y_{}, swipe_click_{}, swipe_touch_{};
     uint8_t last_gestures_ = 0;
     // Inputs go to SteamVR only when they change (SteamVR keeps the last value). Steam Link on the Frame logs a
@@ -1319,7 +1322,7 @@ private:
         // press while pointing set off other apps' stick-click shortcuts (Framecorder's clip, users 2026-12-08).
         send_bool(swipe_click_, point && point_click_);
         send_bool(swipe_touch_, point);
-        uint8_t fresh = g & ~last_gestures_ & ~wire::kIndexPoint;
+        uint8_t fresh = g & ~last_gestures_ & ~(wire::kIndexPoint | wire::kRecenterHeld);
         if (fresh)
             log("%s microgesture:%s%s%s%s%s", serial(), (fresh & wire::kThumbTap) ? " tap (a)" : "",
                 (fresh & wire::kSwipeUp) ? " stick up" : "", (fresh & wire::kSwipeDown) ? " stick down" : "",

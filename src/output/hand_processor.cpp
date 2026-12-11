@@ -19,6 +19,7 @@ void HandProcessor::configure(const Config& c) {
     other_on_ = static_cast<float>(c.get_double("pinch_on", other_on_));
     grip_on_ = static_cast<float>(c.get_double("grip_on", grip_on_));
     system_pulse_ms_ = c.get_int("system_pulse_ms", system_pulse_ms_);
+    palm_pinch_recenter_ = c.get_int("palm_pinch_recenter", 1) != 0;
     // Microgestures. Swipe directions are as seen on the right hand; the left hand mirrors left/right.
     gesture_hold_ms_ = c.get_int("microgesture_hold_ms", gesture_hold_ms_);
     swipe_hold_ms_ = c.get_int("swipe_hold_ms", swipe_hold_ms_);
@@ -70,6 +71,7 @@ HandFrame HandProcessor::process(const HandState& in, const Pose& head) {
         // the dashboard gesture through short gaps so the hold doesn't start over with a now-closed hand.
         if (in.timestamp_ns - last_tracked_ns_ > int64_t(dashboard_gap_ms_) * 1000000) dashboard_.reset();
         system_until_ = 0;
+        palm_held_ = false;
         for (auto& u : gesture_until_) u = 0;
         pointing_ = false;
         tap_click_until_ = 0;
@@ -130,8 +132,27 @@ HandFrame HandProcessor::process(const HandState& in, const Pose& head) {
         if (dashboard_blocked_) {
             notes.push_back("dashboard gesture skipped: both hands pinching (passthrough)");
         } else {
+            if (palm_pinch_recenter_) {
+                palm_held_ = true;
+                palm_held_since_ = in.timestamp_ns;
+            } else {
+                system_until_ = in.timestamp_ns + static_cast<int64_t>(system_pulse_ms_) * 1000000;
+                notes.push_back("dashboard gesture fired");
+            }
+        }
+    }
+    // Like a Frame controller's Steam button: let go within 1 s = dashboard; hold on = SteamVR's recenter indicator,
+    // and letting go then recenters (the recenter button's long press, bound in our dashboard bindings), with no
+    // dashboard. Both hands pinching (the passthrough gesture) cancels it.
+    if (palm_held_ && dashboard_blocked_) {
+        palm_held_ = false;
+    } else if (palm_held_ && !rule_pinch.click) {
+        palm_held_ = false;
+        if (in.timestamp_ns - palm_held_since_ < 1'000'000'000) {
             system_until_ = in.timestamp_ns + static_cast<int64_t>(system_pulse_ms_) * 1000000;
             notes.push_back("dashboard gesture fired");
+        } else {
+            notes.push_back("dashboard gesture held: recenter");
         }
     }
     // The open-palm pinch for the passthrough gesture, with the dashboard gesture's angle (10 degrees more once
@@ -223,6 +244,7 @@ HandFrame HandProcessor::process(const HandState& in, const Pose& head) {
             pointing_ = !pinching && idx >= point_index_on_ - 0.05f && f.grip >= point_curl_on_ - 0.1f;
         if (pointing_) f.gestures |= wire::kIndexPoint;
     }
+    if (palm_held_) f.gestures |= wire::kRecenterHeld;
     {
         // What started or stopped this frame, for the log (which input clicked what).
         uint8_t up = f.buttons & ~prev_buttons_, gup = f.gestures & ~prev_gestures_, gdown = prev_gestures_ & ~f.gestures;

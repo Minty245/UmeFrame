@@ -4,7 +4,7 @@
   "app_key": "openvr.component.vrcompositor",
   "category": "steamvr_input",
   "controller_type": "fht_hand",
-  "description": "UmeFrame: laser + pinch to click, pinky pinch = right click, thumb swipes scroll, palm gesture = dashboard",
+  "description": "UmeFrame: laser + pinch to click, pinky pinch = right click, thumb swipes scroll, palm gesture = dashboard (hold it to recenter)",
   "name": "FHT hand: dashboard",
   "options": {},
   "simulated_actions": [],
@@ -206,6 +206,36 @@
             },
             "touch": {
               "output": "/actions/dualanalog/in/righttouch"
+            }
+          }
+        }
+      ]
+    },
+    "/actions/quickrecenter": {
+      "sources": [
+        {
+          "path": "/user/hand/left/input/recenter",
+          "mode": "button",
+          "parameters": {
+            "long_press_delay": 1.0,
+            "long_press_expiry": 4.0
+          },
+          "inputs": {
+            "long": {
+              "output": "/actions/quickrecenter/in/Recenter"
+            }
+          }
+        },
+        {
+          "path": "/user/hand/right/input/recenter",
+          "mode": "button",
+          "parameters": {
+            "long_press_delay": 1.0,
+            "long_press_expiry": 4.0
+          },
+          "inputs": {
+            "long": {
+              "output": "/actions/quickrecenter/in/Recenter"
             }
           }
         }

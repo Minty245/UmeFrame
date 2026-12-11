@@ -147,11 +147,13 @@ namespace fht {
 // else. Everything downstream (latency stats, the head pose at capture time) wants CLOCK_MONOTONIC.
 //
 // The stamps are also checked against arrival, per camera: the quickest delivery (our time - its stamp, smallest
-// over the last 3-6 s) must be 2-300 ms, as real exposure -> delivery is. Outside that, the stamps can't be trusted
+// over the last 3-6 s) must be 2-40 ms, as real exposure -> delivery is. Outside that, the stamps can't be trusted
 // (2026-11-25: after a reboot every frame came stamped about when it arrived, the tracker found no head pose for
-// half the frames and flipped between room space and head-relative tracking every few frames), and that camera is
-// aligned to arrival instead: its quickest delivery is taken as 15 ms after exposure. A frame is never stamped
-// later than it arrived.
+// half the frames and flipped between room space and head-relative tracking every few frames; 2026-12-10: after a
+// reboot the stamps started at arrival and slid to ~170 ms before it within a minute, under the old 300 ms limit, so
+// every frame took the head pose from ~150 ms too early and hands swung with the head), and that camera is aligned
+// to arrival instead: its quickest delivery is taken as 15 ms after exposure. A frame is never stamped later than it
+// arrived.
 int64_t CamtapSource::to_monotonic(int64_t ts, int node) {
     auto now = [](clockid_t id) {
         timespec t{};
@@ -192,7 +194,7 @@ int64_t CamtapSource::to_monotonic(int64_t ts, int node) {
         // Small changes are held back (2 ms), so frames of one set aren't mapped with different offsets.
         if (m < c.min - 2'000'000 || m > c.min + 2'000'000) c.min = m;
     }
-    c.fixing = clock_kind_ == 3 || c.min < 2'000'000 || c.min > 300'000'000;
+    c.fixing = clock_kind_ == 3 || c.min < 2'000'000 || c.min > 40'000'000;
     int64_t t = c.fixing ? base + c.min - 15'000'000 : base;
     return std::min(t, mono);
 }
