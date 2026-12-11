@@ -29,6 +29,10 @@
 #include <unistd.h>
 #endif
 
+#ifndef _WIN32
+#include "dashboard_settings.h"
+#endif
+
 #include "common/config.h"
 #include "common/pacing.h"
 #include "common/udp.h"
@@ -1370,6 +1374,7 @@ public:
         VR_INIT_SERVER_DRIVER_CONTEXT(ctx);
         load_settings(true);
         if (!enabled_) {
+            start_dashboard_settings();
             log("disabled in %s", settings_path().string().c_str());
             return vr::VRInitError_None;
         }
@@ -1394,6 +1399,7 @@ public:
             vr::VRServerDriverHost()->TrackedDeviceAdded(hands_[s]->serial(), vr::TrackedDeviceClass_Controller, dev);
         }
         apply_hand_settings();
+        start_dashboard_settings();
         running_ = true;
         rx_ = std::thread([this] { receive_loop(); });
         log("listening on UDP %u", static_cast<unsigned>(port_));
@@ -1402,6 +1408,8 @@ public:
 
     void Cleanup() override {
 #ifndef _WIN32
+        stop_dashboard_settings_ = true;
+        if (dashboard_settings_.joinable()) dashboard_settings_.join();
         if (handview_pid_ > 0) kill(handview_pid_, SIGTERM);  // it also quits by itself when SteamVR does
 #endif
         running_ = false;
@@ -2119,6 +2127,25 @@ private:
     bool handview_missing_logged_ = false;
 
     Config cfg_;
+    void start_dashboard_settings() {
+#ifndef _WIN32
+        if (on_frame_) {
+            stop_dashboard_settings_ = false;
+            dashboard_settings_ = std::thread([this] {
+                run_steamvr_settings(settings_path(), stop_dashboard_settings_);
+            });
+            return;
+        }
+#endif
+        auto* settings = vr::VRSettings();
+        if (settings->GetBool("driver_fht", "frame_settings"))
+            settings->SetBool("driver_fht", "frame_settings", false);
+    }
+
+#ifndef _WIN32
+    std::atomic<bool> stop_dashboard_settings_{false};
+    std::thread dashboard_settings_;
+#endif
     bool on_frame_ = kBuiltForFrame;  // see kBuiltForFrame (runs_on in driver.txt)
     bool enabled_ = true;
     uint16_t port_ = wire::kDefaultPort;

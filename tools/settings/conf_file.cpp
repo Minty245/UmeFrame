@@ -6,9 +6,35 @@
 #include <sstream>
 #include <system_error>
 
+#ifdef __linux__
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
+
 namespace fht::settings {
 
 namespace {
+
+#ifdef __linux__
+// Both settings UIs can save simultaneously. Lock their common directory for the read/modify/rename.
+class ConfigDirectoryLock {
+public:
+    explicit ConfigDirectoryLock(const std::filesystem::path& path)
+        : fd_(open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)) {}
+    ~ConfigDirectoryLock() { if (fd_ >= 0) close(fd_); }
+    bool acquire() const {
+        if (fd_ < 0) return false;
+        int result;
+        do { result = flock(fd_, LOCK_EX); } while (result == -1 && errno == EINTR);
+        return result == 0;
+    }
+
+private:
+    int fd_;
+};
+#endif
 
 std::string trim(const std::string& s) {
     size_t b = 0, e = s.size();
@@ -113,11 +139,15 @@ void ConfFile::apply(const std::string& key, const std::string& value) {
 
 bool ConfFile::save(std::string& error) {
     if (!dirty_) return true;
+    std::error_code ec;
+    if (!path_.parent_path().empty()) std::filesystem::create_directories(path_.parent_path(), ec);
+#ifdef __linux__
+    ConfigDirectoryLock lock(path_.parent_path().empty() ? std::filesystem::path(".") : path_.parent_path());
+    if (!lock.acquire()) { error = "can't lock config directory for " + path_.string(); return false; }
+#endif
     // The file as it is now, with only our changes on top (not the copy read when the page opened).
     read();
     for (const auto& kv : edits_) apply(kv.first, kv.second);
-    std::error_code ec;
-    std::filesystem::create_directories(path_.parent_path(), ec);
     std::filesystem::path tmp = path_;
     tmp += ".fht_settings.tmp";
     {
