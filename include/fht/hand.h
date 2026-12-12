@@ -35,6 +35,7 @@ struct HandState {
     int gesture = 0;           // a microgesture that happened this frame (Meta's MicrogestureType 1-9), 0 = none
     bool gesture_model = false;  // Meta's microgesture model is running for this hand (gesture can be PinchStart)
     std::array<JointPose, kJointCount> joints{};  // in the HMD (head) frame unless stated otherwise
+    bool predicted = false;  // a bridged or deliberately skipped frame, not a new observation
 
     const Vec3& pos(Joint j) const { return joints[static_cast<int>(j)].pose.position; }
     const Quat& rot(Joint j) const { return joints[static_cast<int>(j)].pose.orientation; }

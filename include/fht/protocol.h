@@ -56,6 +56,8 @@ enum PacketFlags : uint32_t {
 enum HandFlags : uint8_t {
     kControllerHeld = 1 << 0,  // a controller is in this hand (seen by the Frame's driver): leave the side to it
     kPcHasController = 1 << 1,  // the PC has a controller for this hand (Steam Link's copy of the Frame's)
+    kFistScroll = 1 << 4,       // a camera measurement confirmed a closed fist for dashboard scrolling
+    kFistMeasured = 1 << 5,    // open vs closed was measured; prediction-only samples never release a flick
 };
 
 #pragma pack(push, 1)

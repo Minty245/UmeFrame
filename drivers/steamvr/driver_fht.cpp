@@ -33,6 +33,7 @@
 #include "common/pacing.h"
 #include "common/udp.h"
 #include "fht/debug_view.h"
+#include "output/fist_scroll_motion.h"
 #include "gestures/angular_velocity.h"
 #include "output/controller_handover.h"
 #include "output/packet.h"
@@ -293,6 +294,12 @@ public:
                                   vr::VRScalarUnits_NormalizedTwoSided);
         in->CreateBooleanComponent(c, "/input/swipe/click", &swipe_click_);
         in->CreateBooleanComponent(c, "/input/swipe/touch", &swipe_touch_);
+        in->CreateScalarComponent(c, "/input/fist_scroll/x", &fist_x_, vr::VRScalarType_Absolute,
+                                  vr::VRScalarUnits_NormalizedTwoSided);
+        in->CreateScalarComponent(c, "/input/fist_scroll/y", &fist_y_, vr::VRScalarType_Absolute,
+                                  vr::VRScalarUnits_NormalizedTwoSided);
+        in->CreateBooleanComponent(c, "/input/fist_scroll/touch", &fist_touch_);
+        send_scalar(fist_x_, 0);
         vr::EVRInputError e = in->CreateSkeletonComponent(
             c, left ? "/input/skeleton/left" : "/input/skeleton/right",
             left ? "/skeleton/hand/left" : "/skeleton/hand/right", "/pose/raw", vr::VRSkeletalTracking_Full,
@@ -563,6 +570,14 @@ public:
             p.poseIsValid = true;
             p.result = vr::TrackingResult_Running_OK;
 
+            if (fist_scrolling_ || fist_active_ || fist_blocks_click_) update_fist(w, raw_aim, ts);
+            // A closing hand can also cross the pinch threshold. Consume only those two dashboard clicks.
+            wire::Hand filtered;
+            if (fist_blocks_click_ && (w->buttons & (wire::kIndexPinch | wire::kPinkyPinch))) {
+                filtered = *w;
+                filtered.buttons &= ~(wire::kIndexPinch | wire::kPinkyPinch);
+                w = &filtered;
+            }
             for (int i = 0; i < 4; ++i) {
                 send_scalar(pinch_value_[i], w->pinch[i]);
                 send_bool(pinch_click_[i], (w->buttons & (1 << i)) != 0);
@@ -626,6 +641,7 @@ public:
             }
             send_scalar(grip_value_, 0);
             send_bool(grip_click_, false);
+            update_fist(nullptr, {}, 0);
             send_bool(system_click_, false);
             send_bool(recenter_click_, false);
             send_bool(passthrough_click_, false);
@@ -791,6 +807,11 @@ public:
         grip_turn_deg_ = turn_deg;
     }
     void set_point_click(bool on) { point_click_ = on; }
+    void set_fist_scrolling(bool on, float speed) {
+        fist_scrolling_ = on;
+        fist_scroll_speed_ = std::isfinite(speed) ? std::clamp(speed, 0.1f, 2.0f) : 0.65f;
+    }
+
     void set_dashboard(bool open) { dashboard_ = open; }
     // From fht_handview (SteamVR's own answer): known = heard from it lately.
     void set_shown(bool known, bool dashboard, bool game) { shown_known_ = known, shown_dash_ = dashboard, shown_game_ = game; }
@@ -1269,6 +1290,10 @@ private:
     vr::VRInputComponentHandle_t grip_value_{}, grip_click_{}, system_click_{}, recenter_click_{}, passthrough_click_{}, skeleton_{};
     vr::VRInputComponentHandle_t tap_click_{}, swipe_x_{}, swipe_y_{}, swipe_click_{}, swipe_touch_{};
     uint8_t last_gestures_ = 0;
+    vr::VRInputComponentHandle_t fist_x_{}, fist_y_{}, fist_touch_{};
+    FistScrollMotion fist_scroll_;
+    bool fist_scrolling_ = false, fist_blocks_click_ = false, fist_active_ = false;
+    float fist_scroll_speed_ = 0.65f;
     // Inputs go to SteamVR only when they change (SteamVR keeps the last value). Steam Link on the Frame logs a
     // line for every input update of a device type it can't forward ("Unsupported Prop_ControllerType_String"):
     // re-sending all ~19 inputs per camera frame made ~1150 lines a second, which rolled vrlink.txt over within
@@ -1276,9 +1301,9 @@ private:
     std::unordered_map<vr::VRInputComponentHandle_t, float> sent_;
     // Analog values (pinch strengths, grip) wobble a little every frame: skip steps under 2%, but always send
     // 0 and 1 so a full press or release is never held back.
-    void send_scalar(vr::VRInputComponentHandle_t h, float v) {
+    void send_scalar(vr::VRInputComponentHandle_t h, float v, float epsilon = 0.02f) {
         auto it = sent_.find(h);
-        if (it != sent_.end() && (it->second == v || (std::fabs(v - it->second) < 0.02f && v > 0.0f && v < 1.0f)))
+        if (it != sent_.end() && (it->second == v || (std::fabs(v - it->second) < epsilon && v != 0 && std::fabs(v) < 1.0f)))
             return;
         sent_[h] = v;
         vr::VRDriverInput()->UpdateScalarComponent(h, v, 0);
@@ -1290,6 +1315,33 @@ private:
         sent_[h] = v;
         vr::VRDriverInput()->UpdateBooleanComponent(h, b, 0);
     }
+    void update_fist(const wire::Hand* hand, const Pose& aim, int64_t ts) {
+        using Sample = FistScrollMotion::Sample;
+        if (!hand || !fist_scrolling_ || !(shown_known_ ? shown_dash_ : dashboard_) ||
+            (hand->buttons & wire::kDashboardArmed)) {
+            if (fist_active_) {
+                fist_scroll_.reset();
+                send_bool(fist_touch_, false);
+                send_scalar(fist_y_, 0);
+            }
+            fist_active_ = fist_blocks_click_ = false;
+            return;
+        }
+        const bool click = hand->buttons & (wire::kIndexPinch | wire::kPinkyPinch);
+        const bool closed = hand->flags & wire::kFistScroll;
+        if (!closed && !fist_active_ && !fist_blocks_click_) return;
+        const auto sample = closed ? Sample::Closed : click ? Sample::Canceled :
+                            (hand->flags & wire::kFistMeasured) ? Sample::Open : Sample::Unavailable;
+        // Project the measured ray one metre out, so wrist rotation alone can scroll.
+        const float y = closed ? transform(aim, {0, 0, -1}).y : 0.0f;
+        const auto now = std::chrono::steady_clock::now().time_since_epoch();
+        const auto scroll = fist_scroll_.update(sample, y, ts, std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+        fist_active_ = scroll.active;
+        fist_blocks_click_ = scroll.active || (fist_blocks_click_ && click);
+        send_bool(fist_touch_, scroll.active);
+        send_scalar(fist_y_, std::clamp(scroll.axis * fist_scroll_speed_, -1.0f, 1.0f), 0.004f);
+    }
+
     float swipe_accel_s_ = 0, swipe_accel_start_ = 0.4f;
     std::chrono::steady_clock::time_point swipe_since_{};
 public:
@@ -1302,6 +1354,7 @@ private:
         auto* in = vr::VRDriverInput();
         float x = (g & wire::kSwipeRight) ? 1.0f : (g & wire::kSwipeLeft) ? -1.0f : 0.0f;
         float y = (g & wire::kSwipeUp) ? 1.0f : (g & wire::kSwipeDown) ? -1.0f : 0.0f;
+        if (fist_active_) { g = 0; x = y = 0; }
         // Optional scroll acceleration (swipe_accel_s, off by default): the stick starts at swipe_accel_start and
         // reaches full over swipe_accel_s while a swipe is held (VrShell has accelerated scrolling).
         uint8_t dir = g & (wire::kSwipeUp | wire::kSwipeDown | wire::kSwipeLeft | wire::kSwipeRight);
@@ -1932,6 +1985,8 @@ private:
                                            static_cast<float>(cfg_.get_double("interp_lookahead_full_mps", 0.20)));
             hands_[s]->set_swipe_accel(static_cast<float>(cfg_.get_double("swipe_accel_s", 0)),
                                        static_cast<float>(cfg_.get_double("swipe_accel_start", 0.4)));
+            hands_[s]->set_fist_scrolling(cfg_.get_bool("fist_scroll", false),
+                                          static_cast<float>(cfg_.get_double("fist_scroll_speed", 0.65)));
             hands_[s]->set_render_model(cfg_.get_string(std::string("render_model_") + (s ? "right" : "left"), model));
             std::string dp = cfg_.get_string("device_pose", "auto");
             hands_[s]->set_game_laser(cfg_.get_string("game_laser", "pointer") != "hand");

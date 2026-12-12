@@ -150,6 +150,15 @@
       ],
       "order": 8
     },
+      "/input/fist_scroll": {
+        "type": "joystick",
+        "touch": true,
+        "binding_image_point": [
+          50,
+          58
+        ],
+        "order": 12
+      },
     "/input/swipe": {
       "type": "joystick",
       "click": true,

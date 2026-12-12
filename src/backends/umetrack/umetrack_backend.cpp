@@ -740,6 +740,7 @@ public:
             // No smoothing here: the drivers smooth in room space (head turns don't drag the hands).
             last_ns_[s] = ts;
             o.hands[s] = mediapipe::to_openxr(h, ts);
+            o.hands[s].predicted = bridge || t.skip;
             // Look-ahead (umetrack_emm_lookahead): the motion model's hand one frame later, so the drivers can blend
             // towards it instead of waiting for the next camera frame.
             if (emm_on_ && emm_ahead_ && t.emm_n >= 2 && !t.guess) {
