@@ -641,7 +641,7 @@ public:
             }
             send_scalar(grip_value_, 0);
             send_bool(grip_click_, false);
-            update_fist(nullptr, {}, 0);
+            update_fist(nullptr, {}, 0, !yield);
             send_bool(system_click_, false);
             send_bool(recenter_click_, false);
             send_bool(passthrough_click_, false);
@@ -1315,10 +1315,11 @@ private:
         sent_[h] = v;
         vr::VRDriverInput()->UpdateBooleanComponent(h, b, 0);
     }
-    void update_fist(const wire::Hand* hand, const Pose& aim, int64_t ts) {
+    void update_fist(const wire::Hand* hand, const Pose& aim, int64_t ts, bool enabled = true) {
         using Sample = FistScrollMotion::Sample;
-        if (!hand || !fist_scrolling_ || !(shown_known_ ? shown_dash_ : dashboard_) ||
-            (hand->buttons & wire::kDashboardArmed)) {
+        const bool shortcut = hand && ((hand->buttons & (wire::kSystem | wire::kPassthrough)) ||
+            (hand->gestures & wire::kRecenterHeld) || (!fist_active_ && (hand->buttons & wire::kDashboardArmed)));
+        if (!enabled || !fist_scrolling_ || !(shown_known_ ? shown_dash_ : dashboard_) || shortcut) {
             if (fist_active_) {
                 fist_scroll_.reset();
                 send_bool(fist_touch_, false);
@@ -1327,11 +1328,12 @@ private:
             fist_active_ = fist_blocks_click_ = false;
             return;
         }
-        const bool click = hand->buttons & (wire::kIndexPinch | wire::kPinkyPinch);
-        const bool closed = hand->flags & wire::kFistScroll;
+        const bool click = hand && (hand->buttons & (wire::kIndexPinch | wire::kPinkyPinch));
+        const bool closed = hand && (hand->flags & wire::kFistScroll);
         if (!closed && !fist_active_ && !fist_blocks_click_) return;
-        const auto sample = closed ? Sample::Closed : click ? Sample::Canceled :
-                            (hand->flags & wire::kFistMeasured) ? Sample::Open : Sample::Unavailable;
+        // An opening fist can cross a pinch threshold on the release frame.
+        const auto sample = closed ? Sample::Closed : click && !fist_scroll_.dragging() ? Sample::Canceled :
+                            hand && (hand->flags & wire::kFistMeasured) ? Sample::Open : Sample::Unavailable;
         // Project the measured ray one metre out, so wrist rotation alone can scroll.
         const float y = closed ? transform(aim, {0, 0, -1}).y : 0.0f;
         const auto now = std::chrono::steady_clock::now().time_since_epoch();

@@ -30,7 +30,7 @@ public:
         if (state_ == State::Idle) return {};
         const bool measured = sample == Sample::Closed || sample == Sample::Open;
         const bool fresh = measured && capture_ns > capture_ns_;
-        if (!fresh && display_ns - fresh_ns_ > 85'000'000) {
+        if (state_ == State::Dragging && !fresh && display_ns - fresh_ns_ > 85'000'000) {
             reset();
             return {};
         }
@@ -38,7 +38,7 @@ public:
         display_ns_ = display_ns;
         if (fresh) {
             const float sample_dt = static_cast<float>(capture_ns - capture_ns_) * 1e-9f;
-            if (state_ == State::Dragging && sample_dt > 0.10f) speed_ = 0;
+            if (state_ == State::Dragging && sample_dt > 0.10f) speed_ = target_speed_ = 0;
             if (sample == Sample::Closed) {
                 target_speed_ = sample_dt >= 0.004f && sample_dt <= 0.10f
                     ? std::clamp((contact_y - contact_y_) / sample_dt, -1.4f, 1.4f)
@@ -49,12 +49,14 @@ public:
             fresh_ns_ = display_ns;
         }
         if (state_ == State::Dragging && fresh && sample == Sample::Open) {
-            if (std::abs(speed_) < 0.18f) {
+            // A quick flick can contribute only one camera step before the hand opens. Preserve
+            // that measured velocity even if the drag filter has not had time to reach it.
+            release_speed_ = std::abs(target_speed_) > std::abs(speed_) ? target_speed_ : speed_;
+            if (std::abs(release_speed_) < 0.18f) {
                 reset();
                 return {};
             }
             state_ = State::Coasting;
-            release_speed_ = speed_;
             release_ns_ = display_ns;
         }
         constexpr float deadzone = 0.035f, full_speed = 0.90f;
@@ -75,6 +77,7 @@ public:
     }
 
     void reset() { state_ = State::Idle; }
+    bool dragging() const { return state_ == State::Dragging; }
 
 private:
     enum class State { Idle, Dragging, Coasting };
