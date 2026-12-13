@@ -292,6 +292,7 @@ public:
         in->CreateBooleanComponent(c, "/input/grip/click", &grip_click_);
         in->CreateBooleanComponent(c, "/input/system/click", &system_click_);
         in->CreateBooleanComponent(c, "/input/dashboard_menu/click", &dashboard_click_);
+        in->CreateBooleanComponent(c, "/input/recenter/click", &recenter_click_);
         in->CreateBooleanComponent(c, "/input/passthrough/click", &passthrough_click_);
         // Meta's microgestures: thumb tap (also sent as the index pinch by default); swipes = thumbstick flicks.
         // The stick's click and touch are pointing (index out, others curled), as Steam Link's index_point.
@@ -428,6 +429,7 @@ public:
         const bool eligible = !yield && (!w || !(w->flags & wire::kControllerHeld)) && hmd.bPoseIsValid;
         const auto t = std::chrono::steady_clock::now();
         update_recenter_button(tracked && system_button_ ? w->flags : uint8_t{0}, t);
+        send_bool(recenter_click_, tracked && system_button_ && (w->gestures & wire::kRecenterHeld));
         const bool hold = eligible && !tracked && short_hold_.allowed(stamp, steady_ns(t));
         if (!eligible || (!tracked && !hold)) short_hold_.clear();
         if (hold && !holding_) {
@@ -1289,7 +1291,7 @@ private:
     std::chrono::steady_clock::time_point gap_start_{};
     const char* gap_why_ = "";
     vr::VRInputComponentHandle_t pinch_value_[4]{}, pinch_click_[4]{};
-    vr::VRInputComponentHandle_t grip_value_{}, grip_click_{}, system_click_{}, passthrough_click_{}, skeleton_{};
+    vr::VRInputComponentHandle_t grip_value_{}, grip_click_{}, system_click_{}, recenter_click_{}, passthrough_click_{}, skeleton_{};
     vr::VRInputComponentHandle_t tap_click_{}, swipe_x_{}, swipe_y_{}, swipe_click_{}, swipe_touch_{};
     vr::VRInputComponentHandle_t ui_primary_{}, ui_secondary_{}, ui_x_{}, ui_y_{}, ui_click_{}, ui_touch_{};
     vr::VRInputComponentHandle_t fist_x_{}, fist_y_{}, fist_touch_{};
@@ -1403,7 +1405,7 @@ private:
         send_bool(swipe_touch_, !room && point);
         send_bool(ui_click_, !fist && point && point_click_);
         send_bool(ui_touch_, !fist && point);
-        uint8_t fresh = g & ~last_gestures_ & ~wire::kIndexPoint;
+        uint8_t fresh = g & ~last_gestures_ & ~(wire::kIndexPoint | wire::kRecenterHeld);
         if (fresh)
             log("%s microgesture:%s%s%s%s%s", serial(), (fresh & wire::kThumbTap) ? " tap (a)" : "",
                 (fresh & wire::kSwipeUp) ? " stick up" : "", (fresh & wire::kSwipeDown) ? " stick down" : "",

@@ -37,7 +37,7 @@ public:
                 blocked_[s] = false;
             }
             h.buttons &= system;
-            h.gestures = 0;
+            h.gestures &= wire::kRecenterHeld;
             h.grip = 0;
             for (float& strength : h.pinch) strength = 0;
         }

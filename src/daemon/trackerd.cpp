@@ -721,6 +721,7 @@ int main(int argc, char** argv) {
                     for (int k = 0; k < 2; ++k) {
                         proc[k].block_dashboard(true);
                         p.hands[k].buttons &= ~wire::kSystem;
+                        p.hands[k].gestures &= ~wire::kRecenterHeld;
                         p.hands[k].flags &= ~(wire::kRecenter | wire::kRecenterRelease);
                     }
                 }

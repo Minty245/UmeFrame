@@ -899,18 +899,36 @@ static void test_processor_dashboard() {
     HandProcessor proc(Side::Left);
     proc.configure(cfg);
     Pose head;
-    bool system_seen = false, armed_seen = false, index_click_seen = false;
+    bool system_seen = false, armed_seen = false, index_click_seen = false, recenter_seen = false;
     for (int i = 0; i < 120; ++i) {
         int64_t t = i * 11'111'111LL;
-        float pinch = i < 20 ? 0.0f : 1.0f;
+        float pinch = i < 20 || i >= 70 ? 0.0f : 1.0f;  // held ~0.55 s: the dashboard opens on letting go
         HandFrame f = proc.process(make_synthetic_hand(Side::Left, lp, {pinch, 0.1f}, t), head);
         system_seen |= (f.buttons & wire::kSystem) != 0;
         armed_seen |= (f.buttons & wire::kDashboardArmed) != 0;
         index_click_seen |= (f.buttons & wire::kIndexPinch) != 0;
+        recenter_seen |= (f.gestures & wire::kRecenterHeld) != 0;
     }
     CHECK(armed_seen);
     CHECK(system_seen);
+    CHECK(recenter_seen);      // held while pinching (SteamVR only recenters on its own 1 s long press)
     CHECK(!index_click_seen);  // the dashboard pinch must not also click the laser
+
+    // Held ~1.5 s, then let go: the recenter button was held throughout, and no dashboard.
+    HandProcessor proc3(Side::Left);
+    proc3.configure(cfg);
+    system_seen = false;
+    bool recenter_end = false;
+    for (int i = 0; i < 200; ++i) {
+        int64_t t = i * 11'111'111LL;
+        float pinch = i < 20 || i >= 180 ? 0.0f : 1.0f;
+        HandFrame f = proc3.process(make_synthetic_hand(Side::Left, lp, {pinch, 0.1f}, t), head);
+        system_seen |= (f.buttons & wire::kSystem) != 0;
+        if (i == 175) recenter_end = (f.gestures & wire::kRecenterHeld) != 0;
+        if (i == 199) CHECK((f.gestures & wire::kRecenterHeld) == 0);
+    }
+    CHECK(recenter_end);
+    CHECK(!system_seen);
 
     // With Meta's gesture model running (hybrid pinch) but no "pinch start" from it, and the hand hidden for
     // 100 ms mid-hold, the dashboard still opens.
@@ -919,7 +937,7 @@ static void test_processor_dashboard() {
     system_seen = false;
     for (int i = 0; i < 120; ++i) {
         int64_t t = i * 11'111'111LL;
-        float pinch = i < 20 ? 0.0f : 1.0f;
+        float pinch = i < 20 || i >= 80 ? 0.0f : 1.0f;
         HandState h = make_synthetic_hand(Side::Left, lp, {pinch, 0.1f}, t);
         h.gesture_model = true;
         if (i >= 24 && i < 33) h.tracked = false;
