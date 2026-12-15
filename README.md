@@ -1,104 +1,150 @@
 # UmeFrame
 
-**Camera hand tracking for the Valve Steam Frame.** UmeFrame uses the Frame's own tracking cameras to follow your
-hands, and gives them to SteamVR as real tracked hands: finger tracking in games that support it, pinches as button
-presses in everything else, and gestures for the dashboard and passthrough. It works in the Frame's own SteamVR and in
-PC games streamed to the Frame with Steam Link.
+**面向 Valve Steam Frame 的摄像头手部追踪方案（含 Hexagon v75 CDSP NPU 裸机 HMX FP16 加速分支）。** UmeFrame 利用 Steam Frame 自带的追踪摄像头实时识别你的双手，并以标准追踪手部（Tracked Hands）输入到 SteamVR：在支持手指追踪的游戏中提供完整手指骨骼，在其它游戏中将捏合等手势映射为手柄按键，同时提供仪表板与透视切换手势。支持 Steam Frame 本机 SteamVR 以及通过 Steam Link 串流的 PC VR 游戏。
 
-> Status: early release. It works well day to day for us and our testers, but expect rough edges, and expect a
-> Steam or SteamOS update to break something now and then.
+> **状态说明**：早期预览版，日常使用已较为稳定，但仍可能存在边角问题，且 Steam / SteamOS 更新偶尔可能影响兼容性。  
+> **本分支新增**：支持将卷积主干网络卸载至 Steam Frame 内置的高通 SM8650 **Hexagon v75 CDSP NPU（979.2 MHz HMX FP16 + 128B HVX + 8 MB VTCM）** 运行，在实现 FP16 近似无损精度（`cos_sim >= 0.999985`）的同时，将实时 CPU 占用从 ~48% 单核降至 ~10–26% 单核，并与 Valve 原生眼动追踪、手柄追踪完全共存。
 
-## What it does
+## 核心功能
 
-- **Hands in SteamVR**: two tracked hands with a full finger skeleton, on the Frame and on the PC you stream from.
-- **Pinch to click**: point with the laser and pinch to click, in the SteamVR dashboard and in games.
-- **Controller and hand switching**: pick up a Frame controller and it takes over that hand; put it down and your
-  hand takes over again, one hand at a time.
-- **Gestures**: open the dashboard, recenter and toggle passthrough without a controller.
-- **A hand you can see**: a hand model drawn over your real hand in the dashboard and SteamVR Home. Use the default
-  see-through hand, Valve's glove, The Lab's robot hands (from your own copy), or [your own `.glb`](docs/HAND_MODELS.md).
-- **A settings page** in the SteamVR dashboard: tracking on/off, models, hand model and colour, gestures.
+- **SteamVR 完整双手**：在 Steam Frame 本机与串流 PC 端提供带完整手指骨骼的双手追踪。
+- **捏合点击**：在 SteamVR 仪表板和游戏中用射线指向并捏合即可点击。
+- **手柄与手部无缝切换**：拿起 Frame 手柄即自动切换至手柄控制；放下手柄且手部回到视野内后自动切回手部追踪（左右手独立切换）。
+- **快捷手势**：无需手柄即可打开仪表板、重置视角（Recenter）与开关透视（Passthrough）。
+- **可视化手部模型**：在仪表板与 SteamVR Home 中将手模叠加绘制在真实手部位置。可使用默认半透明手模、Valve 手套、*The Lab* 机械手（需自有副本）或[自定义 `.glb` 模型](docs/HAND_MODELS.md)。
+- **内置设置页面**：可在 SteamVR 仪表板中直接开关追踪、切换模型、调整手模样式/颜色与手势映射。
+- **CDSP HMX NPU 硬件加速（可选）**：通过 `umetrack_backbone = cdsp_hmx` 将手部检测（`det_v81`）与追踪（`fwdpe` / `umetrack`）卷积主干卸载至裸机 979.2 MHz HMX NPU 执行，零修改 `/opt/steamvr` 与系统内核。
 
-## Where it works
+## 适用场景
 
-| Where | What you get |
+| 使用场景 | 支持效果 |
 |---|---|
-| PC games streamed to the Frame (Steam Link) | Full hands. Games that read SteamVR's finger tracking (Half-Life: Alyx, The Lab and others) get your fingers; other games get pinches as controller buttons. VRChat reads your fingers directly and does its own pinches and gestures. |
-| SteamVR games running on the Frame | The same as on the PC. |
-| Standalone OpenXR games on the Frame (including Android ones) | Pinches as Frame controller buttons. Finger tracking only if the game asks SteamVR for hand tracking; most don't yet (VRChat's Frame build doesn't). |
-| Quest ports that use Meta's own hand tracking add-ons | No hands: those add-ons aren't available on SteamVR. |
+| 串流至 Frame 的 PC 游戏（Steam Link） | 完整双手。支持 SteamVR 手指追踪的游戏（如 *Half-Life: Alyx*、*The Lab* 等）直接获得完整手指数据；其余游戏将手势映射为手柄按键。VRChat 可直接读取手指并运行自带手势。 |
+| 运行在 Frame 本机的 SteamVR 游戏 | 与 PC 端一致。 |
+| Frame 本机独立 OpenXR 游戏（含 Android 版本） | 手势映射为 Frame 手柄按键；仅当游戏主动向 SteamVR 请求手部追踪时启用完整手指（目前多数尚未请求，例如 VRChat 的 Frame 版本）。 |
+| 使用 Meta 私有手追扩展的 Quest 移植版 | 不支持：SteamVR 不提供 Meta 私有手追扩展。 |
 
-Pinches as buttons, when a game only knows controllers:
+当游戏仅支持手柄输入时，手势对应的按键映射如下：
 
-| Gesture | Button |
+| 手势 | 对应按键 |
 |---|---|
-| Index pinch | Trigger |
-| Fist | Grip |
-| Middle pinch | B (left hand: Y) |
-| Ring pinch | A (left hand: X) |
-| Pinky pinch | Menu (Frame controller games) |
-| Thumb swipes (Meta's models) | Thumbstick |
+| 食指捏合 | Trigger（扳机） |
+| 握拳 | Grip（侧握键） |
+| 中指捏合 | B（左手：Y） |
+| 无名指捏合 | A（左手：X） |
+| 小指捏合 | Menu（Frame 手柄游戏菜单键） |
+| 拇指滑动（Meta 模型） | 摇杆方向 |
 
-## How it works
+## 工作原理
 
 ```
- Frame's tracking cameras ──> camera tap ──> tracker (fht-trackerd) ──> SteamVR driver on the Frame
-                                              │  finds hands, runs the      │
-                                              │  hand model, gestures       └──> over the network ──> SteamVR driver
-                                              │                                                       on your PC
-                                              └──> hand view (the hand you see) + settings page
+ Frame 追踪摄像头 ──> camera tap ──> 追踪服务 (fht-trackerd) ──> Frame 本机 SteamVR 驱动
+                                        │  [CPU ncnn / NPU HMX]     │
+                                        │  手部检测、追踪、手势识别  └──> 局域网 ──> PC 端 SteamVR 驱动
+                                        └──> 手模渲染 (hand view) + 设置页面
 ```
 
-1. **Camera tap**: a small library that copies the Frame's tracking camera images as Valve's own tracking service
-   receives them. It only reads, except when you choose **Fast hands** (below): then it also switches the cameras'
-   mode (see [docs/CAMTAP.md](docs/CAMTAP.md)).
-2. **Tracker** (`fht-trackerd`, a service on the Frame): finds hands in up to four cameras, runs a hand tracking
-   model on them, follows each hand in room space and works out pinches and gestures.
-3. **SteamVR driver** (`fht`): the same driver runs in the Frame's SteamVR and in your PC's SteamVR. It turns the hand
-   data into SteamVR hands: a skeleton fitted to Valve's hand (so game hand models fit), a laser, button inputs, and
-   the switching between hands and controllers.
+1. **Camera tap**：轻量级注入库，在 Valve 自带追踪服务（XRService）接收摄像头帧时旁路拷贝图像。默认只读，仅在开启 **Fast hands**（高帧率手追）时才会切换摄像头模式（详见 [docs/CAMTAP.md](docs/CAMTAP.md)）。
+2. **追踪服务（`fht-trackerd`）**：运行在 Frame 上的后台服务，从最多 4 路摄像头中检测手部、运行手部追踪神经网络（支持 ARM CPU `ncnn` 或 Hexagon v75 NPU `cdsp_hmx`）、在房间空间中持续追踪双手并解算捏合与微手势。
+3. **SteamVR 驱动（`fht`）**：同一份驱动同时运行于 Frame 本机与 PC 端 SteamVR，将手部数据转换为符合 Valve 骨骼规范的 SteamVR 手部输入、射线、按键信号，并负责手部/手柄自动切换。
 
-More detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/TRACKERD.md](docs/TRACKERD.md),
-[docs/STEAMVR_DRIVER.md](docs/STEAMVR_DRIVER.md).
+更多架构细节见：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)、[docs/TRACKERD.md](docs/TRACKERD.md)、[docs/STEAMVR_DRIVER.md](docs/STEAMVR_DRIVER.md)。
 
-### The hand tracking models
+### 手部追踪模型
 
-UmeFrame doesn't ship any hand tracking model of its own. The installer builds one on your PC:
+UmeFrame 仓库本身不内置任何手追模型权重，安装器会在本地构建：
 
-| Models | What they are | Notes |
+| 模型 | 说明 | 备注 |
 |---|---|---|
-| **UmeTrack** (default) | Meta's public research model, [facebookresearch/UmeTrack](https://github.com/facebookresearch/UmeTrack) | Downloaded from Meta's GitHub and built on your PC. CC BY-NC 4.0: non-commercial use only. Always installed, as the fallback. |
-| **Meta's Quest 3 models** | The models Meta's Quest 3 uses | The best tracking, plus thumb swipes and taps. Built on your PC from Quest 3 firmware *you* provide. Nothing of Meta's is in this repo or its downloads. |
-| **MediaPipe** | Google's MediaPipe Hands | Lighter but less accurate. Shipped with UmeFrame (Apache-2.0). |
+| **UmeTrack**（默认） | Meta 公开研究模型 [facebookresearch/UmeTrack](https://github.com/facebookresearch/UmeTrack) | 由安装器从 Meta GitHub 拉取并本地构建。协议 CC BY-NC 4.0（仅限非商业用途），始终作为兜底模型安装。 |
+| **Meta Quest 3 模型** | Meta Quest 3 使用的手追模型（`det_v81` + `fwdpe` + `mg_v32`） | 追踪精度最佳，支持拇指微手势滑动与轻触。由用户自行提供 Quest 3 固件在本地构建，本仓库不包含任何 Meta 专有文件。 |
+| **MediaPipe** | Google MediaPipe Hands | 轻量但精度较低，随 UmeFrame 一同提供（Apache-2.0）。 |
 
-## Requirements
+---
 
-- A **Steam Frame** with SSH enabled, on the same network as your PC.
-- A **PC** with Windows 10/11 (64-bit) or 64-bit Linux, an OpenSSH client, and SteamVR (run at least once) if you
-  want hands in PC games.
-- Free space on the PC for the model build: the installer fetches its own Python, PyTorch (CPU) and a few packages the first time.
+## Steam Frame NPU 加速方案（Hexagon v75 HMX + HVX）
 
-## Install
+Steam Frame 搭载的 SM8650 内置 Hexagon v75 CDSP（含 HMX 矩阵引擎与 8 MB 片上 VTCM），但系统未启用高通官方 QNN / FastRPC 栈，而是采用 Valve 自研裸机驱动 `dsp-sm8650` + `@dsp_service`。本分支实现了一套完全独立、无闭源依赖的裸机 NPU 卷积主干引擎（`cdsp_hmx`），完整技术文档见 **[docs/CDSP_HMX_TECHNICAL_REPORT.md](docs/CDSP_HMX_TECHNICAL_REPORT.md)** 与研究档案 **[docs/STEAM_FRAME_NPU_HMX_RESEARCH.md](docs/STEAM_FRAME_NPU_HMX_RESEARCH.md)**。
 
-1. Download the latest **UmeFrame** release for your PC from the [Releases](https://github.com/Minty245/UmeFrame/releases) page and unpack it.
-2. Run the installer: **Windows**: double-click `install.bat`. **Linux**: run `./install.sh` in a terminal.
-3. Answer its questions (what to install, the Frame's address, which models, the camera tap). Then it builds the
-   models, installs everything on the Frame and on this PC, and restarts SteamVR on the Frame.
-4. If SteamVR is open on your PC, restart it. The hands arrive on UDP port 27870, so your firewall has to let them
-   in. **Windows**: if it asks whether SteamVR may use the network, allow it. **Linux**: if you use a firewall,
-   open the port: `sudo ufw allow 27870/udp`, or with firewalld
-   `sudo firewall-cmd --permanent --add-port=27870/udp && sudo firewall-cmd --reload`. The installer reminds you
-   if it sees one.
+### 方案亮点
 
-The download's `README.txt` has every option, including installing without questions, PC only or Frame only.
-To update, run the newer installer the same way: it reuses the models it built before. To remove it: run
-`uninstall.bat` (Linux: `./uninstall.sh`). It asks whether to remove it from the Frame, this PC or both, and whether
-to keep your settings files for a later reinstall.
+- **零侵入、版本安全**：通过 [tools/cdsp_hmx_setup.sh](tools/cdsp_hmx_setup.sh) 校验原版 `/opt/steamvr/drivers/cv/bin/linuxarm64/cdsp_sm8650.mbn` 的 SHA256，仅对缓存副本做 4 字节跳板补丁并向 `0x87020000` 全零空洞写入 38 KB Hexagon v75 内核（[src/cdsp/hmx_kernel.c](src/cdsp/hmx_kernel.c)），通过 systemd drop-in 加载。**不改动 `/opt/steamvr`、不改内核/DTB、无需重启**；系统升级若哈希不匹配则拒绝打补丁并可平滑回退 CPU。
+- **裸机点亮满血 979.2 MHz HMX**：首次调用时幂等加载 76 字 `RSC[0]` 微码释放头开关、锁定 `MXU_PLL` 至 979.2 MHz TURBO 并切换 `MXU_RCG` 与 `SSR_XE2`，实测裸机 HMX FP16 算力达 **11.73 TFLOPS**（5.56 ns / 32×32 tile）。
+- **与 Valve 眼追（Gazenet）及手柄追踪（K2v3）完全共存**：
+  - 权重常驻 32 MB DMA-BUF 空闲区（Slot 0 `3 MB` 放 `det_v81`，Slot 1 `8.5 MB` 放 `fwdpe`/`umetrack`，控制块位于 `+0x1fff000`，避开 `cdspSharedData`）；
+  - VTCM 工作区锁定于低端 4 MB（`0x31000000..0x31400000`），与并发运行的眼动追踪 `Gazenet`（`0x31700000..0x31776600`）物理隔离，并与 `K2v3` 复用原子功能锁 `sh[2]` 互斥；
+  - HVX 上下文固定借用休眠线程 `htid 0` 的 `SSR.XA = 0`，彻底隔离并发眼追 `htid 3` 所持有的 `SSR.XA = 3`。
+- **针对 CDSP 屋顶带宽深度优化（提速 27× – 33×）**：采用原生 HMX 2-pixel 交织 VTCM 排布（零 `vshuff`/`vdeal`）、3-tap 合并对齐 im2col、896 KB 动态 `WH/AH` 池（保证所有层权重仅读 **1.0×** DDR）、第 0 层 L1D 直读 + `vlalign` 寄存器组装及 128B HVX 对齐输出直传。
 
-### Installing or updating from the Frame itself (no PC)
+### CPU vs NPU 性能与精度对比（Steam Frame 真机实测）
 
-In a terminal on the Frame (Desktop Mode's Konsole, or SSH from any computer), this downloads the latest release's
-Frame part and installs it:
+#### 1. 独立主干基准测试（`fht_hmx_bench`，20 轮均值）
+
+| 模型主干 | 输入 → 输出 | NPU (`cdsp_hmx` FP16) 精度 vs FP32 | CPU (`ncnn_int8`) 精度 vs FP32 | NPU 延迟（0% CPU 卷积） | 3T A720 CPU 延迟 |
+|---|---|---|---:|---:|---:|
+| `det_v81_backbone`（单摄） | `1×128×160 → 1×256×16×20` | `cos_sim=0.999985`, `max_abs=0.00267` | — | **5.96 ms** | — |
+| `det_v81_backbone`（双摄） | `2×128×160 → 2×256×16×20` | **`cos_sim=0.999999`**, `max_abs=0.00051` | `cos_sim=0.622763`, `max_abs=0.33644` | **9.26 ms** | 7.56 ms |
+| `fwdpe_backbone`（单手双摄） | `2×96×96 → 2×60×4×4` | **`cos_sim=1.000000`**, `max_abs=0.00059` | — | **11.17 ms** | — |
+| `fwdpe_backbone`（双手双摄） | `4×96×96 → 4×60×4×4` | **`cos_sim=1.000000`**, `max_abs=0.00053` | `cos_sim=0.999747`, `max_abs=0.01352` | **15.15 ms**（~66 Hz） | 6.98 ms |
+| `umetrack_backbone`（单手双摄） | `2×96×96 → 2×72×6×6` | **`cos_sim=1.000000`**, `max_abs=0.00157` | — | **10.85 ms** | — |
+| `umetrack_backbone`（双手双摄） | `4×96×96 → 4×72×6×6` | **`cos_sim=1.000000`**, `max_abs=0.00080` | `cos_sim=0.998099`, `max_abs=0.15808` | **14.85 ms**（~67 Hz） | 8.19 ms |
+
+#### 2. 实机 `fht-trackerd` 端到端系统对比（SteamVR + 眼追并发运行）
+
+| 指标 | ARM CPU 基线（`ncnn_int8`, 3×A720） | Steam Frame NPU（`cdsp_hmx`, HMX FP16） | 提升效果 |
+|---|---|---|---|
+| **`DET_V81` 全流程手部搜索** | `21.4 – 23.7 ms` | **`16.2 – 17.6 ms`** | **提速 ~25%**，且彻底消除 INT8 检测精度退化 |
+| **实时追踪帧耗时** | 单手 `6.0–8.6 ms` / 双手 `~15.3 ms` | 单手含并发搜索 **`11.5–13.9 ms`** / 双手主干 **`~15.1 ms`** | 稳居 60 Hz（16.6 ms）帧预算内，体感流畅 |
+| **`fht-trackerd` CPU 占用** | **~48% 单核大核** | **待机搜索 `9–11%` / 活跃追踪 `13–26%` 单核** | **卸载 60–78% 大核 CPU**，降低游戏抢核抖动 |
+| **数值精度（vs FP32）** | INT8 量化（`det_v81` 退化明显） | **纯 FP16 近似无损（`cos_sim >= 0.999985`）** | 无需针对个人手型重做 INT8 校准 |
+| **Valve 眼动追踪（Gazenet）并发** | 正常 | **正常（长时间并发零冲突，CPU ~2.2%）** | 完整共存 |
+
+> **说明**：独立跑 `fwdpe` 4-crop 微基准时 NPU（15.15 ms）受限于 Valve 固件配置 `L2CFG=0` 与 `qnm_nsp` 互连 1.21 GB/s DDR 带宽（单次读 7.49 MB FP16 权重即存在 6.2 ms 物理下限），但已满足 60 Hz 双手实时追踪，且在端到端 `DET_V81` 搜索耗时与大核 CPU 卸载上全面优于 CPU 方案。
+
+### 启用与回退 NPU 加速
+
+在 Steam Frame 上完成构建后执行：
+
+```bash
+# 1. 编译 Hexagon v75 HMX 内核并启用 SHA256 校验 drop-in（零修改 /opt/steamvr）
+sudo bash tools/cdsp_hmx_setup.sh enable
+
+# 2. 在 ~/.config/frame-hand-tracking/handtracking.conf 中启用 NPU 主干：
+#    umetrack_backbone = cdsp_hmx
+
+# 3. 重启手追服务
+systemctl --user restart fht-trackerd
+
+# 可选：运行精度与延迟对比基准
+./build/fht_hmx_bench ~/.local/share/frame-hand-tracking/models/umetrack 20
+
+# 如需随时回退原版 CPU 模式：
+sudo bash tools/cdsp_hmx_setup.sh disable
+# 并将 handtracking.conf 中的 umetrack_backbone 改回 ncnn_int8 后重启 fht-trackerd
+```
+
+---
+
+## 环境要求
+
+- 一台已开启 SSH 且与 PC 处于同一局域网的 **Steam Frame**。
+- 一台运行 Windows 10/11（64 位）或 64 位 Linux 的 **PC**，装有 OpenSSH 客户端；若需在 PC 串流游戏中使用手追，PC 需至少运行过一次 SteamVR。
+- PC 端留出足够磁盘空间用于首次构建模型（安装器会自动获取独立 Python、CPU 版 PyTorch 及依赖包）。
+
+## 安装指南
+
+1. 从 [Releases](https://github.com/Minty245/UmeFrame/releases) 页面下载最新原版安装包并解压（如需体验本仓库 NPU 加速版本，请参考下方「从源码构建」）。
+2. 运行安装程序：**Windows** 双击 `install.bat`；**Linux** 在终端运行 `./install.sh`。
+3. 按提示完成配置（安装范围、Frame IP、模型选择、camera tap）。安装器会自动构建模型、部署至 Frame 与本机 PC，并重启 Frame 上的 SteamVR。
+4. 若 PC 端 SteamVR 正在运行，请重启它。手部数据通过 **UDP 27870** 端口传输，请确保防火墙放行：
+   - **Windows**：弹窗询问 SteamVR 网络权限时点击允许；
+   - **Linux**：`sudo ufw allow 27870/udp`，或 firewalld：`sudo firewall-cmd --permanent --add-port=27870/udp && sudo firewall-cmd --reload`。
+
+压缩包内 `README.txt` 列出了完整静默安装、仅装 PC 或仅装 Frame 等参数。更新只需再次运行新版安装器（会复用已构建模型）；卸载请运行 `uninstall.bat`（Linux：`./uninstall.sh`）。
+
+### 仅在 Frame 本机安装或更新（无需 PC）
+
+在 Frame 终端（桌面模式 Konsole 或任意设备 SSH）执行以下命令即可下载并安装 Frame 端组件：
 
 ```bash
 cd ~ && curl -fLO https://github.com/Minty245/UmeFrame/releases/latest/download/frame_install.sh \
@@ -106,113 +152,87 @@ cd ~ && curl -fLO https://github.com/Minty245/UmeFrame/releases/latest/download/
   && bash frame_install.sh install-prebuilt fht-frame.tar.gz; rm -f fht-frame.tar.gz
 ```
 
-Then restart SteamVR on the Frame (or add `--restart-steamvr` to the last line). It keeps your settings and the
-models you have, so it's the quick way to **update**.
+完成后重启 Frame 上的 SteamVR（或在最后一行追加 `--restart-steamvr`）。该方式会保留现有设置与模型，适合快速**更新**。
 
-**No PC at all?** The models can be built on the Frame itself, in a few minutes: measured on a Frame, downloads
-included, UmeTrack's took about 1.5 minutes and Meta's (with UmeTrack's) about 2.5. It needs about 1 GB of downloads the first
-time and ~1.3 GB of space for the build tools. (With a PC, the PC installer does the same and also sets up hands in
-PC games.) The installer offers it on a first install, or add an option to the last line:
+**完全没有 PC？** 也可以直接在 Frame 本机构建模型（含下载在内，UmeTrack 约 1.5 分钟，Meta 模型含 UmeTrack 约 2.5 分钟；首次需约 1 GB 下载与 ~1.3 GB 工具空间）。在最后一行追加以下参数即可：
 
-- `--build-models umetrack`: UmeTrack's models, from Meta's public release.
-- `--build-models meta --firmware <your firmware archive's base URL>`: Meta's Quest 3 models from firmware you
-  provide (UmeTrack's are built too, as the fallback). `--firmware-zip <zip>` (once per file) takes firmware zips
-  you already have instead.
+- `--build-models umetrack`：从 Meta 公开仓库构建 UmeTrack 模型。
+- `--build-models meta --firmware <你的固件归档基础 URL>`：基于用户自备固件构建 Meta Quest 3 模型（同时构建 UmeTrack 作为兜底）；本地已有压缩包可使用 `--firmware-zip <zip>`。
 
-Do it while you're not playing. Later updates keep the models, so it's a one-time step. It installs nothing on a PC, so hands in PC games over
-Steam Link still need the PC installer.
+请在非游玩时段执行，后续更新会复用已构建模型。若需在 Steam Link 串流的 PC 游戏中使用手追，仍需在 PC 端安装驱动。
 
-## Using it
+## 使用说明
 
-**Gestures**
+**常用手势**
 
-| Gesture | What it does |
+| 手势 | 功能 |
 |---|---|
-| Point, pinch thumb and index | Click with the laser |
-| Pinky pinch | Right click (dashboard) / menu (games) |
-| Open palm towards you, pinch and let go | Open or close the SteamVR dashboard |
-| Open palm towards you, pinch and keep holding | Recenter (like holding the Steam button: let go once the indicator is ready) |
-| Both open palms towards you, pinch both, hold still a moment | Toggle passthrough |
-| Thumb swipes (Meta's models) | Scroll |
+| 射线指向，拇指与食指捏合 | 点击 |
+| 小指捏合 | 右键（仪表板）/ 菜单键（游戏） |
+| 掌心朝向自己，捏合并松开 | 打开/关闭 SteamVR 仪表板 |
+| 掌心朝向自己，捏合并保持按住 | 重置视角（类似长按 Steam 键，指示圈满后松开） |
+| 双手掌心朝向自己，同时捏合并停顿片刻 | 开关透视（Passthrough） |
+| 拇指滑动（Meta 模型） | 滚动页面 |
 
-**Controllers**: just pick one up. That hand switches to the controller as soon as it moves in your hand, and back
-to your hand a second or two after you put it down and your hand is in view.
+**手柄切换**：直接拿起手柄移动即可瞬切至手柄；放下手柄且手部进入画面 1–2 秒后自动切回手部追踪。
 
-**Settings page**: open **UmeFrame** from your apps on the Frame, or from the SteamVR dashboard's window list.
-Tracking on/off, which models, the hand model and its colour, which hand opens the dashboard, the laser direction,
-and whether your hands or your controllers come first while streaming to a PC. Most changes apply straight away.
+**设置页面**：在 Frame 应用列表或 SteamVR 仪表板窗口列表中打开 **UmeFrame**，可实时调整追踪开关、模型选择、手模样式与颜色、仪表板触发手、射线方向及串流时的手/手柄优先级。
 
-**Fast hands** (settings page, Tracking): more camera frames for your hands, so they track smoother and quicker,
-for some extra battery. It switches live: head tracking keeps going.
+**Fast hands（高帧率手追）**（设置页面 → Tracking）：为手追分配更高摄像头帧率，追踪更顺滑跟手（略微增加耗电），支持热切换且不中断头部定位：
 
-| Fast hands | Hands | Controllers |
+| Fast hands 档位 | 手部追踪帧率 | 手柄追踪 |
 |---|---|---|
-| Off | 30 frames a second | Tracked as usual |
-| 60 Hz | 60 frames a second | Tracked |
-| 90 Hz | 90 frames a second | **Not tracked** (the cameras stop taking the controllers' frames) |
+| 关闭（Off） | 30 Hz | 正常追踪 |
+| 60 Hz | 60 Hz | 正常追踪 |
+| 90 Hz | 90 Hz | **不追踪**（摄像头停止采集手柄帧） |
 
-Streaming to a PC? 60 Hz gives the smoothest hands there.
+串流 PC 时推荐 **60 Hz**，兼顾顺滑度与手柄兼容性。
 
-How it works, so you know what it touches: the Frame's tracking service (Valve's XRService) can switch its cameras
-between modes and frame rates while it runs, but only from inside, through its own hidden dashboard. When you choose
-Fast hands, the camera tap (which already runs inside XRService) calls those same two functions, and also sets the
-camera mode XRService has configured, **in XRService's memory only**, so XRService doesn't switch it straight back.
-Nothing in Valve's files changes: when XRService restarts it starts from its own settings, and the camera tap applies
-your choice again a few seconds later. It only does this on the exact XRService version it was made for (checked
-before every switch); on any other version it does nothing and Fast hands falls back to editing XRService's settings
-file and restarting it (head tracking pauses ~15 s). Until you choose Fast hands, none of this runs.
+> **工作原理透明说明**：Frame 的追踪服务（Valve XRService）内部支持运行时切换摄像头模式与帧率。选择 Fast hands 时，运行于 XRService 进程内的 camera tap 会调用这两个内部函数，并**仅在 XRService 内存中**同步修改已配置模式，**不改动任何 Valve 磁盘文件**。每次切换前都会严格校验 XRService 版本；遇到未知版本时自动回退为修改配置文件并重启 XRService（头显定位会暂停约 15 秒）。未启用 Fast hands 时不执行任何相关逻辑。
 
-**Settings files**, for everything else (each setting is explained in the file):
-- On the Frame: `~/.config/frame-hand-tracking/handtracking.conf` (tracking) and `~/.config/frame-hand-tracking/driver.txt` (SteamVR driver, hand model).
-- On the PC: `%LOCALAPPDATA%\FrameHandTracking\driver.txt` (Linux: `~/.config/frame-hand-tracking/driver.txt`).
+**配置文件路径**（各项参数均有详细注释）：
+- Frame 端：`~/.config/frame-hand-tracking/handtracking.conf`（追踪与 NPU/CPU 后端配置）与 `~/.config/frame-hand-tracking/driver.txt`（SteamVR 驱动与手模配置）。
+- PC 端：`%LOCALAPPDATA%\FrameHandTracking\driver.txt`（Linux：`~/.config/frame-hand-tracking/driver.txt`）。
 
-**Your own hand model**: [docs/HAND_MODELS.md](docs/HAND_MODELS.md).
+**自定义手部模型**：参见 [docs/HAND_MODELS.md](docs/HAND_MODELS.md)。
 
-## Troubleshooting
+## 故障排查
 
-| Problem | Try |
+| 现象 | 排查建议 |
 |---|---|
-| No hands on the Frame | Open the settings page: is tracking on? Check the tracker's log: `journalctl --user -u fht-trackerd -f` on the Frame. |
-| No hands in PC games | Look in SteamVR's `vrserver.txt` on the PC for lines starting `[fht]`. `[fht] listening on UDP` means the driver loaded; if hands never arrive, check your firewall allows SteamVR on UDP 27870. |
-| Babble Frame Runtime loses the PC after a few minutes of streaming | Update Babble Frame Runtime and SteamVR: both have fixed it. |
-| A controller doesn't reach the PC while streaming | Steam Link only shares controllers that are on when streaming starts: turn them on first. Or set **While streaming to a PC** to **Controllers** on the settings page: controllers can then join any time, but the Frame's own windows need a controller while streaming. |
-| Hands drop out | Light helps: very dark or very bright rooms make tracking harder. Keep your hands in front of you, not low at your sides. |
+| Frame 本机看不到手 | 打开设置页面确认追踪已开启；查看实时日志：`journalctl --user -u fht-trackerd -f`。 |
+| PC 串流游戏中看不到手 | 检查 PC 端 SteamVR 日志 `vrserver.txt` 中是否有 `[fht] listening on UDP`；确认防火墙已放行 UDP 27870。 |
+| 启用 `cdsp_hmx` 后未走 NPU 或回退 | 检查 `bash tools/cdsp_hmx_setup.sh status` 确认 `dsp_service` 与 drop-in 处于 active 状态，且模型目录下存在 FP32 `.ncnn.param/.bin` 文件。 |
+| Babble Frame Runtime 串流几分钟后断连 PC | 更新 Babble Frame Runtime 与 SteamVR 至最新版（两端均已修复）。 |
+| 串流时手柄无法传到 PC | Steam Link 默认仅共享开始串流时已开启的手柄，可提前开机，或在设置页面将 **While streaming to a PC** 设为 **Controllers**。 |
+| 手部容易丢失 | 注意环境光照（过暗或过亮都会影响追踪），尽量将双手保持在视野前方而非身体两侧过低位置。 |
 
-When reporting a problem, please attach the tracker log (`journalctl --user -u fht-trackerd --since "20 min ago" --no-pager > ~/fht_trackerd.txt`)
-and `vrserver.txt` from the Frame and the PC (`C:\Program Files (x86)\Steam\logs\vrserver.txt` on Windows).
+反馈问题时请附上追踪日志（`journalctl --user -u fht-trackerd --since "20 min ago" --no-pager > ~/fht_trackerd.txt`）以及 Frame 与 PC 端的 `vrserver.txt`（Windows 路径：`C:\Program Files (x86)\Steam\logs\vrserver.txt`）。
 
-## Building from source
+## 从源码构建
 
-The release workflow (`.github/workflows/release.yml`) builds everything: the Frame's programs on an ARM64 Linux
-runner, the PC driver for Windows and Linux. To build and install onto a Frame from a checkout instead, see
-`installer/install_frame.ps1` and [docs/STEAMVR_DRIVER.md](docs/STEAMVR_DRIVER.md). The C++ code builds with CMake;
-`fht_tests` runs the unit tests.
+GitHub Actions 发布流程（`.github/workflows/release.yml`）覆盖全部目标平台（ARM64 Linux Frame 端与 Windows / Linux PC 端驱动）。本地构建并部署至 Frame 请参考 `installer/install_frame.ps1` 与 [docs/STEAMVR_DRIVER.md](docs/STEAMVR_DRIVER.md)。C++ 工程使用 CMake 构建，`fht_tests` 与 `fht_model_tests` 用于运行单元测试；在 Frame 上编译并启用 NPU 内核只需执行 `sudo bash tools/cdsp_hmx_setup.sh enable`（使用 Frame 原生预装的 `clang 21` + `ld.lld`）。
 
-## Credits and licences
+## 致谢与开源协议
 
-UmeFrame is made by **Minty** and **Lumince**, and released under the [MIT licence](LICENSE).
+UmeFrame 原项目由 **Minty** 与 **Lumince** 创作，基于 [MIT 协议](LICENSE) 发布。  
+本 Fork 的 Steam Frame Hexagon v75 CDSP HMX NPU 裸机后端移植与优化基于以下开源社区研究成果：
+- **HMX 指令集与 Hexagon 参考**：`CUB3D/ghidra-hexagon-sleigh`、`n-o-o-n/idp_hexagon`、`haozixu/htp-ops-lib`、`taowen/hexagon-tutorial`、`omnimind-ai/OmniOp-NPU`。
 
-It stands on other people's work:
-- **Meta**: [UmeTrack](https://github.com/facebookresearch/UmeTrack) (CC BY-NC 4.0, built on your PC, not shipped), and
-  the Quest 3 hand tracking models (built on your PC from your own firmware, not shipped).
-- **Google**: [MediaPipe Hands](https://github.com/google-ai-edge/mediapipe) models (Apache-2.0).
-- **Ultraleap**: the GenericHand model (Apache-2.0).
-- **Valve**: the glove model from the SteamVR Unity Plugin (BSD-3-Clause) and the OpenVR SDK headers (BSD-3-Clause).
-- [ONNX Runtime](https://github.com/microsoft/onnxruntime) (MIT), [ncnn](https://github.com/Tencent/ncnn) (BSD-3-Clause),
-  [RmlUi](https://github.com/mikke89/RmlUi) (MIT),
-  [stb](https://github.com/nothings/stb) (MIT / public domain), the Inter and JetBrains Mono fonts (OFL),
-  [uv](https://github.com/astral-sh/uv) (MIT / Apache-2.0).
+原项目依赖与致谢：
+- **Meta**：[UmeTrack](https://github.com/facebookresearch/UmeTrack)（CC BY-NC 4.0，本地构建、不随仓库分发）及 Quest 3 手部追踪模型（由用户自备固件本地构建、不随仓库分发）。
+- **Google**：[MediaPipe Hands](https://github.com/google-ai-edge/mediapipe) 模型（Apache-2.0）。
+- **Ultraleap**：GenericHand 手部模型（Apache-2.0）。
+- **Valve**：SteamVR Unity Plugin 手套模型（BSD-3-Clause）与 OpenVR SDK 头文件（BSD-3-Clause）。
+- 开源组件：[ONNX Runtime](https://github.com/microsoft/onnxruntime)（MIT）、[ncnn](https://github.com/Tencent/ncnn)（BSD-3-Clause）、[RmlUi](https://github.com/mikke89/RmlUi)（MIT）、[stb](https://github.com/nothings/stb)（MIT / Public Domain）、Inter & JetBrains Mono 字体（OFL）、[uv](https://github.com/astral-sh/uv)（MIT / Apache-2.0）。
 
-Each folder in `third_party/` has its source and licence. What may and may not go in this repo: [docs/LEGAL.md](docs/LEGAL.md).
-UmeFrame isn't affiliated with or endorsed by Valve or Meta.
+各第三方组件来源与协议见 `third_party/` 目录，仓库合规边界说明见 [docs/LEGAL.md](docs/LEGAL.md)。UmeFrame 与 Valve 或 Meta 均无官方关联或背书。
 
-## AI disclosure
+## AI 协作说明
 
-UmeFrame was built with substantial help from AI. Minty and Lumince led it: they decided what it should do and how it
-should feel, did the research, tested it on real headsets with a group of testers, and made the calls. Claude
-(Anthropic's AI assistant) wrote much of the code and documentation under their direction, and helped read logs and
-track down bugs.
+UmeFrame 原项目在开发过程中深度借助了 AI 协助：Minty 与 Lumince 负责产品设计、交互体验把控、研究调研、真机测试与工程决策，由 Claude（Anthropic）在其指导下编写大量代码、文档并协助定位问题。本 Fork 的 SM8650 Hexagon v75 裸机 HMX 逆向验证、内核移植与性能优化同样通过人机协同在 Steam Frame 真机上实测完成。
 
-## To do
+## 待办事项
 
-- [ ] Demo video showing it all off
+- [ ] 录制实机演示视频
+- [ ] CDSP 3 线程（`htid 0/1/2`）并行 HVX im2col 进一步压缩延迟
