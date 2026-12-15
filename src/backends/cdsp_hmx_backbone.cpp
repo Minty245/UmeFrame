@@ -13,7 +13,9 @@
 #include <vector>
 
 #if defined(__linux__) && defined(__aarch64__)
+#include <arm_neon.h>
 #include <errno.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -169,11 +171,18 @@ public:
             return false;
         }
 
-        // Wait for completion (sh[0] == 3)
+        // Wait for completion (sh[0] == 3) via poll() on @dsp_service IPCC notifications
+        // (avoids 100-150 us usleep timer-slack overhead while burning 0% CPU!).
         bool done = false;
-        for (int tries = 0; tries < 40000; ++tries) {  // up to 2 s
+        struct pollfd pfd{sock_fd_, POLLIN, 0};
+        for (int tries = 0; tries < 2000; ++tries) {  // up to 2 s
             if (sh[0] == 3) { done = true; break; }
-            usleep(50);
+            int pr = poll(&pfd, 1, 1);
+            if (pr > 0) {
+                char drain[256];
+                while (recv(sock_fd_, drain, sizeof(drain), MSG_DONTWAIT) > 0) {}
+            }
+            if (sh[0] == 3) { done = true; break; }
         }
 
         resp.magic      = ctrl->magic;
@@ -184,11 +193,10 @@ public:
         resp.pll_mode   = ctrl->pll_mode;
         for (int i = 0; i < 5; ++i) resp.reserved[i] = ctrl->reserved[i];
 
-        // Release CDSP back to idle
+        // Release CDSP back to idle asynchronously: Valve's CDSP polls sh[1]==0 and resets
+        // sh[0]=1, sh[2]=1 in the background while ARM64 unpacks output & runs the ONNX head!
         sh[1] = 0;
         __asm__ volatile("dsb sy" ::: "memory");
-        send(sock_fd_, notif, 20, MSG_NOSIGNAL);
-        for (int tries = 0; tries < 10000 && sh[0] != 1; ++tries) usleep(50);
         {
             char drain[256];
             while (recv(sock_fd_, drain, sizeof(drain), MSG_DONTWAIT) > 0) {}
@@ -480,7 +488,7 @@ struct CdspHmxBackbone::Impl {
             for (const auto& inp : layers[i].ins) last_use[inp] = i;
         }
 
-        struct BlobInfo { uint32_t buf, h, w, c; };
+        struct BlobInfo { uint32_t buf, h, w, c, nonneg; };
         std::unordered_map<std::string, BlobInfo> blobs;
         int buf_ref[3] = {0, 0, 0};
 
@@ -503,7 +511,7 @@ struct CdspHmxBackbone::Impl {
         for (int i = 0; i < static_cast<int>(layers.size()); ++i) {
             const auto& L = layers[i];
             if (L.type == "Input") {
-                blobs[L.outs[0]] = {0, static_cast<uint32_t>(in_h), static_cast<uint32_t>(in_w), 1};
+                blobs[L.outs[0]] = {0, static_cast<uint32_t>(in_h), static_cast<uint32_t>(in_w), 1, 0};
                 buf_ref[0]++;
                 continue;
             }
@@ -559,7 +567,7 @@ struct CdspHmxBackbone::Impl {
                     return false;
                 }
                 buf_ref[ob]++;
-                blobs[L.outs[0]] = {static_cast<uint32_t>(ob), oh, ow, cout};
+                blobs[L.outs[0]] = {static_cast<uint32_t>(ob), oh, ow, cout, relu};
 
                 // Pack FP16 weights & bias into CDSP DMA-BUF
                 uint32_t Kt = (inb.c * k * k + 31u) >> 5;
@@ -607,7 +615,7 @@ struct CdspHmxBackbone::Impl {
                 int ob = alloc_buf(out_bytes, static_cast<int>(inb.buf), -1);
                 if (ob < 0) { error = "VTCM alloc failed at Pooling"; return false; }
                 buf_ref[ob]++;
-                blobs[L.outs[0]] = {static_cast<uint32_t>(ob), oh, ow, inb.c};
+                blobs[L.outs[0]] = {static_cast<uint32_t>(ob), oh, ow, inb.c, inb.nonneg};
 
                 CdspHmxOp& op = desc.ops[desc.num_ops++];
                 op.type    = CDSP_OP_MAXPOOL2X2;
@@ -619,6 +627,7 @@ struct CdspHmxBackbone::Impl {
                 op.out_h   = oh;
                 op.out_w   = ow;
                 op.out_c   = inb.c;
+                op.relu    = inb.nonneg;  // 1 = non-negative FP16 input -> fast integer vmax!
                 continue;
             }
             if (L.type == "BinaryOp") {
@@ -641,7 +650,7 @@ struct CdspHmxBackbone::Impl {
                 int ob = alloc_buf(out_bytes, -1, -1);
                 if (ob < 0) { error = "VTCM alloc failed at Add"; return false; }
                 buf_ref[ob]++;
-                blobs[out_name] = {static_cast<uint32_t>(ob), a.h, a.w, a.c};
+                blobs[out_name] = {static_cast<uint32_t>(ob), a.h, a.w, a.c, fuse_relu};
 
                 CdspHmxOp& op = desc.ops[desc.num_ops++];
                 op.type    = CDSP_OP_ADD_RELU;
@@ -764,10 +773,17 @@ bool CdspHmxBackbone::run(const float* crops, int n, int h, int w, Tensor& featu
         uint16_t* in_ddr  = reinterpret_cast<uint16_t*>(dev.cached() + CDSP_IO_OFF);
         uint16_t* out_ddr = reinterpret_cast<uint16_t*>(dev.cached() + CDSP_IO_OFF + in_aligned);
 
+        // ARM64 NEON hardware FP32 -> FP16 input conversion
         for (size_t j = 0; j < m; ++j) {
             const float* src = crops + static_cast<size_t>(todo[j]) * px;
             uint16_t* dst = in_ddr + j * px;
-            for (size_t i = 0; i < px; ++i) dst[i] = f32_to_f16(src[i]);
+            size_t i = 0;
+            for (; i + 7 < px; i += 8) {
+                float16x4_t h0 = vcvt_f16_f32(vld1q_f32(src + i));
+                float16x4_t h1 = vcvt_f16_f32(vld1q_f32(src + i + 4));
+                vst1q_u16(dst + i, vreinterpretq_u16_f16(vcombine_f16(h0, h1)));
+            }
+            for (; i < px; ++i) dst[i] = f32_to_f16(src[i]);
         }
         dcache_clean_arm64(in_ddr, in_bytes);
 
@@ -779,22 +795,52 @@ bool CdspHmxBackbone::run(const float* crops, int n, int h, int w, Tensor& featu
         req.out_ddr_va  = CDSP_DDR_BASE + CDSP_IO_OFF + static_cast<uint32_t>(in_aligned);
         req.reserved[0] = impl_->uploaded_gen;
         if (!dev.call_locked(req, resp, error)) return false;
+        static const bool prof_en = (std::getenv("FHT_HMX_PROFILE") != nullptr);
+        if (prof_en) {
+            std::fprintf(stderr, "  [prof slot=%u n=%zu] cdsp=%u us (pf_wait=%u pack=%u hmx_store=%u op01=%u out_wr=%u)\n",
+                         impl_->model_slot, m, resp.elapsed_us,
+                         resp.reserved[0], resp.reserved[1], resp.reserved[2], resp.reserved[3], resp.reserved[4]);
+        }
 
         dcache_inv_arm64(out_ddr, out_bytes_raw);
-        // Unpack native HMX 2-pixel interleaved [m][Nc][hw_pad/2][64 u16] -> NCHW FP32
+        // Fast NEON unpack of native HMX 2-pixel interleaved [m][Nc][hw_pad/2][64 u16] -> NCHW FP32
+        // Reads each 128B vector sequentially in L1 cache and converts 4 channels x 2 pixels via vld2 + vcvt!
         out_f32.resize(m * out_per);
         for (size_t j = 0; j < m; ++j) {
             const uint16_t* crop_raw = out_ddr + j * raw_crop_u16;
             float* crop_dst = out_f32.data() + j * out_per;
-            for (int c = 0; c < oc; ++c) {
-                const size_t cg = static_cast<size_t>(c >> 5);
-                const size_t cl = static_cast<size_t>(c & 31);
+            for (size_t cg = 0; cg < out_nc; ++cg) {
                 const uint16_t* cg_base = crop_raw + cg * hw_pad * 32u;
-                float* plane = crop_dst + static_cast<size_t>(c) * hw;
+                const size_t c_base = cg * 32u;
+                const size_t c_lim = std::min<size_t>(32u, static_cast<size_t>(oc) - c_base);
                 for (size_t p = 0; p < hw; p += 2) {
                     const uint16_t* vec = cg_base + (p >> 1) * 64u;
-                    plane[p] = f16_to_f32(vec[2u * cl]);
-                    if (p + 1 < hw) plane[p + 1] = f16_to_f32(vec[2u * cl + 1u]);
+                    const bool has_odd = (p + 1 < hw);
+                    size_t cl = 0;
+                    for (; cl + 3 < c_lim; cl += 4) {
+                        uint16x4x2_t eo = vld2_u16(vec + 2u * cl);
+                        float32x4_t fe = vcvt_f32_f16(vreinterpret_f16_u16(eo.val[0]));
+                        float32x4_t fo = vcvt_f32_f16(vreinterpret_f16_u16(eo.val[1]));
+                        float* p0 = crop_dst + (c_base + cl + 0u) * hw + p;
+                        float* p1 = crop_dst + (c_base + cl + 1u) * hw + p;
+                        float* p2 = crop_dst + (c_base + cl + 2u) * hw + p;
+                        float* p3 = crop_dst + (c_base + cl + 3u) * hw + p;
+                        p0[0] = vgetq_lane_f32(fe, 0);
+                        p1[0] = vgetq_lane_f32(fe, 1);
+                        p2[0] = vgetq_lane_f32(fe, 2);
+                        p3[0] = vgetq_lane_f32(fe, 3);
+                        if (has_odd) {
+                            p0[1] = vgetq_lane_f32(fo, 0);
+                            p1[1] = vgetq_lane_f32(fo, 1);
+                            p2[1] = vgetq_lane_f32(fo, 2);
+                            p3[1] = vgetq_lane_f32(fo, 3);
+                        }
+                    }
+                    for (; cl < c_lim; ++cl) {
+                        float* plane = crop_dst + (c_base + cl) * hw;
+                        plane[p] = f16_to_f32(vec[2u * cl]);
+                        if (has_odd) plane[p + 1] = f16_to_f32(vec[2u * cl + 1u]);
+                    }
                 }
             }
         }

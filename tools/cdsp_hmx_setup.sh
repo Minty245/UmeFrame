@@ -55,7 +55,7 @@ case "$cmd" in
     trap 'rm -rf "$WORK"' EXIT
 
     echo "[cdsp_hmx] Compiling Hexagon v75 HMX kernel..."
-    clang --target=hexagon -mv75 -mhvx -mhvx-length=128b -O3 \
+    clang --target=hexagon -mv75 -mhvx -mhvx-length=128b -O3 -fno-unroll-loops \
       -ffreestanding -fno-builtin -fno-stack-protector -Wall -Wextra \
       -I "$REPO_DIR/src/cdsp" \
       -c "$REPO_DIR/src/cdsp/hmx_kernel.c" -o "$WORK/hmx_kernel.o"
@@ -65,9 +65,10 @@ case "$cmd" in
       -o "$WORK/hmx_kernel.bin" "$WORK/hmx_kernel.o"
 
     KERNEL_SZ="$(stat -c%s "$WORK/hmx_kernel.bin")"
-    echo "[cdsp_hmx] Compiled hmx_kernel.bin ($KERNEL_SZ bytes; limit 327680 bytes)"
-    if [ "$KERNEL_SZ" -gt 327680 ]; then
-      echo "[cdsp_hmx] ERROR: hmx_kernel.bin exceeds 320 KB gap!"
+    # Keep strictly below htid 0 stack top (0x8702c200; 44 KB leaves 4.5 KB stack headroom)
+    echo "[cdsp_hmx] Compiled hmx_kernel.bin ($KERNEL_SZ bytes; limit 45056 bytes)"
+    if [ "$KERNEL_SZ" -gt 45056 ]; then
+      echo "[cdsp_hmx] ERROR: hmx_kernel.bin exceeds 44 KB safe zone below htid 0 stack!"
       exit 1
     fi
 

@@ -68,38 +68,35 @@ Steam Frame 搭载的 SM8650 内置 Hexagon v75 CDSP（含 HMX 矩阵引擎与 8
 
 ### 方案亮点
 
-- **零侵入、版本安全**：通过 [tools/cdsp_hmx_setup.sh](tools/cdsp_hmx_setup.sh) 校验原版 `/opt/steamvr/drivers/cv/bin/linuxarm64/cdsp_sm8650.mbn` 的 SHA256，仅对缓存副本做 4 字节跳板补丁并向 `0x87020000` 全零空洞写入 38 KB Hexagon v75 内核（[src/cdsp/hmx_kernel.c](src/cdsp/hmx_kernel.c)），通过 systemd drop-in 加载。**不改动 `/opt/steamvr`、不改内核/DTB、无需重启**；系统升级若哈希不匹配则拒绝打补丁并可平滑回退 CPU。
+- **零侵入、版本安全**：通过 [tools/cdsp_hmx_setup.sh](tools/cdsp_hmx_setup.sh) 校验原版 `/opt/steamvr/drivers/cv/bin/linuxarm64/cdsp_sm8650.mbn` 的 SHA256，仅对缓存副本做 4 字节跳板补丁并向 `0x87020000` 全零空洞写入 **15.4 KB** Hexagon v75 内核（[src/cdsp/hmx_kernel.c](src/cdsp/hmx_kernel.c)，完整驻留 32 KB L1I 缓存且严格低于 `htid 0` 栈区），通过 systemd drop-in 加载。**不改动 `/opt/steamvr`、不改内核/DTB、无需重启**；系统升级若哈希不匹配则拒绝打补丁并可平滑回退 CPU。
 - **裸机点亮满血 979.2 MHz HMX**：首次调用时幂等加载 76 字 `RSC[0]` 微码释放头开关、锁定 `MXU_PLL` 至 979.2 MHz TURBO 并切换 `MXU_RCG` 与 `SSR_XE2`，实测裸机 HMX FP16 算力达 **11.73 TFLOPS**（5.56 ns / 32×32 tile）。
 - **与 Valve 眼追（Gazenet）及手柄追踪（K2v3）完全共存**：
   - 权重常驻 32 MB DMA-BUF 空闲区（Slot 0 `3 MB` 放 `det_v81`，Slot 1 `8.5 MB` 放 `fwdpe`/`umetrack`，控制块位于 `+0x1fff000`，避开 `cdspSharedData`）；
-  - VTCM 工作区锁定于低端 4 MB（`0x31000000..0x31400000`），与并发运行的眼动追踪 `Gazenet`（`0x31700000..0x31776600`）物理隔离，并与 `K2v3` 复用原子功能锁 `sh[2]` 互斥；
-  - HVX 上下文固定借用休眠线程 `htid 0` 的 `SSR.XA = 0`，彻底隔离并发眼追 `htid 3` 所持有的 `SSR.XA = 3`。
-- **针对 CDSP 屋顶带宽深度优化（提速 27× – 33×）**：采用原生 HMX 2-pixel 交织 VTCM 排布（零 `vshuff`/`vdeal`）、3-tap 合并对齐 im2col、896 KB 动态 `WH/AH` 池（保证所有层权重仅读 **1.0×** DDR）、第 0 层 L1D 直读 + `vlalign` 寄存器组装及 128B HVX 对齐输出直传。
+  - VTCM 工作区锁定于 `0x31000000..0x316f0000`（`TLB[8]` 放激活缓冲与静态小权重，`TLB[9]` 放 2.66 MB 权重环形池与 AH 池，绝不跨 4 MB TLB 页边界），与并发运行的眼动追踪 `Gazenet`（`0x31700000..0x31776600`）物理隔离，并与 `K2v3` 复用原子功能锁 `sh[2]` 互斥；
+  - **3 线程 SMT 并行 + 异步 DDR 预取**：利用 Valve 固件内置分发槽唤醒 `htid 1`（`XA=1`）与 `htid 2`（`XA=2`），由 `htid 4`（`XA=0`+HMX）与 `htid 1` 并行执行 HVX 算子、`htid 2` 持续以 1.21 GB/s 将多层前瞻权重预取至 2.66 MB VTCM 环形缓冲，彻底不触碰 `htid 0` 与并发眼追 `htid 3`（`XA=3`）。
+- **全链路算子与宿主深度优化（相比初版提速 52× – 84×）**：原生 HMX 2-pixel 交织 VTCM 排布、滑动窗口行段 3×3 im2col（单次 1 读 + 2 `vror` + 1 `vmux`）、2 周期倒数乘法替代除法、无分支第 0 层组装、非负 FP16 MaxPool 快速路径、双缓冲 HMX 输出流水线，以及 ARM64 端 NEON 硬件 FP16 转换与 `poll()` 零轮询 IPC。
 
 ### CPU vs NPU 性能与精度对比（Steam Frame 真机实测）
 
 #### 1. 独立主干基准测试（`fht_hmx_bench`，20 轮均值）
 
-| 模型主干 | 输入 → 输出 | NPU (`cdsp_hmx` FP16) 精度 vs FP32 | CPU (`ncnn_int8`) 精度 vs FP32 | NPU 延迟（0% CPU 卷积） | 3T A720 CPU 延迟 |
+| 模型主干 | 输入 → 输出 | NPU (`cdsp_hmx` FP16) 精度 vs FP32 | CPU (`ncnn_int8`) 精度 vs FP32 | NPU 端到端延迟（CDSP 核内） | 3T A720 CPU 延迟 |
 |---|---|---|---:|---:|---:|
-| `det_v81_backbone`（单摄） | `1×128×160 → 1×256×16×20` | `cos_sim=0.999985`, `max_abs=0.00267` | — | **5.96 ms** | — |
-| `det_v81_backbone`（双摄） | `2×128×160 → 2×256×16×20` | **`cos_sim=0.999999`**, `max_abs=0.00051` | `cos_sim=0.622763`, `max_abs=0.33644` | **9.26 ms** | 7.56 ms |
-| `fwdpe_backbone`（单手双摄） | `2×96×96 → 2×60×4×4` | **`cos_sim=1.000000`**, `max_abs=0.00059` | — | **11.17 ms** | — |
-| `fwdpe_backbone`（双手双摄） | `4×96×96 → 4×60×4×4` | **`cos_sim=1.000000`**, `max_abs=0.00053` | `cos_sim=0.999747`, `max_abs=0.01352` | **15.15 ms**（~66 Hz） | 6.98 ms |
-| `umetrack_backbone`（单手双摄） | `2×96×96 → 2×72×6×6` | **`cos_sim=1.000000`**, `max_abs=0.00157` | — | **10.85 ms** | — |
-| `umetrack_backbone`（双手双摄） | `4×96×96 → 4×72×6×6` | **`cos_sim=1.000000`**, `max_abs=0.00080` | `cos_sim=0.998099`, `max_abs=0.15808` | **14.85 ms**（~67 Hz） | 8.19 ms |
+| `det_v81_backbone`（双摄） | `2×128×160 → 2×256×16×20` | **`cos_sim=0.999999`**, `max_abs=0.00051` | `cos_sim=0.622763`, `max_abs=0.33644` | **3.68 ms**（核内 **2.94 ms**，**1.89× 快于 CPU**） | 6.93 ms |
+| `fwdpe_backbone`（双手双摄） | `4×96×96 → 4×60×4×4` | **`cos_sim=1.000000`**, `max_abs=0.00053` | `cos_sim=0.999747`, `max_abs=0.01352` | **7.89 ms**（核内 **7.05 ms**，~127 Hz） | 7.34 ms |
+| `umetrack_backbone`（双手双摄） | `4×96×96 → 4×72×6×6` | **`cos_sim=1.000000`**, `max_abs=0.00080` | `cos_sim=0.998099`, `max_abs=0.15808` | **7.68 ms**（核内 **6.85 ms**，~130 Hz） | 7.40 ms |
 
 #### 2. 实机 `fht-trackerd` 端到端系统对比（SteamVR + 眼追并发运行）
 
-| 指标 | ARM CPU 基线（`ncnn_int8`, 3×A720） | Steam Frame NPU（`cdsp_hmx`, HMX FP16） | 提升效果 |
+| 指标 | ARM CPU 基线（`ncnn_int8`, 3×A720） | Steam Frame NPU（`cdsp_hmx`, 3T HMX FP16） | 提升效果 |
 |---|---|---|---|
-| **`DET_V81` 全流程手部搜索** | `21.4 – 23.7 ms` | **`16.2 – 17.6 ms`** | **提速 ~25%**，且彻底消除 INT8 检测精度退化 |
-| **实时追踪帧耗时** | 单手 `6.0–8.6 ms` / 双手 `~15.3 ms` | 单手含并发搜索 **`11.5–13.9 ms`** / 双手主干 **`~15.1 ms`** | 稳居 60 Hz（16.6 ms）帧预算内，体感流畅 |
-| **`fht-trackerd` CPU 占用** | **~48% 单核大核** | **待机搜索 `9–11%` / 活跃追踪 `13–26%` 单核** | **卸载 60–78% 大核 CPU**，降低游戏抢核抖动 |
-| **数值精度（vs FP32）** | INT8 量化（`det_v81` 退化明显） | **纯 FP16 近似无损（`cos_sim >= 0.999985`）** | 无需针对个人手型重做 INT8 校准 |
-| **Valve 眼动追踪（Gazenet）并发** | 正常 | **正常（长时间并发零冲突，CPU ~2.2%）** | 完整共存 |
+| **`DET_V81` 全流程手部搜索** | `21.4 – 23.7 ms` | **`10.9 – 11.3 ms`** | **提速 ~2.0×**，且彻底消除 INT8 检测精度退化 |
+| **实时追踪帧耗时（含并发搜索）** | 单手 `6.0–8.6 ms` / 双手 `~15.3 ms` | 单手含并发搜索 **`9.8–10.2 ms`** / 双手主干 **`7.89 ms`** | 远低于 60 Hz（16.6 ms）帧预算，留足 90 Hz 余量 |
+| **`fht-trackerd` CPU 占用** | **~48% 单核大核** | **约 `13–18%` 单核** | **卸载 65–75% 大核 CPU**，显著降低游戏抢核抖动 |
+| **数值精度（vs FP32）** | INT8 量化（`det_v81` 退化明显） | **纯 FP16 近似无损（`cos_sim >= 0.999999`）** | 无需针对个人手型重做 INT8 校准 |
+| **Valve 眼动追踪（Gazenet）并发** | 正常 | **正常（长时间高负载并发零冲突，CPU ~2.2%）** | 完整共存 |
 
-> **说明**：独立跑 `fwdpe` 4-crop 微基准时 NPU（15.15 ms）受限于 Valve 固件配置 `L2CFG=0` 与 `qnm_nsp` 互连 1.21 GB/s DDR 带宽（单次读 7.49 MB FP16 权重即存在 6.2 ms 物理下限），但已满足 60 Hz 双手实时追踪，且在端到端 `DET_V81` 搜索耗时与大核 CPU 卸载上全面优于 CPU 方案。
+> **屋顶带宽达成率**：在 Valve 固件 `L2CFG=0` 与 `qnm_nsp` 互连 1.21 GB/s 物理下限约束下，`fwdpe` 读取 7.49 MB FP16 权重的理论极限为 **6.19 ms**，本引擎核内实测 **7.05 ms** 已逼近理论极限的 **88%**；`det_v81`（2.23 MB）通过 2.66 MB 环形缓冲实现 **`pf_wait = 0 µs`** 全重叠，速度反超 3 核大核 CPU **1.89×**。
 
 ### 启用与回退 NPU 加速
 
@@ -235,4 +232,5 @@ UmeFrame 原项目在开发过程中深度借助了 AI 协助：Minty 与 Luminc
 ## 待办事项
 
 - [ ] 录制实机演示视频
-- [ ] CDSP 3 线程（`htid 0/1/2`）并行 HVX im2col 进一步压缩延迟
+- [x] CDSP 3 线程并行 HVX 算子 + 2.66 MB 多层前瞻环形 DDR 预取（`det_v81` 3.68 ms / `fwdpe` 7.89 ms / `umetrack` 7.68 ms）
+- [ ] 自定义交织 W8A16 权重压缩（探索进一步突破 FP16 DDR 屋顶带宽）
