@@ -17,7 +17,6 @@
 #include <spawn.h>
 #include <string>
 #include <sys/wait.h>
-#include <thread>
 #include <unistd.h>
 #include <utility>
 #include <variant>
@@ -151,28 +150,51 @@ class DashboardSettings {
 public:
     explicit DashboardSettings(const fs::path& path)
         : driver_file_(path), tracker_file_(path.parent_path() / "handtracking.conf"),
-          directory_(path.parent_path()), home_(std::getenv("HOME") ? std::getenv("HOME") : ".") {}
-
-    void tick() {
-        refresh();
-        if (!initialized_) {
-            if (auto tab = read("selected_tab", 0)) selected_tab_ = std::clamp(std::get<int>(*tab), 0, 2);
-            initialized_ = true;
-            publish({});
-            return;
+          directory_(path.parent_path()), home_(std::getenv("HOME") ? std::getenv("HOME") : ".") {
+        // Capture the existing SteamVR values so a settings event can wake a
+        // cold worker without reading the files for another driver's writes.
+        for (const auto& [key, type] : desired_values()) {
+            if (auto value = read(key.c_str(), type)) published_.emplace(key, *value);
         }
+    }
 
+    void tick(bool opening, bool closing, bool settings_event_only) {
+        if (opening) next_status_ = {};
         Values observed, changes;
         bool reset = false;
-        for (const auto& [key, previous] : published_) {
+        auto observe = [&](const std::string& key, const Value& type) {
+            auto previous = published_.find(key);
             bool unset = false;
-            auto value = read(key.c_str(), previous, &unset);
+            auto value = read(key.c_str(), type, &unset);
             if (!value) {
-                if (unset && key == "selected_tab") reset = true;
-                continue;
+                if (unset && key == "selected_tab" && previous != published_.end()) reset = true;
+                return;
             }
             observed.emplace(key, *value);
-            if (*value != previous) changes.emplace(key, *value);
+            if (previous == published_.end() || *value != previous->second) changes.emplace(key, *value);
+        };
+        auto observe_settings = [&] {
+            if (initialized_) {
+                for (const auto& [key, type] : published_) observe(key, type);
+            } else {
+                for (const auto& [key, type] : desired_values()) observe(key, type);
+            }
+        };
+        // SteamVR's driver settings event does not identify a section. Ignore
+        // unrelated writes and the notifications from our own publications.
+        if (settings_event_only) {
+            observe_settings();
+            if (changes.empty() && !reset) return;
+            observed.clear();
+            changes.clear();
+            reset = false;
+        }
+        refresh();
+        observe_settings();
+        if (!initialized_) {
+            auto tab = observed.find("selected_tab");
+            if (tab != observed.end()) selected_tab_ = std::clamp(std::get<int>(tab->second), 0, 2);
+            initialized_ = true;
         }
         if (reset) {
             selected_tab_ = 0;
@@ -182,17 +204,27 @@ public:
             custom_color_ = false;
             missing_backend_.clear();
         } else {
-            accept(changes);
+            accept(changes, closing || settings_event_only);
         }
         publish(observed);
     }
 
 private:
-    void refresh() {
-        // A deleted file means its defaults apply, just as it would on startup.
+    static void reload_config(const fs::path& path, Config& config,
+                              std::optional<fs::file_time_type>& loaded) {
         std::error_code error;
-        if (!driver_.load(driver_file_) && !fs::exists(driver_file_, error) && !error) driver_ = Config{};
-        if (!tracker_.load(tracker_file_) && !fs::exists(tracker_file_, error) && !error) tracker_ = Config{};
+        auto modified = fs::last_write_time(path, error);
+        if (error == std::errc::no_such_file_or_directory) {
+            if (loaded) config = Config{};
+            loaded.reset();
+        } else if (!error && modified != loaded && config.load(path)) {
+            loaded = modified;
+        }
+    }
+
+    void refresh() {
+        reload_config(driver_file_, driver_, driver_modified_);
+        reload_config(tracker_file_, tracker_, tracker_modified_);
         bool camera_was_switching = camera_switching_;
         if (camera_was_switching || pending_.count("fast_hands"))
             camera_switching_ = camera_switch_pending();
@@ -336,11 +368,11 @@ private:
         pending_.clear();
     }
 
-    void accept(const Values& changes) {
+    void accept(const Values& changes, bool settle_blend) {
         auto now = std::chrono::steady_clock::now();
         std::string saved_blend = tracker_.get_string("aim_hand_blend", "");
         if (pending_blend_ && pending_blend_->base != saved_blend) pending_blend_.reset();
-        if (changes.empty() && (!pending_blend_ || now < pending_blend_->apply_at)) return;
+        if (changes.empty() && (!pending_blend_ || (!settle_blend && now < pending_blend_->apply_at))) return;
         settings::ConfFile driver(driver_file_), tracker(tracker_file_);
         driver.load();
         tracker.load();
@@ -378,7 +410,7 @@ private:
                 tracker.set("aim_hand_blend", std::to_string(value == kShouldersPreset ? kShouldersBlend : kHandsBlend));
             }
         }
-        if (pending_blend_ && now >= pending_blend_->apply_at) {
+        if (pending_blend_ && (settle_blend || now >= pending_blend_->apply_at)) {
             if (tracker.get("aim_hand_blend", "") == pending_blend_->base)
                 tracker.set("aim_hand_blend", std::to_string(pending_blend_->value));
             pending_blend_.reset();
@@ -460,7 +492,7 @@ private:
         custom_color_ = true;
     }
 
-    void publish(const Values& observed) {
+    Values desired_values() {
         auto model = lower(tracker_.get_string("umetrack_model", ""));
         auto chosen = backend();
         if (chosen == "auto")
@@ -515,6 +547,11 @@ private:
             {"laser_direction_preset", preset}, {"aim_hand_blend", slider},
         };
         for (size_t i = 0; i < channels_.size(); ++i) desired.emplace(kChannels[i], channels_[i]);
+        return desired;
+    }
+
+    void publish(const Values& observed) {
+        const auto desired = desired_values();
         for (const auto& [key, value] : desired) {
             auto current = observed.find(key);
             bool same = current != observed.end() ? current->second == value : read(key.c_str(), value) == value;
@@ -524,6 +561,7 @@ private:
 
     fs::path driver_file_, tracker_file_, directory_, home_, model_directory_;
     Config driver_, tracker_;
+    std::optional<fs::file_time_type> driver_modified_, tracker_modified_;
     Values published_;
     std::map<std::string, Pending> pending_;
     std::optional<PendingBlend> pending_blend_;
@@ -540,13 +578,40 @@ private:
 
 }  // namespace
 
-void run_steamvr_settings(const fs::path& driver_config, const std::atomic<bool>& stop) {
+void DashboardSettingsWorker::run(const fs::path& driver_config) {
     DashboardSettings settings(driver_config);
-    while (!stop) {
-        settings.tick();
-        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    std::unique_lock lock(mutex_);
+    auto pending = [this] { return stopping_ || visibility_changed_ || settings_changed_; };
+    while (!stopping_) {
+        if (visible_) wake_.wait_for(lock, std::chrono::milliseconds(250), pending);
+        else wake_.wait(lock, pending);
+        if (stopping_) break;
+
+        bool transition = std::exchange(visibility_changed_, false);
+        settings_changed_ = false;
+        bool visible = visible_;
+        lock.unlock();
+        settings.tick(transition && visible, transition && !visible, !transition && !visible);
+        lock.lock();
     }
+    visible_ = visibility_changed_ = settings_changed_ = stopping_ = false;
 }
 
+void DashboardSettingsWorker::update(bool visible, bool settings_changed) {
+    std::lock_guard lock(mutex_);
+    if (visible != visible_) {
+        visible_ = visible;
+        visibility_changed_ = true;
+    }
+    // While open the periodic tick already handles settings writes.
+    settings_changed_ |= settings_changed && !visible;
+    if (visibility_changed_ || settings_changed_) wake_.notify_one();
+}
+
+void DashboardSettingsWorker::stop() {
+    std::lock_guard lock(mutex_);
+    stopping_ = true;
+    wake_.notify_one();
+}
 
 }  // namespace fht

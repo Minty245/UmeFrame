@@ -1408,8 +1408,10 @@ public:
 
     void Cleanup() override {
 #ifndef _WIN32
-        stop_dashboard_settings_ = true;
-        if (dashboard_settings_.joinable()) dashboard_settings_.join();
+        if (dashboard_settings_.joinable()) {
+            dashboard_settings_worker_.stop();
+            dashboard_settings_.join();
+        }
         if (handview_pid_ > 0) kill(handview_pid_, SIGTERM);  // it also quits by itself when SteamVR does
 #endif
         running_ = false;
@@ -1424,6 +1426,7 @@ public:
     void LeaveStandby() override {}
 
     void RunFrame() override {
+        if (running_ || dashboard_settings_active()) poll_dashboard();
         if (!running_) return;
         auto now = std::chrono::steady_clock::now();
         if (last_run_ != std::chrono::steady_clock::time_point{})
@@ -1447,17 +1450,6 @@ public:
             }
             manage_handview(now);
         }
-        // The dashboard opening and closing (the laser's pose is used while it's open; see device_pose).
-        for (vr::VREvent_t ev; vr::VRServerDriverHost()->PollNextEvent(&ev, sizeof(ev));) {
-            if (ev.eventType == vr::VREvent_DashboardActivated || ev.eventType == vr::VREvent_DashboardDeactivated) {
-                bool open = ev.eventType == vr::VREvent_DashboardActivated;
-                log("dashboard %s", open ? "opened" : "closed");
-                ev_dash_ = open;
-                for (auto& h : hands_)
-                    if (h) h->set_dashboard(open);
-            }
-        }
-        poll_shown(now);
         wire::Packet pkt, ahead;
         std::deque<wire::Packet> backlog;
         bool fresh, have_ahead;
@@ -2127,12 +2119,48 @@ private:
     bool handview_missing_logged_ = false;
 
     Config cfg_;
+    bool dashboard_settings_active() const {
+#ifndef _WIN32
+        return dashboard_settings_.joinable();
+#else
+        return false;
+#endif
+    }
+
+    void poll_dashboard() {
+        bool settings_changed = false;
+        for (vr::VREvent_t ev; vr::VRServerDriverHost()->PollNextEvent(&ev, sizeof(ev));) {
+            if (ev.eventType == vr::VREvent_DashboardActivated || ev.eventType == vr::VREvent_DashboardDeactivated) {
+                bool open = ev.eventType == vr::VREvent_DashboardActivated;
+                log("dashboard %s", open ? "opened" : "closed");
+                dashboard_event_open_ = open;
+                for (auto& h : hands_)
+                    if (h) h->set_dashboard(open);
+            } else if (ev.eventType == vr::VREvent_AnyDriverSettingsChanged ||
+                       ev.eventType == vr::VREvent_OtherSectionSettingChanged) {
+                settings_changed = true;
+            }
+        }
+        poll_shown(std::chrono::steady_clock::now());
+#ifndef _WIN32
+        if (dashboard_settings_active()) {
+            // fht_handview queries IVROverlay::IsDashboardVisible using the OpenVR client API.
+            const bool visible = st_known_ ? st_dash_ : dashboard_event_open_;
+            if (visible != settings_dashboard_open_ || settings_changed) {
+                settings_dashboard_open_ = visible;
+                dashboard_settings_worker_.update(visible, settings_changed);
+            }
+        }
+#endif
+    }
+
     void start_dashboard_settings() {
 #ifndef _WIN32
         if (on_frame_) {
-            stop_dashboard_settings_ = false;
+            settings_dashboard_open_ = false;
+            dashboard_event_open_ = false;
             dashboard_settings_ = std::thread([this] {
-                run_steamvr_settings(settings_path(), stop_dashboard_settings_);
+                dashboard_settings_worker_.run(settings_path());
             });
             return;
         }
@@ -2143,8 +2171,9 @@ private:
     }
 
 #ifndef _WIN32
-    std::atomic<bool> stop_dashboard_settings_{false};
+    DashboardSettingsWorker dashboard_settings_worker_;
     std::thread dashboard_settings_;
+    bool settings_dashboard_open_ = false;
 #endif
     bool on_frame_ = kBuiltForFrame;  // see kBuiltForFrame (runs_on in driver.txt)
     bool enabled_ = true;
@@ -2228,7 +2257,7 @@ private:
     }
     bool controllers_with_hands_ = true, yielding_[2] = {false, false}, own_held_[2] = {false, false};
     bool no_data_ = false, streaming_controllers_first_ = true;
-    bool ev_dash_ = true, st_known_ = false, st_dash_ = false;
+    bool dashboard_event_open_ = false, st_known_ = false, st_dash_ = false;
     int stream_state_[2] = {0, 0};
     int no_data_release_ms_ = 3000, handover_settle_ms_ = 500, stream_start_ms_ = 5000;
     bool stream_on_ = false;
