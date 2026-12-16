@@ -1,4 +1,4 @@
-// Fast hands, switched live inside XRService. Part of libfht_camtap.so.
+// Tracking frequency, switched live inside XRService. Part of libfht_camtap.so.
 //
 // XRService can switch its tracking cameras between normal (scene + controller frames) and SLAM-only, and change the
 // SLAM frame rate, while it runs: its own (hidden) tracking dashboard does it. Nothing outside XRService can reach
@@ -14,8 +14,8 @@
 // after it starts. Results go to /run/user/<uid>/fht-camtap.ctl.log (XRService's own log shows the switch too).
 //
 // Safety:
-//  - Nothing is called in XRService until Fast hands has been chosen (the settings page writes the fast_hands file;
-//    choosing is the opt-in). Without that file only the listener runs, and only commands sent to it act.
+//  - The listener applies a saved Tracking frequency choice from the fast_hands file. Without that file,
+//    only explicit commands to the listener change XRService.
 //  - Only for one exact XRService build (its GNU build ID, read from /proc/self/exe, and the first bytes of both
 //    functions must match); anything else and every command is refused, so a SteamVR update can't make it call into
 //    the wrong code.
@@ -263,7 +263,7 @@ void handle(char* cmd) {
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     if (sscanf(cmd, "fast %d", &v) == 1) {
-        // Fast hands (Minty, 2026-12-09): 60 keeps the controllers (XRService's controller mode at a 60 Hz SLAM rate:
+        // Tracking frequency (Minty, 2026-12-09): 60 keeps the controllers (XRService's controller mode at a 60 Hz SLAM rate:
         // scene frames every 16.7 ms on the lower cameras, controller frames at 30); 90 is SLAM only, no controllers,
         // for the most hand frames. Controller mode ignores the other rates (45 and 90 there stay at 30 + 30), so 45
         // was dropped. The configured mode is set first so XRService's controller logic doesn't switch it straight
@@ -329,9 +329,8 @@ void control_loop(std::string fifo) {
     }
 }
 
-// The Fast hands choice, kept by the settings page / fast_hands.sh: "off", "60" or "90". No file = never chosen:
-// camtap then calls nothing in XRService, ever (choosing Fast hands is the opt-in). XRService starts from its own
-// settings file each time, so the choice is applied again a few seconds after the cameras start.
+// UmeFrame and fast_hands.sh save the Tracking frequency choice as "off", "60" or "90". XRService starts from
+// its own settings file each time, so the choice is applied again a few seconds after the cameras start.
 std::string g_state_path;
 
 std::string read_state() {
@@ -353,7 +352,7 @@ void apply_saved() {
         if (v.empty()) return;
         char cmd[32];
         snprintf(cmd, sizeof(cmd), "fast %s", v.c_str());
-        logf("applying the saved Fast hands choice (%s)", v.c_str());
+        logf("applying the saved Tracking frequency choice (%s)", v.c_str());
         handle(cmd);
     }
 }
@@ -361,7 +360,7 @@ void apply_saved() {
 }  // namespace
 
 // Called on XRService's first camera ioctl (from the ioctl hook; XRService is up by then). Listens for the settings
-// page's live switches, and applies the saved Fast hands choice; does nothing in XRService unless one is made.
+// page's live switches, and applies the saved Tracking frequency choice; does nothing in XRService unless one is made.
 void start_modeswitch() {
     static std::once_flag once;
     std::call_once(once, [] {

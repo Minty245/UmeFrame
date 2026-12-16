@@ -385,7 +385,7 @@
       },
       {
         "control": "label",
-        "label": "The higher this is, the more power is consumed. 90hz disables controller tracking.",
+        "label": "The higher this is, the more power is consumed. 90 Hz disables controller tracking.",
         "requires": {
           "/settings/driver_fht/frame_settings": true,
           "/settings/driver_fht/selected_tab": 0
@@ -642,7 +642,7 @@
         "name": "/settings/driver_fht/palm_pinch_recenter",
         "type": "bool",
         "control": "toggle",
-        "label": "Recenter Gesture",
+        "label": "Recenter gesture",
         "requires": {
           "/settings/driver_fht/frame_settings": true,
           "/settings/driver_fht/selected_tab": 2,

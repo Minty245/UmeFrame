@@ -7,7 +7,7 @@
 
 namespace fht {
 
-// Fast hands as XRService's settings file has it (1.1.x switched it there): "off", or the rate its camera mode gives
+// Tracking frequency as XRService's settings file has it (1.1.x switched it there): "off", or the rate its camera mode gives
 // ("45", "60", "90"; another mode number: "mode N"). Only captureSessionSettings.trackingCameras is looked at.
 inline std::string read_fast_hands_xrs(const std::string& path) {
     if (path.empty()) return "off";
@@ -33,7 +33,7 @@ inline std::string read_fast_hands_xrs(const std::string& path) {
     return m == 2 ? "45" : m == 3 ? "60" : m == 4 ? "90" : "mode " + std::to_string(m);
 }
 
-// Fast hands as chosen (since 2026-12-09 it switches live, through camtap): config_dir/fast_hands, "off" / "60" / "90". Without that file, what an older version left in XRService's settings file.
+// Tracking frequency as chosen (since 2026-12-09 it switches live, through camtap): config_dir/fast_hands, "off" / "60" / "90". Without that file, what an older version left in XRService's settings file.
 inline std::string read_fast_hands(const std::string& config_dir, const std::string& xrs) {
     if (FILE* f = std::fopen((std::filesystem::path(config_dir) / "fast_hands").c_str(), "r")) {
         char buf[16] = {};

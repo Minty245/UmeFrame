@@ -17,7 +17,7 @@ PC games streamed to the Frame with Steam Link.
 - **Gestures**: open the dashboard, recenter and toggle passthrough without a controller.
 - **A hand you can see**: a hand model drawn over your real hand in the dashboard and SteamVR Home. Use the default
   see-through hand, Valve's glove, The Lab's robot hands (from your own copy), or [your own `.glb`](docs/HAND_MODELS.md).
-- **A settings page** in the SteamVR dashboard: tracking on/off, models, hand model and colour, gestures.
+- **UmeFrame** in SteamVR Settings on the Frame, with **Tracking**, **Hand model**, and **Gestures** tabs.
 
 ## Where it works
 
@@ -46,11 +46,11 @@ Pinches as buttons, when a game only knows controllers:
                                               │  finds hands, runs the      │
                                               │  hand model, gestures       └──> over the network ──> SteamVR driver
                                               │                                                       on your PC
-                                              └──> hand view (the hand you see) + settings page
+                                              └──> hand view (the hand you see) + UmeFrame settings
 ```
 
 1. **Camera tap**: a small library that copies the Frame's tracking camera images as Valve's own tracking service
-   receives them. It only reads, except when you choose **Fast hands** (below): then it also switches the cameras'
+   receives them. It only reads, except when you change **Tracking frequency** (below): then it also switches the cameras'
    mode (see [docs/CAMTAP.md](docs/CAMTAP.md)).
 2. **Tracker** (`fht-trackerd`, a service on the Frame): finds hands in up to four cameras, runs a hand tracking
    model on them, follows each hand in room space and works out pinches and gestures.
@@ -138,29 +138,37 @@ Steam Link still need the PC installer.
 **Controllers**: just pick one up. That hand switches to the controller as soon as it moves in your hand, and back
 to your hand a second or two after you put it down and your hand is in view.
 
-**Settings page**: open **UmeFrame** from your apps on the Frame, or from the SteamVR dashboard's window list.
-Tracking on/off, which models, the hand model and its colour, which hand opens the dashboard, the laser direction,
-and whether your hands or your controllers come first while streaming to a PC. Most changes apply straight away.
+On the Frame, open **SteamVR Settings → UmeFrame** in the dashboard.
 
-**Fast hands** (settings page, Tracking): more camera frames for your hands, so they track smoother and quicker,
-for some extra battery. It switches live: head tracking keeps going.
+Navigate between the different sections of the settings page by selecting it from the "Tab" select box at the top of the page.
 
-| Fast hands | Hands | Controllers |
+- **Tracking** - Enable/disable UmeFrame, select a model to use, or tweak tracking parameters.
+- **Hand model** - All settings related to how & when your hands are rendered.
+- **Gestures** - Behavioral tweaks for hand tracking - customize the dashboard, recenter and passthrough gestures, and more.
+
+Most changes apply immediately. Some will ask for confirmation, allowing you to undo the change.
+
+You may also open the standalone **UmeFrame** settings UI from the system dashboard's "+" menu.
+
+**Tracking → Tracking frequency** sets how often the cameras capture your hands. Higher frequencies make tracking
+smoother, quicker and use more battery. Will ask for confirmation first.
+
+| Tracking frequency | Hands | Controllers |
 |---|---|---|
-| Off | 30 frames a second | Tracked as usual |
+| Default | 30 frames a second | Tracked |
 | 60 Hz | 60 frames a second | Tracked |
 | 90 Hz | 90 frames a second | **Not tracked** (the cameras stop taking the controllers' frames) |
 
 Streaming to a PC? 60 Hz gives the smoothest hands there.
 
 How it works, so you know what it touches: the Frame's tracking service (Valve's XRService) can switch its cameras
-between modes and frame rates while it runs, but only from inside, through its own hidden dashboard. When you choose
-Fast hands, the camera tap (which already runs inside XRService) calls those same two functions, and also sets the
+between modes and frame rates while it runs, but only from inside, through its own hidden dashboard. When you change
+**Tracking frequency**, the camera tap (which already runs inside XRService) calls those same two functions, and also sets the
 camera mode XRService has configured, **in XRService's memory only**, so XRService doesn't switch it straight back.
 Nothing in Valve's files changes: when XRService restarts it starts from its own settings, and the camera tap applies
 your choice again a few seconds later. It only does this on the exact XRService version it was made for (checked
-before every switch); on any other version it does nothing and Fast hands falls back to editing XRService's settings
-file and restarting it (head tracking pauses ~15 s). Until you choose Fast hands, none of this runs.
+before every switch); on any other version it does nothing and the switch falls back to editing XRService's settings
+file and restarting it (head tracking pauses ~15 s). The camera tap only applies a saved **Tracking frequency** choice.
 
 **Settings files**, for everything else (each setting is explained in the file):
 - On the Frame: `~/.config/frame-hand-tracking/handtracking.conf` (tracking) and `~/.config/frame-hand-tracking/driver.txt` (SteamVR driver, hand model).
@@ -172,10 +180,10 @@ file and restarting it (head tracking pauses ~15 s). Until you choose Fast hands
 
 | Problem | Try |
 |---|---|
-| No hands on the Frame | Open the settings page: is tracking on? Check the tracker's log: `journalctl --user -u fht-trackerd -f` on the Frame. |
+| No hands on the Frame | In **SteamVR Settings → UmeFrame → Tracking**, check **Hand tracking**. Check the tracker's log: `journalctl --user -u fht-trackerd -f` on the Frame. |
 | No hands in PC games | Look in SteamVR's `vrserver.txt` on the PC for lines starting `[fht]`. `[fht] listening on UDP` means the driver loaded; if hands never arrive, check your firewall allows SteamVR on UDP 27870. |
 | Babble Frame Runtime loses the PC after a few minutes of streaming | Update Babble Frame Runtime and SteamVR: both have fixed it. |
-| A controller doesn't reach the PC while streaming | Steam Link only shares controllers that are on when streaming starts: turn them on first. Or set **While streaming to a PC** to **Controllers** on the settings page: controllers can then join any time, but the Frame's own windows need a controller while streaming. |
+| A controller doesn't reach the PC while streaming | Steam Link only shares controllers that are on when streaming starts: turn them on first. Or set **While streaming from a PC, prioritize** to **Controllers** under **Gestures**: controllers can then join any time, but the Frame's own windows need a controller while streaming. |
 | Hands drop out | Light helps: very dark or very bright rooms make tracking harder. Keep your hands in front of you, not low at your sides. |
 
 When reporting a problem, please attach the tracker log (`journalctl --user -u fht-trackerd --since "20 min ago" --no-pager > ~/fht_trackerd.txt`)

@@ -64,25 +64,25 @@ Emergency off without the installer: delete `~/.config/systemd/user/steamvr.serv
 - **Other mods on `steamvr.service`**: the installer keeps any existing `LD_PRELOAD` (ours first). A mod installed
   later that replaces `LD_PRELOAD` would drop camtap; the missing `fht-camtap.loaded` marker shows that.
 
-## Fast hands: live camera switch (camtap_modeswitch.cpp)
+## Tracking frequency: live camera switch (camtap_modeswitch.cpp)
 
 XRService can switch its tracking cameras between normal (scene + controller frames) and SLAM-only, and change the
 SLAM frame rate, while it runs: its own hidden tracking dashboard does it. Nothing outside XRService can ask for it,
 so camtap does it from inside: it listens on `/run/user/<uid>/fht-camtap.ctl` (log: `/run/user/<uid>/fht-camtap.ctl.log`)
-and calls the same functions. The settings page's Fast hands sends the commands through `tools/fast_hands.sh set`:
+and calls the same functions. **Tracking frequency** sends the commands through `tools/fast_hands.sh set`:
 
-| Fast hands | XRService | Hands | Controllers |
+| Tracking frequency | XRService | Hands | Controllers |
 |---|---|---|---|
-| off | configured mode 1 (Auto), mode 4, rate 0 | 30 a second | 30 a second |
-| 60 | configured 4, mode 4, rate 3 | 60 (lower cameras every 16.7 ms, upper every 33) | 30 a second |
-| 90 | configured 0, mode 0, rate 4 | 90 | not tracked |
+| Default | configured mode 1 (Auto), mode 4, rate 0 | 30 a second | 30 a second |
+| 60 Hz | configured 4, mode 4, rate 3 | 60 (lower cameras every 16.7 ms, upper every 33) | 30 a second |
+| 90 Hz | configured 0, mode 0, rate 4 | 90 | not tracked |
 
 - The configured mode is set in XRService's memory only: its controller logic puts mode 4 straight back while it's 1
   (Auto). Nothing is written to XRService's settings file.
 - The choice is saved in `~/.config/frame-hand-tracking/fast_hands`; camtap applies it again 3 and 10 s after XRService
-  starts. No file = never chosen: camtap then calls nothing in XRService (choosing Fast hands is the opt-in).
+  starts. Without a saved choice, camtap leaves XRService alone.
 - Only on the XRService build it knows (build ID and the first code bytes of both functions checked); anything else is
-  refused, and fast_hands.sh falls back to XRService's settings file plus an XRService restart.
+  refused, and `fast_hands.sh` falls back to XRService's settings file plus an XRService restart.
 - Tested on Minty's Frame (2026-12-09): no pause in head tracking either way; 60 Hz with 6DoF controllers ("This is
   incredible") once the tracker stopped waiting for the upper camera's missing frames (frame sets learn each camera's
   rhythm). Rates 2 (45), 1 and 4 (90) in controller mode stay at the normal 30 + 30, so 45 was dropped. `tools/camera_switch.sh` sends raw commands

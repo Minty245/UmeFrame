@@ -12,7 +12,7 @@ namespace fht::settings {
 struct Paths {
     std::string config_dir;  // handtracking.conf, driver.txt, hands/
     std::string models_dir;  // holds umetrack/ (which models are installed); empty: handtracking.conf's models_dir
-    std::string xrservice_settings;  // XRService's user settings (fast hands); empty: none (previews)
+    std::string xrservice_settings;  // XRService's user settings (tracking frequency); empty: none (previews)
     static Paths defaults();  // ~/.config/frame-hand-tracking; models as handtracking.conf says
 };
 
@@ -20,7 +20,7 @@ struct Hooks {
     std::function<void()> close;              // the Close button: the app quits
     std::function<bool()> restart_tracker;    // Apply: systemctl --user restart fht-trackerd
     std::function<int()> tracker_running;     // 1 running, 0 not, -1 unknown (not asked)
-    // Apply of fast hands: "off" | "45" | "60" | "90" (fast_hands.sh on RATE / off, as its own systemd unit, so it
+    // Apply of tracking frequency: "off" | "45" | "60" | "90" (fast_hands.sh on RATE / off, as its own systemd unit, so it
     // outlives this page; it restarts XRService). False if it couldn't be started.
     std::function<bool(const std::string&)> fast_hands;
 };

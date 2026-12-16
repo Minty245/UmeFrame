@@ -404,7 +404,7 @@ install|install-prebuilt)
         fi
     fi
     if [ -f "$BUILD/fht_settings" ]; then
-        # The settings page: an app opened when wanted (it opens as a window in the SteamVR dashboard and quits with its
+        # The standalone UmeFrame app opens when wanted (it opens as a window in the SteamVR dashboard and quits with its
         # Close button), listed with the system's apps. Earlier versions ran it as a service with SteamVR: removed.
         if [ -f "$HOME/.config/systemd/user/fht-settings.service" ]; then
             systemctl --user disable --now fht-settings 2>/dev/null || true
@@ -424,7 +424,7 @@ Icon=$ROOT/share/fht_settings/icon.png
 Terminal=false
 Categories=Settings;
 DESKTOP
-        say "Settings page: UmeFrame in your apps (or run $ROOT/bin/fht_settings); it opens in the SteamVR dashboard"
+        say "Standalone settings app: UmeFrame in your apps (or run $ROOT/bin/fht_settings)"
     fi
     if [ -f "$SRC/tools/frame_cams.sh" ]; then
         for t in frame_cams.sh fast_hands.sh camera_switch.sh frame_cam4_test.sh frame_calib_probe.sh; do
@@ -556,7 +556,7 @@ uninstall)
     systemctl --user disable --now fht-trackerd fht-settings 2>/dev/null || true  # fht-settings: older versions' service
     rm -f "$HOME/.config/systemd/user/fht-trackerd.service" "$HOME/.config/systemd/user/fht-settings.service" \
           "$HOME/.local/share/applications/fht-settings.desktop"
-    # Fast hands: back to the normal camera mode now, live through camtap (while it still runs), so XRService doesn't
+    # Tracking frequency: back to the normal camera mode now, live through camtap (while it still runs), so XRService doesn't
     # stay in it until its next start.
     fifo="/run/user/$(id -u)/fht-camtap.ctl"
     [ -p "$fifo" ] && timeout 2 bash -c 'printf "fast off\n" > "$1"' _ "$fifo" 2>/dev/null || true

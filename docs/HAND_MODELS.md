@@ -7,9 +7,10 @@ hand you have as a `.glb` file. This page is everything you need to make or adap
 
 1. Copy the file to the Frame as `~/.config/frame-hand-tracking/hands/<name>.glb` (create the `hands` folder if it
    isn't there).
-2. Pick it in the UmeFrame settings page: **Hand model** tab → **Your models** (it lists the first four files), or
-   set `hand_model = <name>` in the Frame's `~/.config/frame-hand-tracking/driver.txt`.
-3. It switches straight away; no restart.
+2. Open the standalone **UmeFrame** app and pick the file under **Hand model → Your models**. You can also set
+   `hand_model = <name>` in the Frame's `~/.config/frame-hand-tracking/driver.txt`. In **SteamVR Settings →
+   UmeFrame**, the **Hand model** selector shows this choice as **Custom (driver.txt)**.
+3. The model switches without a restart.
 
 If the file can't be used you get the see-through ghost hand instead, and the reason is written to
 `~/.local/share/frame-hand-tracking/bin/fht_handview.log` (see [Checking a model](#checking-a-model)).

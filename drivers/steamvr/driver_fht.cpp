@@ -841,7 +841,7 @@ public:
         interp_buf_.push_back({ts, now, hs, aim});
         // Keep the frames by time, not count: at 90 a second four frames are only ~33 ms, less than a stream's
         // lateness allowance over Wi-Fi, so the shown time fell before the oldest frame and the hand stuck and
-        // jumped (Minty, 2026-12-07: juddery and bouncy over Steam Link with fast hands).
+        // jumped (Minty, 2026-12-07: juddery and bouncy over Steam Link at higher tracking frequencies).
         while (interp_buf_.size() > 3 && (interp_buf_.size() > 48 || interp_buf_.back().ts - interp_buf_[1].ts > kInterpKeepNs))
             interp_buf_.pop_front();
         ease_start_ = std::chrono::steady_clock::now();  // for the motion log's phase bins

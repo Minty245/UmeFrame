@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# fast_hands.sh: Fast hands, more camera frames for hand tracking. 60 keeps the controllers (XRService's controller
+# fast_hands.sh: Tracking frequency, more camera frames for hand tracking. 60 keeps the controllers (XRService's controller
 # mode at a 60 Hz SLAM rate: scene frames every 16.7 ms on the lower cameras plus 30 controller frames); 90 is SLAM
 # only (no controller frames, so controllers don't track) for the most hand frames. off = the Frame's normal 30 + 30.
 # (45 was dropped 2026-12-09: controller mode ignores that rate; `on 45` still gives 1.1.x's SLAM-only 45.)
@@ -96,7 +96,7 @@ latest_log() { ls -t "$LOGS"/XRService-*.log 2>/dev/null | head -1; }
 status() {
     echo "== choice: $(cat "$STATE" 2>/dev/null || echo 'none saved') (camtap $( [ -p "$FIFO" ] && echo listening || echo 'not listening'))"
     echo "== file: $F"
-    python3 -c "import json,sys; t=json.load(open(sys.argv[1])).get('captureSessionSettings',{}).get('trackingCameras',{}); print('   fast hands keys:', {k:t[k] for k in ('streamingMode','slamFrameFPSMode') if k in t} or 'none (normal)')" "$F" 2>/dev/null || echo "   (no file)"
+    python3 -c "import json,sys; t=json.load(open(sys.argv[1])).get('captureSessionSettings',{}).get('trackingCameras',{}); print('   tracking frequency keys:', {k:t[k] for k in ('streamingMode','slamFrameFPSMode') if k in t} or 'none (normal)')" "$F" 2>/dev/null || echo "   (no file)"
     echo "== XRService: pid $(pidof XRService || echo 'not running'), log $(basename "$(latest_log)")"
     grep -hE "streamingMode|streaming mode|camera FPS|Falling back|invalid setting" "$(latest_log)" 2>/dev/null | tail -4 | sed 's/^/   /'
     echo "== tracker:"
@@ -122,7 +122,9 @@ set_choice() {  # set_choice <off|60|90>
         # Switched live: what 1.1.x put in XRService's settings file would only come back at its next start (and be
         # switched again by camtap), so it's cleared now, without a restart.
         [ -f "$F" ] && grep -q '"slamFrameFPSMode"' "$F" && edit off >/dev/null
-        echo "Fast hands: $1 (switched live)"
+        local label="$1 Hz"
+        if [ "$1" = off ]; then label=Default; fi
+        echo "Tracking frequency: $label (switched live)"
         return
     fi
     echo "camtap couldn't switch live (camtap off, or an XRService it doesn't know): using XRService's settings file"

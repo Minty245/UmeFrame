@@ -192,6 +192,10 @@ The rules and the Steam Link handling live in `src/output/controller_handover.h`
 
 ## Hand model and debug skeleton view (2026-11-25, on by default 2026-11-26)
 
+On the Frame, open **SteamVR Settings → UmeFrame → Hand model** to choose the **Hand model**, set **Model tint**,
+or enable **Debug skeleton**. **Visibility** offers **Dashboard & No App** (`auto`), **Dashboard Only**
+(`dashboard`), and **Always** (`always`).
+
 The Frame's driver sends, per hand and update, its tracked joints (after smoothing and interpolation), each SteamVR
 bone's position (device pose x the chained skeleton) and the device pose, to `127.0.0.1:27873`
 (`include/fht/debug_view.h`), while `hand_model` isn't `off` or `debug_skeleton = 1`. It also starts `fht_handview`

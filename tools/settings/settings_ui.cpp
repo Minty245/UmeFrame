@@ -100,7 +100,7 @@ struct Page::Impl {
     int running = -1;
     std::string active;  // the models the tracker really started (fht-trackerd.model), "" = not yet / not running
     bool in_update = false, changed = true;
-    std::string fast;  // fast hands now: off | 60 | 90 (45: left by 1.1.x in XRService's file)
+    std::string fast;  // tracking frequency now: off | 60 | 90 (45: left by 1.1.x in XRService's file)
     Rml::ElementDocument* doc = nullptr;
     Rml::DataModelHandle model;
 
@@ -221,7 +221,7 @@ struct Page::Impl {
                 if (e.off) e.note = "This requires Meta's motion model. Select the optional second firmware in the installer.";
                 e.pending = pending.count("umetrack_emm") != 0;
                 rows.push_back(e);
-                // Fast hands: more camera frames for the hands, switched live through camtap (fast_hands.sh). 60 keeps
+                // Tracking frequency: more camera frames for the hands, switched live through camtap (fast_hands.sh). 60 keeps
                 // the controllers (XRService's controller mode at that rate); 90 turns them off for the most hand
                 // frames. 45 was dropped: controller mode ignores it. One description whatever it's set to (a user who read it while off didn't know why their
                 // controllers stopped tracking at 90, 2026-12-09).
@@ -285,7 +285,7 @@ struct Page::Impl {
                                       dh == "both" ? "either" : dh,  // the tracker reads both as either
                                       {{"either", "Either"}, {"left", "Left"}, {"right", "Right"}}));
                 if (dashboard)
-                    rows.push_back(toggle("palm_pinch_recenter", "Recenter Gesture",
+                    rows.push_back(toggle("palm_pinch_recenter", "Recenter gesture",
                                           "Hold the dashboard gesture until the recenter indicator fills, then release.",
                                           recenter));
                 rows.push_back(toggle("passthrough_pinch", "Passthrough gesture", "Hold an open-palm pinch with both hands.",
@@ -320,7 +320,7 @@ struct Page::Impl {
                                                : "Applying switches the cameras live: head tracking keeps going.")
                          : "Applying restarts hand tracking: your hands drop out for a second or two.";
         chips.clear();
-        // Fast hands rides on the first chip (a chip of its own squeezed the title).
+        // Tracking frequency rides on the first chip (a chip of its own squeezed the title).
         bool fast_on = fast == "45" || fast == "60" || fast == "90";
         chips.push_back({enabled ? (fast_on ? "Tracking on, " + fast + " Hz" : std::string("Tracking on")) : "Tracking off",
                          enabled ? 2 : 1});
@@ -592,7 +592,7 @@ void Page::show(const std::string& what) {
     if (what.rfind("tab:", 0) == 0) d->tab = what.substr(4);
     else if (what == "confirm_off") d->confirm_shown = true;
     else if (what == "closable") d->closable = true;  // the Close button, as in the app
-    else if (what.rfind("fast:", 0) == 0) d->fast = what.substr(5);  // previews: as if fast hands ran at this rate
+    else if (what.rfind("fast:", 0) == 0) d->fast = what.substr(5);  // previews: simulate the current tracking frequency
     else if (what.rfind("active:", 0) == 0) {  // previews: as if the tracker ran these models
         d->running = 1;
         d->active = what.substr(7);

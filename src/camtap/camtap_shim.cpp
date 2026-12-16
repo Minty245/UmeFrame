@@ -40,7 +40,7 @@
 #include "camtap/camtap_protocol.h"
 
 namespace fht::camtap {
-void start_modeswitch();  // camtap_modeswitch.cpp: Fast hands, switched live inside XRService
+void start_modeswitch();  // camtap_modeswitch.cpp: Tracking frequency, switched live inside XRService
 }
 
 using namespace fht::camtap;

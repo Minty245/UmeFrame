@@ -2,7 +2,7 @@
 # camera_switch.sh: switch XRService's tracking cameras live, through camtap (a test; see
 # src/camtap/camtap_modeswitch.cpp). No restart: head tracking should keep going.
 #
-#   (The settings page's Fast hands uses the same switch through fast_hands.sh; this is the raw tool.)
+#   (The settings page's Tracking frequency uses the same switch through fast_hands.sh; this is the raw tool.)
 #   camera_switch.sh fast [60|90]    60: controller mode at that rate (controllers track); 90: SLAM only
 #                                    (controllers don't). Not saved: fast_hands.sh set ... saves it.
 #   camera_switch.sh normal          back to scene + controller frames
@@ -26,7 +26,7 @@ send() {
 
 case "${1:-}" in
 enable|disable)
-    echo "Not needed any more: camtap always listens; choosing Fast hands (settings page or fast_hands.sh set) opts in." ;;
+    echo "Not needed any more: camtap always listens; choosing Tracking frequency (settings page or fast_hands.sh set) opts in." ;;
 fast) send "fast ${2:-90}" ;;
 normal) send normal ;;
 mode|rate|config) send "$1 ${2:?value}" ;;
