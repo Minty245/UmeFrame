@@ -63,6 +63,9 @@ assumed_frame_latency_ms = 40
 # toggles its own dashboard; once they disagree, every gesture opens one and closes the other. The Frame draws the
 # dashboard you see, so: default 1 on the Frame, 0 on the PC.
 # system_button = 0
+# SteamVR closes the dashboard on a pinch at empty space (a Frame controller's trigger only dims it). If it closes
+# within this many ms of an index pinch, with no dashboard gesture before it, open it again. 0 = off. Needs system_button.
+# dashboard_keep_open_ms = 400
 
 # --- Hand roles -------------------------------------------------------------------------------------------------------
 # The hand holds the left/right role (dashboard laser, clicks and the system button follow it) and gives it back

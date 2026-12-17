@@ -284,6 +284,7 @@ public:
         in->CreateBooleanComponent(c, "/input/system/click", &system_click_);
         in->CreateBooleanComponent(c, "/input/recenter/click", &recenter_click_);
         in->CreateBooleanComponent(c, "/input/passthrough/click", &passthrough_click_);
+        in->CreateBooleanComponent(c, "/input/open_dashboard/click", &open_dashboard_click_);
         // Meta's microgestures: thumb tap (also sent as the index pinch by default); swipes = thumbstick flicks.
         // The stick's click and touch are pointing (index out, others curled), as Steam Link's index_point.
         in->CreateBooleanComponent(c, "/input/thumb_tap/click", &tap_click_);
@@ -567,6 +568,7 @@ public:
                 send_scalar(pinch_value_[i], w->pinch[i]);
                 send_bool(pinch_click_[i], (w->buttons & (1 << i)) != 0);
             }
+            if (w->buttons & wire::kIndexPinch) last_index_click_ = std::chrono::steady_clock::now();
             send_scalar(grip_value_, w->grip);
             send_bool(grip_click_, (w->buttons & wire::kGrip) != 0);
             // Passthrough (both hands' open-palm pinches; the tracker sets it on the right hand only): a 100 ms press
@@ -584,8 +586,10 @@ public:
             last_pt_ = pt;
             if (pt_active_ && tnow - pt_start_ >= std::chrono::milliseconds(100)) pt_active_ = false;
             send_bool(passthrough_click_, pt_active_);
+            if (w->buttons & wire::kSystem) last_system_press_ = tnow;
             bool sys = system_button_ && (w->buttons & wire::kSystem) != 0;
             send_bool(system_click_, sys);
+            send_bool(open_dashboard_click_, system_button_ && tnow < reopen_until_);
             update_gestures(w->gestures);
             send_bool(recenter_click_, system_button_ && (w->gestures & wire::kRecenterHeld) != 0);
             if (sys != last_system_) log("%s system button %s", serial(), sys ? "DOWN" : "up");
@@ -627,6 +631,7 @@ public:
             send_scalar(grip_value_, 0);
             send_bool(grip_click_, false);
             send_bool(system_click_, false);
+            send_bool(open_dashboard_click_, system_button_ && std::chrono::steady_clock::now() < reopen_until_);
             send_bool(recenter_click_, false);
             send_bool(passthrough_click_, false);
             pt_active_ = false;
@@ -792,6 +797,13 @@ public:
     }
     void set_point_click(bool on) { point_click_ = on; }
     void set_dashboard(bool open) { dashboard_ = open; }
+    // dashboard_keep_open_ms (Provider): when the index pinch was last down, when this hand last pressed the system
+    // button, and a 100 ms press of /input/open_dashboard (bound to OpenDashboard, like the headset's own button,
+    // so it can only open the dashboard, never close it) to open it again.
+    std::chrono::steady_clock::time_point last_index_click() const { return last_index_click_; }
+    std::chrono::steady_clock::time_point last_system_press() const { return last_system_press_; }
+    bool owns_system_button() const { return system_button_; }
+    void reopen_dashboard(std::chrono::steady_clock::time_point now) { reopen_until_ = now + std::chrono::milliseconds(100); }
     // From fht_handview (SteamVR's own answer): known = heard from it lately.
     void set_shown(bool known, bool dashboard, bool game) { shown_known_ = known, shown_dash_ = dashboard, shown_game_ = game; }
 
@@ -1183,6 +1195,7 @@ private:
     std::string last_pose_why_;
     std::string render_model_ = "{fht}fht_hand_invisible";
     bool last_system_ = false, system_button_ = true;
+    std::chrono::steady_clock::time_point last_index_click_{}, last_system_press_{}, reopen_until_{};
     vr::VRInputComponentHandle_t tip_ = vr::k_ulInvalidInputComponentHandle;  // /pose/tip: the laser
     bool game_laser_aim_ = true;  // game_laser: in a game /pose/tip = Meta's pointer ray (else the device pose)
     bool point_click_ = false;    // pointing_click: pointing also presses the thumbstick (else only touches it)
@@ -1267,6 +1280,7 @@ private:
     const char* gap_why_ = "";
     vr::VRInputComponentHandle_t pinch_value_[4]{}, pinch_click_[4]{};
     vr::VRInputComponentHandle_t grip_value_{}, grip_click_{}, system_click_{}, recenter_click_{}, passthrough_click_{}, skeleton_{};
+    vr::VRInputComponentHandle_t open_dashboard_click_{};  // dashboard_keep_open_ms: OpenDashboard, as the headset button
     vr::VRInputComponentHandle_t tap_click_{}, swipe_x_{}, swipe_y_{}, swipe_click_{}, swipe_touch_{};
     uint8_t last_gestures_ = 0;
     // Inputs go to SteamVR only when they change (SteamVR keeps the last value). Steam Link on the Frame logs a
@@ -1447,6 +1461,27 @@ public:
                 ev_dash_ = open;
                 for (auto& h : hands_)
                     if (h) h->set_dashboard(open);
+                // SteamVR closes the dashboard on a laser click that lands on no overlay, and an index pinch is
+                // such a click. A Frame controller's trigger isn't (Steam reads the controller as a gamepad and only
+                // dims the dashboard). So a close within dashboard_keep_open_ms of an index pinch, with no system
+                // button press (gesture) in the last second, is undone with OpenDashboard, which the headset button
+                // also sends after its click. At most every 250 ms (a reopen needs a new pinch to close again, so no loop).
+                if (!open && keep_open_ms_ > 0 && now - last_reopen_ > std::chrono::milliseconds(250)) {
+                    HandDevice* by = nullptr;
+                    bool system_recent = false;
+                    for (auto& h : hands_) {
+                        if (!h) continue;
+                        if (now - h->last_system_press() < std::chrono::seconds(1)) system_recent = true;
+                        if (h->owns_system_button() && now - h->last_index_click() < std::chrono::milliseconds(keep_open_ms_))
+                            by = h.get();
+                    }
+                    if (by && !system_recent) {
+                        by->reopen_dashboard(now);
+                        last_reopen_ = now;
+                        log("dashboard closed by a pinch on empty space: opening it again (%s; dashboard_keep_open_ms = 0 "
+                            "turns this off)", by->serial());
+                    }
+                }
             }
         }
         poll_shown(now);
@@ -1875,6 +1910,7 @@ private:
         aim_p.beta = static_cast<float>(cfg_.get_double("aim_beta", 1.5));
         bool smooth = cfg_.get_bool("smooth", true);
         bool system_button = cfg_.get_bool("system_button", on_frame_);
+        keep_open_ms_ = cfg_.get_int("dashboard_keep_open_ms", 400);
         std::string model = cfg_.get_string("render_model", "{fht}fht_hand_invisible");
         for (int s = 0; s < 2; ++s) {
             if (!hands_[s]) continue;
@@ -2202,6 +2238,8 @@ private:
     bool controllers_with_hands_ = true, yielding_[2] = {false, false}, own_held_[2] = {false, false};
     bool no_data_ = false, streaming_controllers_first_ = true;
     bool ev_dash_ = true, st_known_ = false, st_dash_ = false;
+    int keep_open_ms_ = 400;  // dashboard_keep_open_ms
+    std::chrono::steady_clock::time_point last_reopen_{};
     int stream_state_[2] = {0, 0};
     int no_data_release_ms_ = 3000, handover_settle_ms_ = 500, stream_start_ms_ = 5000;
     bool stream_on_ = false;

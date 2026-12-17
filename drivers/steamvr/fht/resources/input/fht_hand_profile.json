@@ -150,6 +150,11 @@
       ],
       "order": 8
     },
+    "/input/open_dashboard": {
+      "type": "button",
+      "click": true,
+      "order": 9
+    },
     "/input/swipe": {
       "type": "joystick",
       "click": true,
