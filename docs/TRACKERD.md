@@ -75,11 +75,9 @@ Only one program can receive camtap frames: stop the daemon before running `fht_
   announcing (5 s), and switches only to a PC it has a connection open to (Steam Link streams from it) when it has none
   to its current one. The PC's driver likewise stays with the Frame it's getting hands from, taking another one only
   after 3 s of quiet. `pc_host = off` or an address overrides it (for routers that block broadcasts).
-- **Which models** (`backend`): `auto` (default) picks Meta's models if `fwdpe_*` are installed, else UmeTrack.
-  `meta` and `umetrack` pick one (`resolve_backend` in `src/backends/backend_choice.cpp` sets the
-  model and hand finder that goes with it); `synthetic` is a test hand. Older configs (`backend = umetrack` with
-  `umetrack_model = meta_int8`) still mean Meta's models. If the chosen models don't start (missing or broken
-  files), the tracker logs why and falls back: Meta's -> UmeTrack's (`fallback_backend`).
+- **Tracking models** (`backend`). Auto selects Quest models when installed and public UmeTrack
+  otherwise. Use `meta` or `umetrack` to choose explicitly. If Quest models fail to start, the tracker
+  retries with public UmeTrack. MediaPipe provides hand discovery and presence checks.
   UmeTrack's skeleton is `umetrack_hand_model.json` (older installs: `hand_model.json`), so it can sit next to Meta's.
 - **Log** every 10 s: frames in (scene/dark), sets tracked per second, backend time, skipped sets, full/partial
   sets (a warning if most are partial: tracking is running on fewer cameras), each camera's brightness, latency

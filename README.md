@@ -158,7 +158,8 @@ smoother, quicker and use more battery. Will ask for confirmation first.
 | 60 Hz | 60 frames a second | Tracked |
 | 90 Hz | 90 frames a second | **Not tracked** (the cameras stop taking the controllers' frames) |
 
-Streaming to a PC? 60 Hz gives the smoothest hands there.
+**[Prediction strength](docs/STEAMVR_DRIVER.md#filtering-prediction-and-upsampling)** scales
+predicted hand motion. Frame and PC each default to 50%. At 0%, hands still move at display rate.
 
 How it works, so you know what it touches: the Frame's tracking service (Valve's XRService) can switch its cameras
 between modes and frame rates while it runs, but only from inside, through its own hidden dashboard. When you change

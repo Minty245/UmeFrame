@@ -411,6 +411,10 @@ private:
                 tracker.set("aim_hand_blend", std::to_string(pending_blend_->value));
             pending_blend_.reset();
         }
+        if (auto strength = changes.find("prediction_strength_pct"); strength != changes.end()) {
+            const int percent = std::clamp(std::get<int>(strength->second), 0, 100);
+            driver.set("prediction_strength_pct", std::to_string(percent));
+        }
         accept_color(changes, driver);
 
         it = changes.find("tracking_enabled");
@@ -523,6 +527,7 @@ private:
             {"tracker_stopped", !tracker_running_}, {"missing_backend", missing_backend_},
             {"tracking_enabled", displayed("tracking_enabled", enabled ? "1" : "0") == "1"},
             {"backend", displayed("backend", choice(backend(), {"auto", "meta", "umetrack"}))},
+            {"prediction_strength_pct", std::clamp(driver_.get_int("prediction_strength_pct", 50), 0, 100)},
             {"fast_hands", displayed("fast_hands", choice(fast_hands_, {"off", "60", "90"}))},
             {"hand_model", choice(lower(driver_.get_string("hand_model", "ghost")), {"ghost", "solid", "capsules", "glove", "off"})},
             {"hand_color", custom_color_ ? "custom" : color_choice(disk_color_)},
