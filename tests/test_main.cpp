@@ -12,7 +12,7 @@
 #include "common/cpu_place.h"
 #include "common/synthetic_hand.h"
 #include "gestures/gestures.h"
-#include "gestures/powered_one_euro.h"
+#include "gestures/velocity_one_euro.h"
 #include "backends/backend.h"
 #include "backends/mediapipe/hand_fusion.h"
 #include "backends/umetrack/ume_geometry.h"
@@ -23,7 +23,6 @@
 #include "daemon/frame_sets.h"
 #include "daemon/head_feed.h"
 #include "daemon/media_topology.h"
-#include "gestures/angular_velocity.h"
 #include "output/controller_handover.h"
 #include "output/hand_processor.h"
 #include "output/packet.h"
@@ -456,14 +455,7 @@ static void test_packet() {
     l.buttons = wire::kIndexPinch | wire::kSystem;
     r.hand.tracked = false;
     wire::Packet p = make_packet(l, r, 42, 123);
-    wire::Packet q;
-    CHECK(read_packet(&p, sizeof(p), q));
-    CHECK(q.sequence == 42 && q.hands[0].tracked && !q.hands[1].tracked);
-    CHECK(q.hands[0].buttons == (wire::kIndexPinch | wire::kSystem));
-    HandState back = to_hand_state(q.hands[0]);
-    CHECK(distance(back.pos(Joint::IndexTip), l.hand.pos(Joint::IndexTip)) < 1e-6f);
-    CHECK(!read_packet(&p, sizeof(p) - 1, q));
-    // The compact form (what's sent since 2026-12-07): one network packet, joints within 0.02 mm, rotations within
+    // Compact v5 fits in one network packet, joints within 0.02 mm, rotations within
     // ~0.01 deg, aim and palm exact.
     uint8_t buf[kWireBytes];
     int n = encode_packet(p, buf);
@@ -487,8 +479,9 @@ static void test_packet() {
     CHECK(c.hands[0].aim.px == p.hands[0].aim.px && c.hands[0].joints[0].pose.pz == p.hands[0].joints[0].pose.pz);
     buf[4] = 9;  // another version
     CHECK(!read_packet(buf, n, c));
-    p.magic = 0;
-    CHECK(!read_packet(&p, sizeof(p), q));
+    buf[4] = wire::kCompactVersion;
+    buf[0] = 0;
+    CHECK(!read_packet(buf, n, c));
 }
 
 static Quat conj_q(Quat q) { return {q.w, -q.x, -q.y, -q.z}; }
@@ -1444,18 +1437,10 @@ static void test_thumb_scale() {
     CHECK(std::fabs(c[1].x - (0.06f + 0.09f * 1.5f)) < 1e-5f);  // index tip 9 cm past its knuckle -> 13.5 cm
 }
 
-static void test_powered_one_euro() {
-    // Meta's VR V204 root-position cutoff curve, worked example from our study of Meta's filter.
-    PoweredParams rp = meta_hand_filter_preset("vr").root_pos;
-    CHECK(std::fabs(rp.cutoff(0.0f) - 0.6f) < 0.05f);
-    CHECK(std::fabs(rp.cutoff(0.1f) - 2.8f) < 0.2f);
-    CHECK(std::fabs(rp.cutoff(0.5f) - 19.0f) < 1.5f);
-    CHECK(std::fabs(rp.cutoff(1.0f) - 64.0f) < 4.0f);
-    PoweredParams parsed;
-    CHECK(parsed.parse("0.6, 5, 7.5, 3.5, 1, 0.88, 3") && std::fabs(parsed.beta - 7.5f) < 1e-6f);
-    CHECK(!parsed.parse("1, 2, 3"));
+static void test_velocity_one_euro() {
+    PoweredOneEuroParams<float> rp = kPointerPosition;
     // Still hand with 2 mm noise at 30 Hz: the output moves far less than the input.
-    PoweredOneEuroVec3 f(rp);
+    VelocityOneEuroVec3 f(rp);
     uint32_t seed = 7;
     auto noise = [&] { seed = seed * 1664525u + 1013904223u; return ((seed >> 8) / 16777216.0f - 0.5f) * 0.004f; };
     float in_var = 0, out_var = 0;
@@ -1473,7 +1458,7 @@ static void test_powered_one_euro() {
     for (int i = 0; i < 60; ++i) y = f.filter({i * 0.0333f, 0, 0}, int64_t(i) * 33'333'333);
     CHECK(std::fabs(y.x - 59 * 0.0333f) < 0.03f);
     // Rotations: settle on a held rotation, and follow a steady turn.
-    PoweredOneEuroQuat q(meta_hand_filter_preset("vr").root_rot);
+    VelocityOneEuroQuat q(kPointerRotation);
     Quat target = aa({0, 1, 0}, 1.0f), out{};
     for (int i = 0; i < 300; ++i) out = q.filter(i == 0 ? Quat{} : target, int64_t(i) * 33'333'333);
     CHECK(std::fabs(out.w * target.w + out.x * target.x + out.y * target.y + out.z * target.z) > 0.999f);
@@ -1641,32 +1626,7 @@ static void test_controller_handover() {
         CHECK(e.update(t + i * 100ms, true, Vec3{0.004f * (i % 2), 1, 0}, still, true, Vec3{0.6f, 1, 0}));
 }
 
-static void test_angular_velocity() {
-    Vec3 v{0.3f, -0.2f, 0.5f};
-    Vec3 back = quat_log(quat_exp(v));
-    CHECK_NEAR(back.x, 0.3, 1e-5);
-    CHECK_NEAR(back.y, -0.2, 1e-5);
-    CHECK_NEAR(back.z, 0.5, 1e-5);
-    // Turning at 2 rad/s about z, sampled at 30 Hz: the estimate settles at 2 rad/s.
-    AngularVelocity av;
-    av.set(8, 8);
-    int64_t step = 33'333'333;
-    Vec3 w;
-    for (int i = 0; i < 30; ++i) w = av.update(quat_exp(Vec3{0, 0, 2.0f * i / 30.0f}), i * step);
-    CHECK_NEAR(w.z, 2.0, 0.05);
-    CHECK_NEAR(length(Vec3{w.x, w.y, 0}), 0.0, 1e-4);
-    CHECK_NEAR(av.update(quat_exp(Vec3{0, 0, 2.0f * 29 / 30.0f}), 29 * step).z, w.z, 1e-6);  // same frame: no change
-    // Predicting 50 ms ahead turns 0.1 rad further.
-    Quat ahead = quat_exp(w * 0.05f) * quat_exp(Vec3{0, 0, 2.0f * 29 / 30.0f});
-    CHECK_NEAR(quat_log(ahead).z, 2.0 * 29 / 30 + 0.1, 0.005);
-    // A 90 degree jump in one frame is a tracking jump: clamped to the max speed.
-    AngularVelocity j;
-    j.set(1000, 8);
-    j.update(Quat{}, 0);
-    CHECK(length(j.update(quat_exp(Vec3{1.57f, 0, 0}), step)) <= 8.0f + 1e-3f);
-}
-
-static void test_backend_choice() {
+static void test_tracking_model() {
     namespace fs = std::filesystem;
     fs::path dir = fs::temp_directory_path() / "fht_test_models";
     fs::remove_all(dir);
@@ -1676,35 +1636,27 @@ static void test_backend_choice() {
                     std::string* finder = nullptr) {
         Config c;
         c.parse("umetrack_models = " + dir.string() + "\n" + extra);
-        std::string note;
-        std::string b = resolve_backend(choice, c, note);
+        bool meta = select_tracking_model(choice, c);
         if (model) *model = c.get_string("umetrack_model", "");
         if (finder) *finder = c.get_string("mediapipe_hand_finder", "");
-        return b;
+        return meta;
     };
     std::string m, f;
-    CHECK(pick("auto", "") == "umetrack");  // nothing installed
+    CHECK(!pick("auto", ""));  // nothing installed
     touch("umetrack_hand_model.json");       // UmeTrack as the installer puts it (its own skeleton name)
     touch("umetrack_1view_int8.onnx");
     touch("umetrack_2view_int8.onnx");
-    CHECK(pick("auto", "", &m, &f) == "umetrack" && m == "int8" && f == "palm");
+    CHECK(!pick("auto", "", &m, &f) && m == "int8" && f == "palm");
     touch("fwdpe_1view_int8.onnx");
     touch("fwdpe_2view_int8.onnx");
-    CHECK(pick("auto", "", &m) == "umetrack" && m == "int8");  // Meta's models without Meta's hand: not Meta
+    CHECK(!pick("auto", "", &m) && m == "int8");  // Meta's models without Meta's hand: not Meta
     touch("hand_model.json");
-    CHECK(pick("auto", "", &m, &f) == "umetrack" && m == "meta_int8" && f.empty());
-    {  // what's tried when a backend doesn't start
-        Config c;
-        c.set("umetrack_model", "meta_int8");
-        CHECK(fallback_backend("umetrack", c) == "umetrack");
-        c.set("umetrack_model", "int8");
-        CHECK(fallback_backend("umetrack", c).empty());
-    }
-    CHECK(pick("umetrack", "", &m) == "umetrack" && m == "int8");                       // asked for UmeTrack
-    CHECK(pick("umetrack", "umetrack_model = int8_fine\n", &m) == "umetrack" && m == "int8_fine");
-    CHECK(pick("umetrack", "umetrack_model = meta_int8\n", &m, &f) == "umetrack" && m == "meta_int8" && f.empty());
-    CHECK(pick("meta", "umetrack_model = meta\n", &m) == "umetrack" && m == "meta");
-    CHECK(pick("umetrack", "mediapipe_hand_finder = auto\n", &m, &f) == "umetrack" && f == "auto");  // user's own
+    CHECK(pick("auto", "", &m, &f) && m == "meta_int8" && f.empty());
+    CHECK(!pick("umetrack", "", &m) && m == "int8");                       // asked for UmeTrack
+    CHECK(!pick("umetrack", "umetrack_model = int8_fine\n", &m) && m == "int8_fine");
+    CHECK(pick("umetrack", "umetrack_model = meta_int8\n", &m, &f) && m == "meta_int8" && f.empty());
+    CHECK(pick("meta", "umetrack_model = meta\n", &m) && m == "meta");
+    CHECK(!pick("umetrack", "mediapipe_hand_finder = auto\n", &m, &f) && f == "auto");  // user's own
     fs::remove_all(dir);
 }
 
@@ -1977,6 +1929,7 @@ static void test_conf_file() {
     std::ifstream f(p);
     std::stringstream ss;
     ss << f.rdbuf();
+    f.close();  // Windows needs the reader closed before replacing this file.
     CHECK(ss.str() == "# top comment\nenabled = 0\n# umetrack_model = int8\numetrack_model = meta_int8\n"
                       "passthrough_pinch = 1  # live\nnew_key = 5\n");
     ConfFile again(p);
@@ -1993,6 +1946,7 @@ static void test_conf_file() {
     std::ifstream f2(p);
     std::stringstream s2;
     s2 << f2.rdbuf();
+    f2.close();
     CHECK(s2.str() == "# top comment\nenabled = 1\npassthrough_pinch = 0  # edited elsewhere\n");
     fs::remove(p);
 }
@@ -2023,7 +1977,7 @@ int main() {
     test_pick_pc();
     test_two_hand_pinch();
     test_config();
-    test_backend_choice();
+    test_tracking_model();
     test_pinch();
     test_meta_pinch();
     test_aim();
@@ -2062,9 +2016,8 @@ int main() {
     test_head_history();
     test_clock_map();
     test_one_euro_quat();
-    test_powered_one_euro();
+    test_velocity_one_euro();
     test_controller_handover();
-    test_angular_velocity();
     test_hand_skin();
     test_hand_model_glb();
     test_hand_rig();

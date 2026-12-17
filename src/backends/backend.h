@@ -1,4 +1,4 @@
-// Tracking backend interface. Every model (UmeTrack, Meta firmware) sits behind this.
+// Shared interface for the UmeTrack tracker, hand finder and command-line test sources.
 #pragma once
 #include <array>
 #include <cstdint>
@@ -47,6 +47,7 @@ struct CameraRig {
 };
 
 struct BackendInput {
+    bool motion_valid = false;
     std::vector<CameraFrame> frames;  // frames captured together (one per camera, may be a subset)
     Pose head;                        // HMD pose at the frames' timestamp, tracking space (world from head)
     bool head_valid = false;          // false: no head poses (head is identity; work head-relative)
@@ -65,7 +66,19 @@ struct BackendInput {
     std::optional<std::array<Vec3, 21>> search_hint;
 };
 
+struct BackendMotionSample {
+    std::array<JointPose, kJointCount> joints_head;
+    Pose root_room;
+    Vec3 v_room, w_room;
+    std::array<Vec3, kJointCount> joint_rates_local;
+    std::array<uint8_t, kJointCount> tau_ms;
+    uint8_t preset;
+    bool restart;
+};
+
 struct BackendOutput {
+    std::array<bool, 2> held_sample{};
+    std::array<std::optional<BackendMotionSample>, 2> motion;
     std::array<HandState, 2> hands;   // [0] left, [1] right, joints in the HMD frame
     std::vector<HandState> recovery_candidates;  // internal finder results, in rank order
     // Direct finder boxes whose landmark check failed. The pose model must still confirm them.
@@ -83,20 +96,10 @@ public:
     virtual bool idle() const = 0;
 };
 
-// Factory: "null", "synthetic", "umetrack". Returns nullptr for unknown or not-built backends.
-std::unique_ptr<Backend> make_backend(const std::string& name);
+std::unique_ptr<Backend> make_tracker();
+std::unique_ptr<Backend> make_test_tracker(bool synthetic);
 
-// The user's choice (`backend` in handtracking.conf): auto | meta | umetrack | synthetic, plus null for
-// testing. Returns the backend to build and writes the model settings the choice implies into `cfg` (the backend's
-// copy; settings the user wrote themselves win). `note` says what was picked, for the log.
-//   meta     = Meta's tracking model (fwdpe_*), Meta's hand detector, Meta's microgestures if mg_v32 is there
-//   umetrack = UmeTrack's public model, MediaPipe's palm detector finding the hands
-//   auto     = meta if its files are installed, else umetrack
-// Older configs still work: backend = umetrack with umetrack_model = meta / meta_int8 is meta.
-std::string resolve_backend(const std::string& choice, Config& cfg, std::string& note);
-
-// What to try when `backend` (with the settings resolve_backend gave it) fails to start: Meta's models -> UmeTrack
-// (the installer always puts UmeTrack next to them) -> "" (nothing left).
-std::string fallback_backend(const std::string& backend, const Config& cfg);
+// Resolve auto, meta or umetrack into concrete model and finder settings. True for Quest models.
+bool select_tracking_model(const std::string& choice, Config& cfg);
 
 }  // namespace fht

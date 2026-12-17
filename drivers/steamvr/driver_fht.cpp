@@ -43,7 +43,7 @@
 #include "output/short_hand_hold.h"
 #include "output/packet.h"
 #include "output/steamvr_skeleton.h"
-#include "gestures/powered_one_euro.h"
+#include "gestures/velocity_one_euro.h"
 #include "gestures/one_euro.h"
 
 #if defined(_WIN32)
@@ -1326,11 +1326,11 @@ private:
     int mot_n_[4] = {}, mot_jumps_ = 0, mot_stalls_ = 0;
     std::chrono::steady_clock::time_point ease_start_{};  // last new camera frame (motion log phase bins)
     bool aim_meta_ = true, aim_meta_ready_ = false;
-    PoweredOneEuroVec3 aim_mpos_;
-    PoweredOneEuroQuat aim_mrot_;
-    PoweredOneEuroVec3 meta_root_pos_;
-    PoweredOneEuroQuat meta_root_rot_;
-    std::array<PoweredOneEuroQuat, kJointCount> meta_joint_rot_;
+    VelocityOneEuroVec3 aim_mpos_;
+    VelocityOneEuroQuat aim_mrot_;
+    VelocityOneEuroVec3 meta_root_pos_;
+    VelocityOneEuroQuat meta_root_rot_;
+    std::array<VelocityOneEuroQuat, kJointCount> meta_joint_rot_;
     bool was_tracked_ = false;
     std::chrono::steady_clock::time_point gap_start_{};
     const char* gap_why_ = "";
@@ -1938,7 +1938,7 @@ private:
         std::string lengths = cfg_.get_string("skeleton_lengths", "reference_scaled");
         std::string preset = cfg_.get_string("meta_filter_preset", "vr");
         MetaHandFilterPreset mp = meta_hand_filter_preset(preset);
-        for (auto [key, dst] : {std::pair<const char*, PoweredParams*>{"meta_root_pos", &mp.root_pos},
+        for (auto [key, dst] : {std::pair<const char*, PoweredOneEuroParams<float>*>{"meta_root_pos", &mp.root_pos},
                                 {"meta_root_rot", &mp.root_rot}, {"meta_joint_rot", &mp.joint_rot}}) {
             std::string v = cfg_.get_string(key, "");
             if (!v.empty() && !dst->parse(v)) log("%s: expected 7 numbers, ignoring '%s'", key, v.c_str());
@@ -2063,11 +2063,6 @@ private:
                 sender_at_ = t;
             }
             std::lock_guard<std::mutex> l(inbox_.m);
-            if (p.flags & wire::kAhead) {
-                inbox_.ahead = p;
-                inbox_.have_ahead = true;
-                continue;
-            }
             // Lost on the way: gaps in the real packets' sequence numbers (look-aheads share their real one's).
             if (seq_have_ && p.sequence > seq_last_ && p.sequence - seq_last_ < 10000) {
                 seq_sent_ += p.sequence - seq_last_;

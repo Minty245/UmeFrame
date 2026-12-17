@@ -4,7 +4,7 @@ The Frame's Steam Link client has no hand tracking path (probe 2: no hand string
 `/opt/steamvr/tools/vrlink`), so hands reach PC SteamVR through our own driver:
 
 ```
-Frame: fht-trackerd ──UDP 27870 (wire::Packet, compact: 930 bytes)──► PC: driver_fht.dll ──► SteamVR
+Frame: fht-trackerd ──UDP 27870 (wire::Packet, compact: v5, 1400 bytes)──► PC: driver_fht.dll ──► SteamVR
 ```
 
 The driver adds two controllers, `FHT-HAND-L` and `FHT-HAND-R` (controller type `fht_hand`):

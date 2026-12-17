@@ -30,6 +30,7 @@
 #include "backends/backend.h"
 #include "backends/hand_visibility.h"
 #include "backends/mediapipe/hand_fusion.h"
+#include "backends/umetrack/hand_motion_filter.h"
 #include "backends/mediapipe/mp_hands.h"
 #include "backends/ort_session.h"
 #include "backends/split_net.h"
@@ -685,6 +686,7 @@ public:
 
         // 5. Output.
         BackendOutput o;
+        std::array<Vec3, 2> view_shift{};
         o.hands[0].side = Side::Left;
         o.hands[1].side = Side::Right;
         for (int s = 0; s < 2; ++s) {
@@ -757,15 +759,15 @@ public:
                 h.joints = to_head(w);
             } else {
                 std::array<Vec3, kMpJoints> w = t.mp;
-                ease_view_change(t, w);
+                view_shift[s] = ease_view_change(t, w);
                 h.joints = to_head(w);
             }
-            // No smoothing here: the drivers smooth in room space (head turns don't drag the hands).
             last_ns_[s] = ts;
             o.hands[s] = mediapipe::to_openxr(h, ts);
             o.hands[s].predicted = bridge || t.skip;
             o.hands[s].pose_only = t.pose_only || bridge;
         }
+        filter_motion(o, ts, in.motion_valid, view_shift);
         if (independent_recovery_ && finish_recovery_frame()) start_background(in);
         debug_dump();
         still_test();
@@ -779,6 +781,48 @@ public:
     }
 
 private:
+    void filter_motion(BackendOutput& output, int64_t timestamp_ns, bool valid,
+                       const std::array<Vec3, 2>& view_shift) {
+        const auto preset = cadence_.observe(timestamp_ns, output.hands[0].tracked || output.hands[1].tracked);
+        for (int side = 0; side < 2; ++side) {
+            auto& filter = motion_[side];
+            const auto& hand = output.hands[side];
+            const auto& track = tracks_[side];
+            if (!valid || !room_ || !hand.tracked || hand.pose_only || track.guess) {
+                filter.reset();
+                continue;
+            }
+            if (hand.predicted || track.good_ts != cur_ts_) {
+                if (track.skip && filter.active()) output.held_sample[side] = true;
+                else filter.reset();
+                continue;
+            }
+            // Remove the local reflection before converting to a proper rotation.
+            const Mat4 wrist = track.right ? track.wrist * Mat4::scale(-1, 1, 1) : track.wrist;
+            const auto p = wrist.translation() + view_shift[side];
+            const auto rotation = quat_from_basis(wrist.rotate({1, 0, 0}), wrist.rotate({0, 1, 0}), wrist.rotate({0, 0, 1}));
+            hand_motion::MotionPose pose{{p.x, p.y, p.z}, {rotation.w, rotation.x, rotation.y, rotation.z}};
+            std::copy(track.angles.begin(), track.angles.end(), pose.angles.begin());
+            const auto sample = filter.add(timestamp_ns, pose, preset);
+            if (!sample) continue;
+            const auto joints = motion_skinner_.sample(skel_, *sample, world_from_head_, side == 1);
+            auto to_float = [](upsampler::Vec3d v) { return Vec3{float(v.x), float(v.y), float(v.z)}; };
+            BackendMotionSample result;
+            result.joints_head = joints.joints_head;
+            const auto q = sample->pose.rot;
+            result.root_room = {to_float(sample->pose.pos), {float(q.w), float(q.x), float(q.y), float(q.z)}};
+            result.v_room = to_float(sample->velocity);
+            result.w_room = to_float(sample->angular_velocity);
+            result.tau_ms = joints.tau_ms;
+            for (int k = 0; k < kJointCount; ++k) {
+                result.joint_rates_local[k] = to_float(joints.joint_rates_local[k]);
+            }
+            result.preset = static_cast<uint8_t>(preset);
+            result.restart = sample->restart;
+            output.motion[side] = result;
+        }
+    }
+
     void world_cams(const Pose& world_from_head, std::vector<SourceCamera>& out) const {
         out = cams_;
         Mat4 w = Mat4::from_pose(world_from_head);
@@ -1332,6 +1376,7 @@ private:
     }
 
     void drop(int side, const char* why) {
+        motion_[side].reset();
         if (!tracks_[side].active) return;
         bool confirmed = !tracks_[side].guess && tracks_[side].frames > 0;
         if (confirmed) remember_confirmed(side);
@@ -1344,7 +1389,7 @@ private:
     // Going from two camera views to one (or back) moves the network's answer a little: one view judges depth less
     // well (Minty: the hand jumps a tad). At that frame, keep the hand where it was heading and let the difference fade
     // out over view_ease_ms_. Jumps over 6 cm are real (a re-found hand) and are shown at once.
-    void ease_view_change(Track& t, std::array<Vec3, kMpJoints>& w) {
+    Vec3 ease_view_change(Track& t, std::array<Vec3, kMpJoints>& w) {
         int views = static_cast<int>(t.crops.size());
         Vec3 c = center_of(w);
         // At 60 Hz the upper and lower pairs can alternate between one and two usable
@@ -1377,6 +1422,7 @@ private:
         t.out_c = c;
         t.out_vel = t.vel;
         t.out_ts = cur_ts_;
+        return off;
     }
 
     // Picks up to 2 cameras and builds their crops + pixels. False if no camera sees the hand well enough.
@@ -1759,6 +1805,7 @@ private:
 
     void update_skeleton() {
         skel_ = generic_.scaled(scale_).with_digits(digits_);
+        motion_skinner_.initialize(skel_);
         neutral_angles_ = skel_.neutral_angles();
         neutral_crop_ = skel_.skin(neutral_angles_, Mat4{});
         open_crop_ = skel_.skin({}, Mat4{});
@@ -2089,6 +2136,9 @@ private:
     Pose world_from_head_{};
     Pose head_from_world_{};
     Vec3 up_world_{0, 1, 0};
+    upsampler::UpsamplerPresetChooser cadence_;
+    std::array<hand_motion::HandMotionFilter, 2> motion_;
+    hand_motion::MotionSkinner motion_skinner_;
     bool room_ = false;
     std::vector<std::string> names_;
     Track tracks_[2];
