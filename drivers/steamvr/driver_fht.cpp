@@ -16,8 +16,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -37,14 +40,14 @@
 #include "common/pacing.h"
 #include "common/udp.h"
 #include "fht/debug_view.h"
-#include "gestures/angular_velocity.h"
-#include "output/room_view_gate.h"
 #include "output/controller_handover.h"
+#include "output/display_timing.h"
+#include "output/hand_reconstructor.h"
+#include "output/room_view_gate.h"
 #include "output/short_hand_hold.h"
 #include "output/packet.h"
+#include "output/sender_clock.h"
 #include "output/steamvr_skeleton.h"
-#include "gestures/velocity_one_euro.h"
-#include "gestures/one_euro.h"
 
 #if defined(_WIN32)
 #define FHT_EXPORT extern "C" __declspec(dllexport)
@@ -219,33 +222,39 @@ private:
     std::deque<Entry> h_;
 };
 
+using SteadyTime = std::chrono::steady_clock::time_point;
+
+struct ReceivedPacket {
+    wire::Packet packet{};
+    wire::UpsamplerPacket upsampler{};
+    SteadyTime received{};
+    uint64_t epoch = 0;
+};
+
+bool marked_hand(const wire::Packet& packet, int side) {
+    return (packet.flags & wire::kRoomSpace) && (packet.hands[side].flags & wire::kUpsampled);
+}
+
 // Latest packet, shared between the UDP thread and RunFrame.
 struct Inbox {
     std::mutex m;
-    wire::Packet packet{};
+    ReceivedPacket latest{};
     bool have = false;
-    std::chrono::steady_clock::time_point received{};
-    wire::Packet ahead{};  // the latest look-ahead packet (wire::kAhead), kept apart so it never hides a real one
-    bool have_ahead = false;
-    // Every real packet since RunFrame last looked, oldest first: over Wi-Fi they often come in bunches, and with only
-    // the latest kept, the ones in between were lost to the interpolation (Minty, 2026-12-07: 0% lost on the network,
-    // yet the driver saw one packet per ~25 ms of the Frame's 11).
-    std::deque<wire::Packet> backlog;
+    // Consume every capture in order, including datagrams delivered together between display frames.
+    std::deque<ReceivedPacket> backlog;
 };
 
 int64_t steady_ns(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
 }
 
+struct MotionStats {
+    unsigned queries = 0, resets = 0;
+    double age_ms = 0, lead_ms = 0;
+};
 // ------------------------------------------------------------------ Hand device
 
 class HandDevice : public vr::ITrackedDeviceServerDriver {
-    struct Sample {  // one camera frame for interpolation (smoothed, in the room)
-        int64_t ts, arrived;
-        HandState hs;
-        Pose aim;
-    };
-
 public:
     HandDevice(Side side, std::string profile) : side_(side), profile_(std::move(profile)) {}
 
@@ -358,12 +367,14 @@ public:
         log("%s render model -> %s", serial(), render_model_.c_str());
     }
 
-    // Called every frame from RunFrame with the newest hand (or tracked=false).
-    // `hmd`: the headset pose when the cameras saw the hand. `ts`: capture time (any clock; only differences used).
     uint32_t id() const { return id_; }
     // Where this hand's palm is in the room (no smoothing or prediction), from a packet; false if not tracked.
-    static bool palm_in_room(const wire::Hand& w, const vr::TrackedDevicePose_t& hmd, Vec3& out) {
+    static bool palm_in_room(const wire::Hand& w, const vr::TrackedDevicePose_t& hmd, Vec3& out, bool marked) {
         if (!w.tracked || !hmd.bPoseIsValid) return false;
+        if (marked) {
+            out = to_pose(w.joints[static_cast<int>(Joint::Palm)].pose).position;
+            return true;
+        }
         const auto& m = hmd.mDeviceToAbsoluteTracking.m;
         Pose head{{m[0][3], m[1][3], m[2][3]}, quat_from_matrix(m)};
         HandState hs = to_hand_state(w);
@@ -371,36 +382,45 @@ public:
         return true;
     }
 
-    // `yield`: a controller is in this hand; report the hand as not tracked and hand the role back right away.
-    // `ahead`/`ahead_ts`: the tracker's look-ahead for this hand (one camera frame later), if any.
-    // A packet that came in a bunch before the newest: placed, smoothed and added to the interpolation frames (only
-    // if it's newer than what's there), nothing sent to SteamVR. update() does the newest.
-    void ingest(const wire::Hand* w, const vr::TrackedDevicePose_t& hmd, int64_t ts, bool yield) {
-        if (id_ == vr::k_unTrackedDeviceIndexInvalid || yield || !w || !w->tracked || !hmd.bPoseIsValid) return;
-        if (!interp_buf_.empty() && ts <= interp_buf_.back().ts) return;
-        if (ts <= last_smoothed_ts_) return;
-        if (!have_pre_) {  // what was shown before this bunch, for the snap easing when the newest arrives
-            pre_buf_ = interp_buf_;
-            have_pre_ = true;
+    void ingest_motion(const ReceivedPacket& incoming, int side, bool suppress) {
+        const auto& packet = incoming.packet;
+        const auto& hand = packet.hands[side];
+        const bool marked = marked_hand(packet, side);
+        // A power-saving skip is neither a fresh measurement nor tracking loss.
+        if (!suppress && hand.tracked && (hand.flags & wire::kHeldSample)) return;
+        if (suppress || !hand.tracked || !marked) {
+            reconstructor_.untracked();
+            return;
         }
-        const auto& m = hmd.mDeviceToAbsoluteTracking.m;
-        Pose head{{m[0][3], m[1][3], m[2][3]}, quat_from_matrix(m)};
-        HandState hs = to_hand_state(*w);
-        thumb_frames_from_bend(hs, thumb_axis_);
-        Pose aim = head * to_pose(w->aim);
-        for (auto& j : hs.joints) j.pose = head * j.pose;
-        if (smooth_) {
-            smooth_meta(hs, ts);
-            smooth_aim(aim, ts);
+        const auto& motion = incoming.upsampler.hands[side];
+        upsampler::Sample sample;
+        sample.t_ns = packet.timestamp_ns;
+        sample.preset = (hand.flags & wire::kUpsamplerPresetMask) >> wire::kUpsamplerPresetShift;
+        sample.restart = (hand.flags & wire::kUpsamplerRestart) != 0;
+        sample.pose = upsampler::HandReconstructor::to_local(to_pose(motion.root), to_hand_state(hand));
+        auto vector = [](const auto& v) -> upsampler::Vec3d { return {v[0], v[1], v[2]}; };
+        sample.v = vector(motion.velocity);
+        sample.w = vector(motion.angular_velocity);
+        for (int k = 0; k < kJointCount; ++k) sample.joint_rates[k] = vector(motion.joint_rates[k]);
+        sample.tau_ms = motion.time_to_limit_ms;
+        if (reconstructor_.on_sample(sample)) {
+            sampled_hand_ = hand;
+            sample_ns_ = sample.t_ns;
         }
-        last_smoothed_ts_ = ts;
-        add_frame(hs, aim, ts, std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                    std::chrono::steady_clock::now().time_since_epoch()).count());
-        ++ingested_;
     }
 
-    void update(const wire::Hand* w, const vr::TrackedDevicePose_t& hmd, HandSampleStamp stamp, bool yield = false,
-                const wire::Hand* ahead = nullptr, int64_t ahead_ts = 0) {
+    void reset_motion_clock() {
+        reconstructor_.reset_clock();
+        ++stats_.resets;
+    }
+    void set_prediction_strength(int percent) { reconstructor_.set_prediction_strength(percent / 100.0); }
+    MotionStats take_motion_stats() {
+        stats_.resets += reconstructor_.take_query_resets();
+        return std::exchange(stats_, MotionStats{});
+    }
+    // `yield`: a controller is in this hand; report the hand as not tracked and hand the role back right away.
+    void update(const wire::Hand* w, const vr::TrackedDevicePose_t& hmd, HandSampleStamp stamp, bool yield,
+                const DisplayTiming& timing, bool marked, bool hmd_now_valid) {
         if (id_ == vr::k_unTrackedDeviceIndexInvalid) return;
         auto* in = vr::VRDriverInput();
         vr::DriverPose_t p{};
@@ -409,17 +429,25 @@ public:
         p.qRotation = {1, 0, 0, 0};
         p.deviceIsConnected = true;
 
-        const int64_t ts = stamp.capture_ns;
-        bool tracked = !yield && w && w->tracked && hmd.bPoseIsValid;
+        const bool hmd_valid = marked ? hmd_now_valid : hmd.bPoseIsValid;
+        std::optional<upsampler::Body> display_pose;
+        bool tracked = !yield && w && w->tracked && hmd_valid;
+        const bool held = tracked && (w->flags & wire::kHeldSample);
+        if (tracked && (marked || held)) {
+            display_pose = reconstructor_.query(timing.target_ns());
+            tracked = held || display_pose.has_value();
+        } else if (!tracked) {
+            reconstructor_.untracked();
+        }
         // Lost hand hold (lost_hand_hold_ms): a hand that was tracked a moment ago stays where it was shown, still, for
         // up to that long, with every control released. Not with a controller in the hand or no headset pose.
         const auto t = std::chrono::steady_clock::now();
-        const bool eligible = !yield && (!w || !(w->flags & wire::kControllerHeld)) && hmd.bPoseIsValid;
+        const bool eligible = !yield && (!w || !(w->flags & wire::kControllerHeld)) && hmd_valid;
         const bool hold = eligible && !tracked && short_hold_.allowed(stamp, steady_ns(t), hold_ns_);
         if (!eligible || (!tracked && !hold)) short_hold_.clear();
         if (hold && !holding_) {
             hold_start_ = t;
-            reset_motion();  // the hand comes back fresh, not blended from where it was held
+            reconstructor_.untracked();  // the hand comes back fresh, not blended from where it was held
         } else if (!hold && holding_) {
             const double ms = std::chrono::duration<double, std::milli>(t - hold_start_).count();
             if (ms >= 80) log("%s hand hold %.0f ms, %s", serial(), ms, tracked ? "recovered" : "released");
@@ -428,8 +456,9 @@ public:
         {
             // Dropout watch: log each gap over 200 ms with why the hand wasn't shown.
             const bool visible = tracked || hold;
-            const char* why = yield ? "controller in this hand" : !w ? "no fresh hand packets" : !w->tracked ? "tracker sent the hand as not tracked"
-                                                                        : "headset pose not valid";
+            const char* why = yield ? "controller in this hand" : !w ? "no fresh hand packets"
+                            : !w->tracked ? "tracker sent the hand as not tracked"
+                            : !hmd_valid ? "headset pose not valid" : "waiting for a motion sample";
             if (!visible && was_tracked_) { gap_start_ = t; gap_why_ = why; }
             if (visible && !was_tracked_ && gap_start_ != std::chrono::steady_clock::time_point{}) {
                 double ms = std::chrono::duration<double, std::milli>(t - gap_start_).count();
@@ -438,12 +467,10 @@ public:
             was_tracked_ = visible;
         }
         if (tracked) {
-            // Place the hand in the room with the head pose at capture time, then smooth it there: smoothing
-            // head-relative data would make the hands lag behind every head turn.
-            const auto& m = hmd.mDeviceToAbsoluteTracking.m;
-            Pose head{{m[0][3], m[1][3], m[2][3]}, quat_from_matrix(m)};
-            HandState hs = to_hand_state(*w);
-            thumb_frames_from_bend(hs, thumb_axis_);  // thumb bone frames from its bend plane (SteamVR's convention)
+            const auto& received = display_pose ? sampled_hand_ : *w;
+            HandState hs = to_hand_state(received);
+            Pose aim = to_pose(received.aim);
+            if (display_pose) hs = upsampler::HandReconstructor::compose(*display_pose, hs);
             if (fix_.reference_lengths && scale_to_hand_) {
                 // Reference proportions sized to this hand (slowly averaged: finger lengths barely change).
                 float k = std::clamp(steamvr_reference_scale(hs), 0.7f, 1.3f);
@@ -452,55 +479,17 @@ public:
             } else {
                 fix_.reference_scale = 1.0f;
             }
-            Pose aim = to_pose(w->aim);
-            for (auto& j : hs.joints) j.pose = head * j.pose;
-            aim = head * aim;
-            const HandState raw = hs;
-            const Pose raw_aim = aim;
-            if (smooth_) {
-                smooth_meta(hs, ts);
-                smooth_aim(aim, ts);
+            if (display_pose) {
+                aim = reconstructor_.aim_at_query(aim, *display_pose);
+            } else if (!marked) {
+                // Place an unmarked hand using the capture-time head pose.
+                const auto& m = hmd.mDeviceToAbsoluteTracking.m;
+                Pose head{{m[0][3], m[1][3], m[2][3]}, quat_from_matrix(m)};
+                for (auto& j : hs.joints) j.pose = head * j.pose;
+                aim = head * aim;
             }
-            last_smoothed_ts_ = ts;
-            // Look-ahead: the predicted frame's motion (raw prediction against this raw frame) added to the smoothed
-            // frame, so it's smoothed alike without stepping the filters with a guess.
-            Sample next{};
-            {   // Hand speed (smoothed frames), for how much of the look-ahead to use.
-                Vec3 wp = hs.joints[static_cast<int>(Joint::Wrist)].pose.position;
-                if (look_prev_ts_ && ts > look_prev_ts_ && ts - look_prev_ts_ < 200'000'000) {
-                    float v = length(wp - look_prev_wrist_) / (static_cast<float>(ts - look_prev_ts_) * 1e-9f);
-                    look_speed_ += 0.5f * (v - look_speed_);
-                }
-                if (ts != look_prev_ts_) {
-                    look_prev_wrist_ = wp;
-                    look_prev_ts_ = ts;
-                }
-            }
-            float look_w = std::clamp((look_speed_ - look_still_) / (look_full_ - look_still_), 0.0f, 1.0f);
-            bool use_ahead = ahead && interp_look_ && ahead_ts > ts;
-            if (use_ahead) {
-                HandState a = to_hand_state(*ahead);
-                thumb_frames_from_bend(a, thumb_axis_);
-                Pose aa = head * to_pose(ahead->aim);
-                auto carry = [look_w](const Pose& from, const Pose& to, const Pose& base) {
-                    Quat d = to.orientation * conjugate(from.orientation);
-                    if (d.w < 0) d = {-d.w, -d.x, -d.y, -d.z};
-                    d = {1 + (d.w - 1) * look_w, d.x * look_w, d.y * look_w, d.z * look_w};  // part of the turn
-                    Quat q = d * base.orientation;
-                    float n = std::sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
-                    if (n > 1e-6f) q = {q.w / n, q.x / n, q.y / n, q.z / n};
-                    return Pose{base.position + (to.position - from.position) * look_w, q};
-                };
-                next.ts = ahead_ts;
-                next.hs = hs;
-                for (int j = 0; j < kJointCount; ++j)
-                    next.hs.joints[j].pose = carry(raw.joints[j].pose, head * a.joints[j].pose, hs.joints[j].pose);
-                next.aim = carry(raw_aim, aa, aim);
-            }
-            // Interpolation: show the hand a fixed time behind the cameras, blended between the two camera frames
-            // around that moment, so it moves at an even pace every display frame. (The older prediction + glide,
-            // motion = predict, was removed 2026-11-23: it left 3-5 visible copies of a moving hand.)
-            interpolate(hs, aim, ts, use_ahead ? &next : nullptr);
+            // Apply thumb correction to the displayed pose, including held frames.
+            thumb_frames_from_bend(hs, thumb_axis_);
             // The device pose: where an Index controller held in this hand would be (games built for Index place their
             // hand from it; skeleton-driven games don't mind, since the skeleton is given relative to it). The
             // dashboard's laser is Meta's pointer ray (aim) on /pose/tip while the dashboard is open or no game runs
@@ -514,7 +503,7 @@ public:
             // device_pose = aim keeps the older way (the laser's pose as the device pose).
             const bool laser_on_tip = tip_ok_ && device_mode_ != DeviceMode::Aim;
             const bool hand_dev = index_pose || laser_on_tip;
-            const Pose dev = hand_dev ? index_device_pose(hs, fix_, index_offset_mm_, index_turn_deg_) : aim;
+            Pose dev = hand_dev ? index_device_pose(hs, fix_, index_offset_mm_, index_turn_deg_) : aim;
             // In a game, /pose/tip is the laser too (OpenXR's aim pose and most games' pointer come from it). It used
             // to be the device pose there, whose forward axis (an Index controller's raw pose) points down the handle:
             // lasers came out at ~90 degrees to the hand in games without hand support (users, 2026-12-08). Now Meta's
@@ -547,48 +536,13 @@ public:
             p.vecPosition[1] = dev.position.y;
             p.vecPosition[2] = dev.position.z;
             p.qRotation = to_vr(dev.orientation);
-            if (interp_vel_ > 0 || interp_ang_ > 0) {
-                // The interpolated motion's own velocity (smooth across camera frames), so SteamVR carries the hand on
-                // to the moment the frame is displayed, plus interp_predict_ms further (a pose that old).
-                // The Index-style pose moves with the hand: the aim's velocity plus the turn about the offset between them.
-                Vec3 v = hand_dev ? iv_ + cross(iw_ * (interp_ang_ > 0 ? 1.0f : 0.0f), dev.position - aim.position) : iv_;
-                const float vel[3] = {v.x, v.y, v.z}, ang[3] = {iw_.x, iw_.y, iw_.z};
-                for (int c = 0; c < 3; ++c) {
-                    p.vecVelocity[c] = vel[c] * interp_vel_;
-                    p.vecAngularVelocity[c] = ang[c] * interp_ang_;
-                }
-                // Not with the look-ahead: both push the hand ahead, and together they jitter (Minty, 2026-11-25).
-                int64_t nn = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                 std::chrono::steady_clock::now().time_since_epoch()).count();
-                bool looking = last_look_ns_ != 0 && nn - last_look_ns_ < 150'000'000;
-                p.poseTimeOffset = looking ? 0.0 : -interp_predict_ms_ * 1e-3;
-            }
-            {   // Motion evenness (logged every 10 s): how fast the shown hand moves in each third of the time between
-                // camera frames, and how often a SteamVR frame's step jumps or stalls against the one before.
-                // Even motion = similar speeds and few jumps/stalls; bursty motion = fast early, slow late.
-                auto tn = std::chrono::steady_clock::now();
-                if (mot_have_) {
-                    float dt = std::chrono::duration<float>(tn - mot_t_).count();
-                    float step = distance(aim.position, mot_pos_);
-                    if (dt > 0.002f && dt < 0.05f) {
-                        float sp = step / dt;
-                        if (sp > 0.10f) {  // moving at 10 cm/s or more
-                            float ph = std::chrono::duration<float, std::milli>(tn - ease_start_).count() /
-                                       std::max(gap_ms_, 1.0f);
-                            int bin = std::clamp(static_cast<int>(ph * 3), 0, 3);  // 3 = after the next frame was due
-                            mot_sp_[bin] += sp;
-                            ++mot_n_[bin];
-                            if (mot_prev_sp_ > 0.10f) {
-                                if (sp > 2.0f * mot_prev_sp_) ++mot_jumps_;
-                                else if (sp < 0.4f * mot_prev_sp_) ++mot_stalls_;
-                            }
-                        }
-                        mot_prev_sp_ = sp;
-                    }
-                }
-                mot_pos_ = aim.position;
-                mot_t_ = tn;
-                mot_have_ = true;
+            if (display_pose) {
+                // The pose already targets display time. Leave both velocities zero so SteamVR
+                // cannot extrapolate a changing reconstruction segment across a reversal.
+                p.poseTimeOffset = timing.lead_seconds;
+                ++stats_.queries;
+                stats_.age_ms += (timing.sender_now_ns - sample_ns_) * 1e-6;
+                stats_.lead_ms += (timing.target_ns() - sample_ns_) * 1e-6;
             }
             p.poseIsValid = true;
             p.result = vr::TrackingResult_Running_OK;
@@ -660,7 +614,7 @@ public:
                     debug_tx_.send(&debug_packet_, sizeof(debug_packet_));
                 }
             } else {
-                reset_motion();
+                reconstructor_.untracked();
                 p.poseIsValid = false;
                 p.result = vr::TrackingResult_Running_OutOfRange;
             }
@@ -718,67 +672,10 @@ public:
                     wrist.position.y, wrist.position.z, wrist.orientation.w, wrist.orientation.x, wrist.orientation.y,
                     wrist.orientation.z,
                     distance(tip, wr) * 1000, fix_.reference_scale, fix_.wrist_fit_deg, fix_.wrist_fit_mm);
-                if (mot_n_[0] + mot_n_[1] + mot_n_[2] + mot_n_[3] > 0) {
-                    auto avg = [&](int b) { return mot_n_[b] ? mot_sp_[b] / mot_n_[b] * 100 : 0.0f; };
-                    log("%s motion (moving frames only): speed in each third after a camera frame %.0f / %.0f / %.0f cm/s, "
-                        "%.0f once the next was overdue (%d frames); steps 2x the last %d, under 0.4x %d, of %d frames",
-                        serial(), avg(0), avg(1), avg(2), avg(3), mot_n_[3], mot_jumps_, mot_stalls_,
-                        mot_n_[0] + mot_n_[1] + mot_n_[2] + mot_n_[3]);
-                }
-                if (delay_n_ > 0)
-                    log("%s interpolation: shown %.0f ms behind the cameras' delivery (%.0f ms lateness allowance), %d "
-                        "frames carried on past a late camera frame, look-ahead used on %d%% of display frames, %d camera "
-                        "frames taken from packets that came in a bunch",
-                        serial(), delay_sum_ / delay_n_, late_ms_, interp_late_, look_frames_ * 100 / delay_n_, ingested_);
-                if (brake_strength_ > 0 && brake_all_ > 0)
-                    log("%s velocity braking (strength %.1f): velocity cut on %d%% of display frames (the hand slowing)",
-                        serial(), brake_strength_, brake_frames_ * 100 / brake_all_);
-                brake_frames_ = brake_all_ = 0;
-                if (clock_drops_ > 0)
-                    log("%s camera clock mapping: dropped %d times by %.1f ms on average (a quicker packet), eased in "
-                        "at 2%% instead of stepping the shown time", serial(), clock_drops_, clock_drop_sum_ / clock_drops_);
-                clock_drops_ = 0;
-                clock_drop_sum_ = 0;
-                if (vel_adaptive_ && adapt_n_ > 0)
-                    log("%s velocity window: adaptive 30-200 ms, quick 30 ms share %.0f%% on average", serial(),
-                        adapt_sum_ * 100 / adapt_n_);
-                adapt_sum_ = 0;
-                adapt_n_ = 0;
-                ingested_ = 0;
-                delay_sum_ = 0;
-                delay_n_ = interp_late_ = look_frames_ = 0;
-                for (int b = 0; b < 4; ++b) { mot_sp_[b] = 0; mot_n_[b] = 0; }
-                mot_jumps_ = mot_stalls_ = 0;
             }
             skel_n_ = skel_err_ = skel_bad_ = 0;
         }
     }
-
-    // Smoothing: Meta's hand pose filter (PoweredOneEuroFilterV3 on the root position, root rotation and joint
-    // rotations, with its preset) and a one-euro filter on the laser.
-    void set_smoothing(bool on, const MetaHandFilterPreset& p, OneEuroParams aim) {
-        smooth_ = on;
-        meta_root_pos_.set_params(p.root_pos);
-        meta_root_rot_.set_params(p.root_rot);
-        for (auto& f : meta_joint_rot_) f.set_params(p.joint_rot);
-        aim_pos_.set_params(aim);
-        aim_dir_.set_params(aim);
-    }
-    // Laser: Meta's system-pointer filter (ShellPointersUpsamplingV80) instead of the plain one-euro.
-    void set_pointer_filter(bool meta, const MetaHandFilterPreset& p) {
-        aim_meta_ = meta;
-        aim_mpos_.set_params(p.root_pos);
-        aim_mrot_.set_params(p.root_rot);
-    }
-
-    // Adaptive velocity window: below calm_mps of disagreement between the short- and long-window velocities the long
-    // one is used, from react_mps on the short one, blended in between.
-    void set_velocity_adapt(float calm_mps, float react_mps) {
-        vel_calm_ = std::max(calm_mps, 0.0f);
-        vel_react_ = std::max(react_mps, vel_calm_ + 0.01f);
-    }
-    void set_velocity_brake(float strength) { brake_strength_ = std::max(strength, 0.0f); }
-    void set_max_speed(float mps) { max_speed_ = mps > 0 ? mps : 3.5f; }
 
     // Debug skeleton view (debug_skeleton = 1): send this hand's joints and SteamVR skeleton to fht_handview.
     void set_debug_view(bool on) {
@@ -843,373 +740,12 @@ public:
     void set_ui_flags(uint32_t flags) { ui_flags_ = flags; }
     void set_shown(bool known, bool dashboard, bool game) { shown_known_ = known, shown_dash_ = dashboard, shown_game_ = game; }
 
-    void set_lookahead_blend(float ease_ms, float still_mps, float full_mps) {
-        look_ease_ms_ = ease_ms;
-        look_still_ = still_mps;
-        look_full_ = std::max(full_mps, still_mps + 0.01f);
-    }
-
-    // After a loss or a hold: the filters and the interpolation start over. thumb_axis_ is kept: the thumb's bend axis
-    // (in the hand's frame) is the same hand's after a loss, and forgetting it left the glove's thumb turned wrong after
-    // every re-find until the thumb bent (Minty).
-    void reset_motion() {
-        filters_ready_ = false;
-        aim_meta_ready_ = false;
-        meta_ready_ = false;
-        mot_have_ = false;
-        interp_buf_.clear();
-    }
-
     void set_lost_hand_hold(int milliseconds) {
         hold_ns_ = int64_t(std::clamp(milliseconds, 0, 3000)) * 1'000'000;
         if (!hold_ns_) short_hold_.clear();
     }
 
-    void set_interpolation(float delay_ms, float extrapolate_ms, float velocity, float predict_ms, bool lookahead,
-                           float angular = -1, float window_ms = 30) {
-        interp_look_ = lookahead;
-        interp_vel_ = velocity;
-        interp_ang_ = angular < 0 ? velocity : angular;
-        // window_ms < 0: adaptive (see velocity_at).
-        vel_adaptive_ = window_ms < 0;
-        vel_window_ns_ = vel_adaptive_ ? kVelShortNs : static_cast<int64_t>(std::clamp(window_ms, 5.0f, 200.0f) * 1e6f);
-        interp_predict_ms_ = predict_ms;
-        interp_delay_ms_ = delay_ms;
-        interp_extra_ms_ = extrapolate_ms;
-    }
-
-    // One camera frame into the interpolation (in the room, smoothed), arriving at `now`.
-    void add_frame(const HandState& hs, const Pose& aim, int64_t ts, int64_t now) {
-        if (!interp_buf_.empty() && ts < interp_buf_.back().ts) interp_buf_.clear();  // camera clock went back
-        double off = static_cast<double>(now - ts) * 1e-6;  // ms: arrival minus capture (plus a clock offset)
-        if (!interp_buf_.empty()) {
-            double cam_gap = static_cast<double>(ts - interp_buf_.back().ts) * 1e-6;
-            if (cam_gap > 5 && cam_gap < 150) {
-                gap_ms_ += 0.1f * (static_cast<float>(cam_gap) - gap_ms_);
-            }
-            double since = static_cast<double>(now - interp_buf_.back().arrived) * 1e-9;
-            double before = off_min_ + 0.5 * since;
-            off_min_ = std::min(before, off);  // the fastest delivery, creeping up 0.5 ms/s
-            if (before - off_min_ > 1.0) ++clock_drops_, clock_drop_sum_ += before - off_min_;
-        } else if (!interp_clock_ok_) {
-            off_min_ = off;
-        }
-        if (std::fabs(off - off_min_) > 500) off_min_ = off;  // clocks jumped
-        interp_clock_ok_ = true;
-        double late = std::min(off - off_min_, 60.0);  // a one-off hiccup mustn't push the delay up for long
-        late_ms_ = std::max(late, late_ms_ + 0.02 * (late - late_ms_) - 0.05);  // follows peaks, eases down
-        interp_buf_.push_back({ts, now, hs, aim});
-        // Keep the frames by time, not count: at 90 a second four frames are only ~33 ms, less than a stream's
-        // lateness allowance over Wi-Fi, so the shown time fell before the oldest frame and the hand stuck and
-        // jumped (Minty, 2026-12-07: juddery and bouncy over Steam Link at higher tracking frequencies).
-        while (interp_buf_.size() > 3 && (interp_buf_.size() > 48 || interp_buf_.back().ts - interp_buf_[1].ts > kInterpKeepNs))
-            interp_buf_.pop_front();
-        ease_start_ = std::chrono::steady_clock::now();  // for the motion log's phase bins
-    }
-
-    // Interpolation: keeps the last few camera frames (smoothed, in the room) with their capture times, and shows
-    // the pose at (now - delay) blended between the two frames around it. Capture times come from the camera clock
-    // (evenly 30 ms apart), mapped to this machine's clock by the fastest delivery seen, so late or bunched packets
-    // don't change the pace. delay (auto) = the usual lateness + one camera interval, just enough that a newer
-    // frame is almost always there; if one is late anyway, the motion carries on for up to interp_extra_ms.
-    // `ahead`: the look-ahead frame (after the newest real one), or null. With it the hand is shown about one camera
-    // interval sooner, blended from the newest real frame towards the predicted one.
-    void interpolate(HandState& hs, Pose& aim, int64_t ts, const Sample* ahead = nullptr) {
-        int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                          std::chrono::steady_clock::now().time_since_epoch()).count();
-        // A new camera frame replaces the look-ahead shown so far: keep the old frames to see what the hand showed.
-        std::deque<Sample> old_buf;
-        bool new_frame = interp_buf_.empty() || ts != interp_buf_.back().ts;
-        bool snap_check = new_frame && look_ease_ms_ > 0 && look_last_ok_ && !interp_buf_.empty();
-        if (snap_check) old_buf = have_pre_ && !pre_buf_.empty() ? pre_buf_ : interp_buf_;
-        if (new_frame) {
-            have_pre_ = false;
-            pre_buf_.clear();
-            add_frame(hs, aim, ts, now);
-        }
-        bool look = ahead && !interp_buf_.empty() && ahead->ts > interp_buf_.back().ts &&
-                    ahead->ts - interp_buf_.back().ts < 100'000'000;
-        // Look-aheads arrive a moment after their real frame: in between (and for a short gap) keep the short delay
-        // and carry on briefly instead of jumping back a camera interval.
-        if (look) last_look_ns_ = now;
-        bool look_recent = last_look_ns_ != 0 && now - last_look_ns_ < 150'000'000;
-        double target = interp_delay_ms_ > 0 ? interp_delay_ms_ : late_ms_ + (look_recent ? 0.0 : gap_ms_) + 2.0;
-        // Ease delay changes (a look-ahead starting or stopping moves it by a camera interval): up quickly, down
-        // slowly, so the hand never jumps in time.
-        if (delay_eased_ <= 0) delay_eased_ = target;
-        else delay_eased_ += (target > delay_eased_ ? 0.3 : 0.05) * (target - delay_eased_);
-        double delay = delay_eased_;
-        delay_sum_ += delay;
-        ++delay_n_;
-        if (look) ++look_frames_;
-        std::vector<const Sample*> seq;  // the real frames, then the look-ahead
-        for (const auto& smp : interp_buf_) seq.push_back(&smp);
-        if (look) seq.push_back(ahead);
-        // Show time on the camera clock. The clock mapping (the fastest delivery) drops at once whenever a packet
-        // comes in quicker than any lately; over Wi-Fi that's every few seconds, by several ms, and each drop moved
-        // the shown time forward in one go: a step in a fast-moving hand (Minty, 2026-12-07: judder on fast moves
-        // over Steam Link, none on the Frame, where delivery is steady and the mapping barely moves). So the shown
-        // time follows the mapping at most 2% faster or slower than real time, never in steps.
-        if (!off_show_set_ || std::fabs(off_min_ - off_show_) > 100) {
-            off_show_ = off_min_;
-            off_show_set_ = true;
-        } else {
-            double dt_ms = last_show_ns_ ? std::min(static_cast<double>(now - last_show_ns_) * 1e-6, 50.0) : 0.0;
-            double step = 0.02 * dt_ms;
-            off_show_ += std::clamp(off_min_ - off_show_, -step, step);
-        }
-        last_show_ns_ = now;
-        double show = static_cast<double>(now) - (off_show_ + delay) * 1e6;
-        bool late = false;
-        if (!eval_at(seq, show, hs, aim, late)) {
-            look_last_ok_ = false;
-            return;
-        }
-        if (late) ++interp_late_;
-        // Easing the snap: what the old frames and look-ahead would show now, against the new frames. The difference
-        // (plus what's left of the last one) is added back and eased out over look_ease_ms, instead of a jump.
-        if (snap_check) {
-            std::vector<const Sample*> os;
-            for (const auto& smp : old_buf) os.push_back(&smp);
-            if (look_last_.ts > old_buf.back().ts) os.push_back(&look_last_);
-            HandState ohs = hs;
-            Pose oaim = aim;
-            bool ol = false;
-            if (eval_at(os, show, ohs, oaim, ol)) {
-                apply_snap(ohs, oaim, now);  // the old view as it was shown, with its own easing
-                for (int j = 0; j < kJointCount; ++j) {
-                    snap_pos_[j] = ohs.joints[j].pose.position - hs.joints[j].pose.position;
-                    snap_rot_[j] = ohs.joints[j].pose.orientation * conjugate(hs.joints[j].pose.orientation);
-                }
-                snap_aim_ = {oaim.position - aim.position, oaim.orientation * conjugate(aim.orientation)};
-                snap_ns_ = now;
-            }
-        }
-        apply_snap(hs, aim, now);
-        look_last_ok_ = look;
-        if (look) look_last_ = *ahead;
-        velocity_at(seq, show);
-    }
-
-    // Adds what's left of the last snap correction (fading out over look_ease_ms).
-    void apply_snap(HandState& hs, Pose& aim, int64_t now) const {
-        if (!snap_ns_ || look_ease_ms_ <= 0) return;
-        float k = std::exp(-static_cast<float>(now - snap_ns_) * 1e-6f / look_ease_ms_);
-        if (k < 0.01f) return;
-        auto part = [k](Quat d) {
-            if (d.w < 0) d = {-d.w, -d.x, -d.y, -d.z};
-            Quat r{1 + (d.w - 1) * k, d.x * k, d.y * k, d.z * k};
-            float n = std::sqrt(r.w * r.w + r.x * r.x + r.y * r.y + r.z * r.z);
-            return n > 1e-6f ? Quat{r.w / n, r.x / n, r.y / n, r.z / n} : Quat{1, 0, 0, 0};
-        };
-        for (int j = 0; j < kJointCount; ++j) {
-            hs.joints[j].pose.position = hs.joints[j].pose.position + snap_pos_[j] * k;
-            hs.joints[j].pose.orientation = part(snap_rot_[j]) * hs.joints[j].pose.orientation;
-        }
-        aim.position = aim.position + snap_aim_.position * k;
-        aim.orientation = part(snap_aim_.orientation) * aim.orientation;
-    }
-
-    // The pose at `show` (camera clock) from the frames in `seq`: blended between the two around it, carried on
-    // past the newest for up to interp_extrapolate_ms (`late`), or held at the first/last. False if `seq` is empty.
-    bool eval_at(const std::vector<const Sample*>& seq, double show, HandState& hs, Pose& aim, bool& late) const {
-        if (seq.empty()) return false;
-        size_t ia = 0;
-        float t = 0;
-        if (!find_step(seq, show, ia, t, late)) {
-            const Sample& o = show < static_cast<double>(seq.front()->ts) ? *seq.front() : *seq.back();
-            hs = o.hs;
-            aim = o.aim;
-            return true;
-        }
-        const Sample* a = seq[ia];
-        const Sample* b = seq[ia + 1];
-        hs = b->hs;
-        for (int j = 0; j < kJointCount; ++j) hs.joints[j].pose = lerp_pose(a->hs.joints[j].pose, b->hs.joints[j].pose, t);
-        aim = lerp_pose(a->aim, b->aim, t);
-        return true;
-    }
-
-    bool find_step(const std::vector<const Sample*>& seq, double show, size_t& ia, float& t, bool& late) const {
-        late = false;
-        for (size_t i = 0; i + 1 < seq.size(); ++i)
-            if (static_cast<double>(seq[i]->ts) <= show && show <= static_cast<double>(seq[i + 1]->ts)) {
-                ia = i;
-                t = static_cast<float>((show - static_cast<double>(seq[i]->ts)) /
-                                       static_cast<double>(seq[i + 1]->ts - seq[i]->ts));
-                return true;
-            }
-        if (seq.size() >= 2 && show > static_cast<double>(seq.back()->ts)) {
-            // Newest frame is late: carry on along the last step for a little while, then hold.
-            ia = seq.size() - 2;
-            const Sample* a = seq[ia];
-            const Sample* b = seq.back();
-            double over = std::min((show - static_cast<double>(b->ts)) * 1e-6, static_cast<double>(interp_extra_ms_));
-            t = 1.0f + static_cast<float>(over * 1e6 / static_cast<double>(b->ts - a->ts));
-            late = true;
-            return true;
-        }
-        return false;
-    }
-
-    static Pose lerp_pose(const Pose& p, const Pose& q, float k) {
-        Quat qb = q.orientation;
-        if (p.orientation.w * qb.w + p.orientation.x * qb.x + p.orientation.y * qb.y + p.orientation.z * qb.z < 0)
-            qb = {-qb.w, -qb.x, -qb.y, -qb.z};
-        Quat r{p.orientation.w + (qb.w - p.orientation.w) * k, p.orientation.x + (qb.x - p.orientation.x) * k,
-               p.orientation.y + (qb.y - p.orientation.y) * k, p.orientation.z + (qb.z - p.orientation.z) * k};
-        float n = std::sqrt(r.w * r.w + r.x * r.x + r.y * r.y + r.z * r.z);
-        if (n > 1e-6f) r = {r.w / n, r.x / n, r.y / n, r.z / n};
-        else r = q.orientation;
-        return Pose{p.position + (q.position - p.position) * k, r};
-    }
-
-    // Braking (interp_velocity_brake): SteamVR carries the hand on with the velocity we give it, over Steam Link by
-    // tens of ms, and the measured velocity drops a moment after the hand stops: the hand ran past the stop and came
-    // back (Minty, 2026-12-07: "definitely overshoot"; interp_velocity = 0 cured it but felt laggy). While the hand
-    // speeds up or moves steadily it gets the full velocity; once its speed falls below 85% of the recent peak (which
-    // fades over 150 ms), the velocity given is cut by (speed / 85% of peak)^strength, so it stops where the hand did.
-    // Turning gets the same, on its own peak.
-    void brake() {
-        auto now = std::chrono::steady_clock::now();
-        float dt = brake_have_ ? std::chrono::duration<float>(now - brake_t_).count() : 0.0f;
-        brake_t_ = now;
-        brake_have_ = true;
-        if (brake_strength_ <= 0) return;
-        float fade = std::exp(-std::clamp(dt, 0.0f, 0.1f) / 0.15f);
-        auto cut = [&](Vec3& v, float& peak) {
-            float sp = length(v);
-            peak = std::max(sp, peak * fade);
-            float knee = 0.85f * peak;
-            if (peak < 1e-4f || sp >= knee) return 1.0f;
-            float k = std::pow(sp / knee, brake_strength_);
-            v = v * k;
-            return k;
-        };
-        float k = cut(iv_, brake_peak_v_);
-        cut(iw_, brake_peak_w_);
-        if (k < 0.99f) ++brake_frames_;
-        ++brake_all_;
-    }
-
-    // Velocity of the shown motion at `show` (iv_, iw_), for SteamVR's carry-on.
-    void velocity_at(const std::vector<const Sample*>& seq, double show) {
-        iv_ = iw_ = {};
-        size_t ia = 0;
-        float t = 0;
-        bool late = false;
-        if (!find_step(seq, show, ia, t, late)) return;
-        // Velocity of the shown motion: this step's, blended in from the previous step's over the step, so it doesn't
-        // jump at each camera frame (a jump would make SteamVR's carry-on step too). Capped like Meta's preset.
-        auto over = [&](size_t i, int64_t window_ns, Vec3& v, Vec3& w) {
-            // Over at least ~30 ms (one step at 30 a second; a few at 90): a single 11 ms step's velocity is three
-            // times as noisy, and SteamVR carries the hand on with it.
-            size_t j = i;
-            while (j > 0 && seq[i + 1]->ts - seq[j]->ts < window_ns) --j;
-            const Sample& p0 = *seq[j];
-            const Sample& p1 = *seq[i + 1];
-            float dt = static_cast<float>(p1.ts - p0.ts) * 1e-9f;
-            if (dt <= 1e-4f) return;
-            v = (p1.aim.position - p0.aim.position) * (1.0f / dt);
-            Quat d = p1.aim.orientation * conjugate(p0.aim.orientation);
-            if (d.w < 0) d = {-d.w, -d.x, -d.y, -d.z};
-            float sn = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
-            if (sn > 1e-6f) {
-                float ang = 2.0f * std::atan2(sn, d.w);
-                w = Vec3{d.x, d.y, d.z} * (ang / sn / dt);
-            }
-        };
-        // Adaptive (the PC's auto): velocity over 30 ms and over 200 ms. While they agree (a still hand, or a steady
-        // sweep) the calm 200 ms one is used, so Steam Link's long carry-on doesn't turn its wobble into vibration;
-        // when they disagree (the hand starts, stops or turns) the quick 30 ms one is, so the hand doesn't trail or
-        // overshoot. The same idea as the one-euro filter: smooth when calm, quick when it matters.
-        auto step_vel = [&](size_t i, Vec3& v, Vec3& w) {
-            if (!vel_adaptive_) return over(i, vel_window_ns_, v, w);
-            Vec3 vs{}, ws{}, vl{}, wl{};
-            over(i, kVelShortNs, vs, ws);
-            over(i, kVelLongNs, vl, wl);
-            float k = std::clamp((length(vs - vl) - vel_calm_) / (vel_react_ - vel_calm_), 0.0f, 1.0f);
-            k = k * k * (3 - 2 * k);
-            v = vl + (vs - vl) * k;
-            w = wl + (ws - wl) * k;
-            adapt_sum_ += k;
-            ++adapt_n_;
-        };
-        Vec3 vc{}, wc{}, vp{}, wp{};
-        step_vel(ia, vc, wc);
-        if (ia > 0) step_vel(ia - 1, vp, wp);
-        else vp = vc, wp = wc;
-        float k = std::clamp(t, 0.0f, 1.0f);
-        iv_ = vp + (vc - vp) * k;
-        iw_ = wp + (wc - wp) * k;
-        float sp = length(iv_);
-        if (sp > max_speed_) iv_ = iv_ * (max_speed_ / sp);
-        if (t > 1.0f) iv_ = iw_ = {};  // already carrying on past a late frame: don't add more
-        brake();
-    }
 private:
-    // Meta's way: filter the wrist position, the wrist rotation and every joint's rotation (relative to the wrist)
-    // with the powered one-euro filter, then rebuild each finger from its filtered rotations and its own bone
-    // lengths. Finger jitter is smoothed as rotation, like the Quest; knuckle bases stay where the tracker put them.
-    void smooth_meta(HandState& hs, int64_t ts) {
-        if (!meta_ready_) {
-            meta_root_pos_.reset();
-            meta_root_rot_.reset();
-            for (auto& f : meta_joint_rot_) f.reset();
-            meta_ready_ = true;
-        }
-        const Pose wrist = hs.joints[static_cast<int>(Joint::Wrist)].pose;
-        const Quat inv = conjugate(wrist.orientation);
-        std::array<Vec3, kJointCount> lp;
-        std::array<Quat, kJointCount> lq;
-        for (int j = 0; j < kJointCount; ++j) {
-            lp[j] = rotate(inv, hs.joints[j].pose.position - wrist.position);
-            lq[j] = inv * hs.joints[j].pose.orientation;
-            if (j != static_cast<int>(Joint::Wrist)) lq[j] = meta_joint_rot_[j].filter(lq[j], ts);
-        }
-        rebuild_chains(lp, lq);
-        Vec3 wp = meta_root_pos_.filter(wrist.position, ts);
-        Quat wq = meta_root_rot_.filter(wrist.orientation, ts);
-        lq[static_cast<int>(Joint::Wrist)] = {};
-        for (int j = 0; j < kJointCount; ++j) hs.joints[j].pose = {wp + rotate(wq, lp[j]), wq * lq[j]};
-    }
-
-    // Finger chains from wrist-relative joint rotations: each joint sits one (tracked) bone length along its parent's
-    // -Z. Knuckle bases stay where they are. Bone lengths are measured before anything moves.
-    static void rebuild_chains(std::array<Vec3, kJointCount>& lp, const std::array<Quat, kJointCount>& lq) {
-        auto chain = [&](Joint first, int count) {
-            int a = static_cast<int>(first);
-            float len[5];
-            for (int k = 1; k < count; ++k) len[k] = length(lp[a + k] - lp[a + k - 1]);
-            for (int k = 1; k < count; ++k) lp[a + k] = lp[a + k - 1] + rotate(lq[a + k - 1], Vec3{0, 0, -len[k]});
-        };
-        chain(Joint::ThumbMetacarpal, 4);
-        for (Joint f : {Joint::IndexMetacarpal, Joint::MiddleMetacarpal, Joint::RingMetacarpal, Joint::LittleMetacarpal})
-            chain(f, 5);
-    }
-
-    // One-euro on the laser (origin and direction, room space).
-    void smooth_aim(Pose& aim, int64_t ts) {
-        if (!filters_ready_) {
-            aim_pos_.reset();
-            aim_dir_.reset();
-            filters_ready_ = true;
-        }
-        if (aim_meta_) {
-            if (!aim_meta_ready_) {
-                aim_mpos_.reset();
-                aim_mrot_.reset();
-                aim_meta_ready_ = true;
-            }
-            aim = {aim_mpos_.filter(aim.position, ts), aim_mrot_.filter(aim.orientation, ts)};
-            return;
-        }
-        Vec3 dir = rotate(aim.orientation, {0, 0, -1});
-        Vec3 o = aim_pos_.filter(aim.position, ts);
-        dir = normalize(aim_dir_.filter(dir, ts), dir);
-        aim = {o, look_rotation(dir, {0, 1, 0})};
-    }
-
     static Quat quat_from_matrix(const float m[3][4]) {
         float tr = m[0][0] + m[1][1] + m[2][2];
         Quat q;
@@ -1266,71 +802,13 @@ private:
     int role_changes_ = 0;
     bool scale_to_hand_ = true;
     ThumbAxis thumb_axis_;
+    upsampler::HandReconstructor reconstructor_;
+    wire::Hand sampled_hand_{};
+    int64_t sample_ns_ = 0;
+    MotionStats stats_;
     float ref_scale_ = 0;
-    bool smooth_ = true, filters_ready_ = false;
-    OneEuroVec3 aim_pos_, aim_dir_;
-    bool meta_ready_ = false;
-    bool interp_clock_ok_ = false;
-    float interp_delay_ms_ = 0, interp_extra_ms_ = 20, interp_vel_ = 1, interp_predict_ms_ = 0;
-    static constexpr int64_t kInterpKeepNs = 200'000'000;  // frames kept for interpolation (beyond the newest)
-    int64_t last_smoothed_ts_ = 0;  // the newest frame through the smoothing filters (bunched packets go in order)
-    int ingested_ = 0;              // frames added from a bunch (before the newest), for the interpolation log
-    std::deque<Sample> pre_buf_;    // the frames as they were before a bunch's first ingest()
-    bool have_pre_ = false;
-    int64_t vel_window_ns_ = 30'000'000;  // shown velocity measured over at least this (interp_velocity_window_ms)
-    static constexpr int64_t kVelShortNs = 30'000'000, kVelLongNs = 200'000'000;
-    bool vel_adaptive_ = false;           // interp_velocity_window_ms = auto on a PC
-    float vel_calm_ = 0.05f, vel_react_ = 0.40f;  // interp_velocity_adapt_calm_mps / _react_mps
-    double adapt_sum_ = 0;                // quick-window share, for the log
-    int adapt_n_ = 0;
-    float interp_ang_ = 1;                // turn rate given to SteamVR, as a share (interp_angular_velocity)
-    bool interp_look_ = true;       // use the tracker's look-aheads (interp_lookahead)
-    // Look-ahead blending: how much of the prediction to use by hand speed (none when still: a still hand has no lag
-    // to hide, only the prediction's noise), and easing the step when the real frame replaces the prediction.
-    float max_speed_ = 3.5f;
     bool debug_view_ = false, debug_ok_ = false, debug_was_valid_ = false;
-    UdpSocket debug_tx_;        // cap on the shown hand's velocity (max_hand_speed_mps; Meta's preset value)
-    float look_ease_ms_ = 30, look_still_ = 0.05f, look_full_ = 0.20f;
-    float look_speed_ = 0;          // smoothed wrist speed of the real (smoothed) frames, m/s
-    Vec3 look_prev_wrist_{};
-    int64_t look_prev_ts_ = 0;
-    Sample look_last_{};            // the look-ahead last used (to see what the hand showed before a new frame)
-    bool look_last_ok_ = false;
-    std::array<Vec3, kJointCount> snap_pos_{};  // what a new frame moved each joint by (eased out)
-    std::array<Quat, kJointCount> snap_rot_{};
-    Pose snap_aim_{};
-    int64_t snap_ns_ = 0;
-    double delay_eased_ = 0;        // the delay actually used (eased towards the target)
-    int64_t last_look_ns_ = 0;      // when a look-ahead was last usable
-    int look_frames_ = 0;           // display frames that used a look-ahead (for the log)
-    Vec3 iv_{}, iw_{};  // velocity of the shown (interpolated) aim pose, m/s and rad/s
-    float brake_strength_ = 0;            // interp_velocity_brake (0 = off)
-    float brake_peak_v_ = 0, brake_peak_w_ = 0;
-    std::chrono::steady_clock::time_point brake_t_{};
-    bool brake_have_ = false;
-    int brake_frames_ = 0, brake_all_ = 0;  // for the log
-    std::deque<Sample> interp_buf_;
-    double off_min_ = 0, late_ms_ = 0, delay_sum_ = 0;
-    double off_show_ = 0;                 // off_min_ as the shown time follows it (no steps; see interpolate)
-    bool off_show_set_ = false;
-    int64_t last_show_ns_ = 0;
-    int clock_drops_ = 0;                 // clock mapping drops over 1 ms, for the log
-    double clock_drop_sum_ = 0;
-    int delay_n_ = 0, interp_late_ = 0;
-    float gap_ms_ = 33;
-    // Motion evenness check (see update()).
-    bool mot_have_ = false;
-    Vec3 mot_pos_{};
-    std::chrono::steady_clock::time_point mot_t_{};
-    float mot_prev_sp_ = 0, mot_sp_[4] = {};
-    int mot_n_[4] = {}, mot_jumps_ = 0, mot_stalls_ = 0;
-    std::chrono::steady_clock::time_point ease_start_{};  // last new camera frame (motion log phase bins)
-    bool aim_meta_ = true, aim_meta_ready_ = false;
-    VelocityOneEuroVec3 aim_mpos_;
-    VelocityOneEuroQuat aim_mrot_;
-    VelocityOneEuroVec3 meta_root_pos_;
-    VelocityOneEuroQuat meta_root_rot_;
-    std::array<VelocityOneEuroQuat, kJointCount> meta_joint_rot_;
+    UdpSocket debug_tx_;
     bool was_tracked_ = false;
     std::chrono::steady_clock::time_point gap_start_{};
     const char* gap_why_ = "";
@@ -1509,6 +987,7 @@ public:
                 load_settings(false);
                 apply_hand_settings();
             }
+            read_display_properties();
             // Settings nothing here reads: usually a typo, or a tracker setting (handtracking.conf) put in driver.txt.
             // Checked from 10 s in, once the hands exist and have read theirs; each problem is logged once.
             if (now - started_ > std::chrono::seconds(10)) {
@@ -1520,20 +999,18 @@ public:
             }
             manage_handview(now);
         }
-        wire::Packet pkt, ahead;
-        std::deque<wire::Packet> backlog;
-        bool fresh, have_ahead;
+        ReceivedPacket latest;
+        std::deque<ReceivedPacket> backlog;
+        bool fresh;
         std::chrono::steady_clock::time_point received_at;
         {
             std::lock_guard<std::mutex> l(inbox_.m);
-            pkt = inbox_.packet;
-            received_at = inbox_.received;
-            fresh = inbox_.have && now - inbox_.received < std::chrono::milliseconds(stale_ms_);
-            // A look-ahead only goes with the real packet it was made from (same sequence).
-            have_ahead = fresh && inbox_.have_ahead && inbox_.ahead.sequence == pkt.sequence;
-            if (have_ahead) ahead = inbox_.ahead;
+            latest = inbox_.latest;
+            received_at = latest.received;
+            fresh = inbox_.have && now - received_at < std::chrono::milliseconds(stale_ms_);
             backlog.swap(inbox_.backlog);
         }
+        const auto& pkt = latest.packet;
         for (auto& hand : hands_)
             if (hand) hand->set_ui_flags(fresh ? pkt.flags : 0u);
         // How old is this hand data? Its timestamp is the camera exposure (Frame's CLOCK_MONOTONIC). On the Frame
@@ -1609,8 +1086,7 @@ public:
                         ar.c_str(), ca.c_str(), ru.c_str());
                 uint32_t sent = seq_sent_.exchange(0), lost = seq_lost_.exchange(0);
                 if (sent > 0)
-                    log("network: %u of %u hand packets lost on the way (%.0f%%)%s", lost, sent, 100.0 * lost / sent,
-                        wire_compact_ ? "" : "; the Frame sends the old, larger packets (update it)");
+                    log("network: %u of %u hand packets lost on the way (%.0f%%)", lost, sent, 100.0 * lost / sent);
             }
             if (late_n_ > 0)
                 log("network: hand packets arrive %.1f ms late on average, %.0f ms worst (vs the quickest; now counted in the age)",
@@ -1701,7 +1177,7 @@ public:
                 hmd = hmd_now;
             }
         }
-        if (fresh && (pkt.flags & wire::kRoomSpace) && use_room_space_) {
+        if (fresh && (pkt.flags & wire::kRoomSpace)) {
             // The Frame already placed the hands in the room with its head pose at capture (the PC shares its
             // tracking space): use them as they are, as if the head sat at the room's origin.
             hmd = hmd_now;
@@ -1801,27 +1277,45 @@ public:
                         own_held_[s] ? "" : " (reported by the Frame)", side);
             }
         }
-        // Packets that arrived since the last frame, before the newest: each into the interpolation in order, so a
-        // bunch delivered together leaves no gap. Placed with the head pose at their own capture (room-space packets
-        // need none).
-        if (fresh)
-            for (const wire::Packet& b : backlog) {
-                if (b.sequence == pkt.sequence || b.timestamp_ns >= pkt.timestamp_ns) continue;
-                vr::TrackedDevicePose_t bh = hmd;
-                if (!((b.flags & wire::kRoomSpace) && use_room_space_) && head_at_capture_) {
-                    double earlier = (pkt.timestamp_ns - b.timestamp_ns) * 1e-9;
-                    auto when = now - std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                                          std::chrono::duration<double>(age_s + earlier));
-                    if (!head_history_.at(when, bh)) bh = hmd;
+        // Process every capture, including the newest, once. Each clock observation uses that datagram's arrival.
+        if (fresh) {
+            for (const auto& incoming : backlog) {
+                const bool epoch_changed = receiver_epoch_ != incoming.epoch;
+                if (epoch_changed) {
+                    receiver_epoch_ = incoming.epoch;
+                    sender_clock_ = {};
                 }
+                const bool clock_jump = incoming.upsampler.send_ns != 0 &&
+                    sender_clock_.observe(incoming.upsampler.send_ns, steady_ns(incoming.received));
+                if (epoch_changed || clock_jump)
+                    for (auto& hand : hands_)
+                        if (hand) hand->reset_motion_clock();
                 for (int s = 0; s < 2; ++s)
-                    if (hands_[s]) hands_[s]->ingest(&b.hands[s], bh, b.timestamp_ns, yield[s]);
+                    if (hands_[s]) hands_[s]->ingest_motion(incoming, s, yield[s] || !hmd_now.bPoseIsValid);
             }
+        }
+        const DisplayTiming timing{sender_clock_.now_sender(steady_ns(std::chrono::steady_clock::now())),
+                                   display_hz_, vsync_to_photons_};
         for (int s = 0; s < 2; ++s)
             if (hands_[s])
                 hands_[s]->update(fresh ? &pkt.hands[s] : nullptr, hmd,
                                   HandSampleStamp{pkt.sequence, pkt.timestamp_ns, steady_ns(received_at), 0}, yield[s],
-                                  have_ahead && ahead.hands[s].tracked ? &ahead.hands[s] : nullptr, ahead.timestamp_ns);
+                                  timing, fresh && marked_hand(pkt, s), hmd_now.bPoseIsValid);
+        if (now - last_motion_log_ >= std::chrono::seconds(60)) {
+            last_motion_log_ = now;
+            MotionStats total;
+            for (auto& hand : hands_) {
+                if (!hand) continue;
+                const auto stats = hand->take_motion_stats();
+                total.queries += stats.queries;
+                total.resets += stats.resets;
+                total.age_ms += stats.age_ms;
+                total.lead_ms += stats.lead_ms;
+            }
+            if (total.queries)
+                log("motion: %.1f Hz display, %.1f ms mean sample age, %.1f ms mean prediction lead, %u hand timing resets",
+                    display_hz_, total.age_ms / total.queries, total.lead_ms / total.queries, total.resets);
+        }
     }
 
     // Controllers and hands together, per hand (rules in output/controller_handover.h): finds each side's
@@ -1896,12 +1390,31 @@ public:
             }
             ctl_have_[s] = have;
             ctl_room_[s] = cp;
-            bool seen = pkt && HandDevice::palm_in_room(pkt->hands[s], hmd, palm);
+            bool seen = pkt && HandDevice::palm_in_room(pkt->hands[s], hmd, palm, marked_hand(*pkt, s));
             yield[s] = held_[s].update(now, have, cp, cv, seen, palm, cd);
         }
     }
 
 private:
+    void read_display_properties() {
+        auto* properties = vr::VRProperties();
+        const auto hmd = properties->TrackedDeviceToPropertyContainer(vr::k_unTrackedDeviceIndex_Hmd);
+        vr::ETrackedPropertyError error;
+        display_hz_ = properties->GetFloatProperty(hmd, vr::Prop_DisplayFrequency_Float, &error);
+        if (error != vr::TrackedProp_Success || !std::isfinite(display_hz_) || display_hz_ < 1e-9) {
+            display_hz_ = 90;
+            if (!frequency_fallback_logged_) log("motion: HMD display frequency unavailable, using 90 Hz");
+            frequency_fallback_logged_ = true;
+        }
+        vsync_to_photons_ = properties->GetFloatProperty(hmd, vr::Prop_SecondsFromVsyncToPhotons_Float, &error);
+        if (error != vr::TrackedProp_Success || !std::isfinite(vsync_to_photons_) ||
+            vsync_to_photons_ < 0 || vsync_to_photons_ >= 1e9) {
+            vsync_to_photons_ = 0;
+            if (!photons_fallback_logged_) log("motion: HMD vsync-to-photons unavailable, using 0 ms");
+            photons_fallback_logged_ = true;
+        }
+    }
+
     void load_settings(bool first) {
         if (first) cfg_.load(settings_path());  // missing file = defaults
         if (first) {
@@ -1917,11 +1430,11 @@ private:
         handover_settle_ms_ = std::max(0, cfg_.get_int("handover_settle_ms", 500));
         stream_start_ms_ = std::max(0, cfg_.get_int("stream_start_ms", 5000));
         head_at_capture_ = cfg_.get_bool("head_pose_at_capture", true);
-        use_room_space_ = cfg_.get_bool("use_room_space_hands", true);
         pc_detect_controllers_ = cfg_.get_bool("pc_detect_controllers", false);
         head_port_ = static_cast<uint16_t>(cfg_.get_int("head_pose_port", wire::kDefaultHeadPort));
         assumed_capture_to_send_s_ = cfg_.get_int("assumed_frame_latency_ms", 40) * 1e-3;
         controllers_with_hands_ = cfg_.get_bool("controllers_with_hands", true);
+        prediction_strength_ = std::clamp(cfg_.get_int("prediction_strength_pct", 50), 0, 100);
         HeldSettings hs;
         hs.hold_radius_m = static_cast<float>(cfg_.get_double("controller_hold_radius_m", 0.15));
         hs.moving_mps = static_cast<float>(cfg_.get_double("controller_moving_mps", 0.10));
@@ -1936,17 +1449,6 @@ private:
 
     void apply_hand_settings() {
         std::string lengths = cfg_.get_string("skeleton_lengths", "reference_scaled");
-        std::string preset = cfg_.get_string("meta_filter_preset", "vr");
-        MetaHandFilterPreset mp = meta_hand_filter_preset(preset);
-        for (auto [key, dst] : {std::pair<const char*, PoweredOneEuroParams<float>*>{"meta_root_pos", &mp.root_pos},
-                                {"meta_root_rot", &mp.root_rot}, {"meta_joint_rot", &mp.joint_rot}}) {
-            std::string v = cfg_.get_string(key, "");
-            if (!v.empty() && !dst->parse(v)) log("%s: expected 7 numbers, ignoring '%s'", key, v.c_str());
-        }
-        OneEuroParams aim_p;
-        aim_p.min_cutoff_hz = static_cast<float>(cfg_.get_double("aim_min_cutoff_hz", 1.0));
-        aim_p.beta = static_cast<float>(cfg_.get_double("aim_beta", 1.5));
-        bool smooth = cfg_.get_bool("smooth", true);
         bool system_button = cfg_.get_bool("system_button", on_frame_);
         std::string model = cfg_.get_string("render_model", "{fht}fht_hand_invisible");
         for (int s = 0; s < 2; ++s) {
@@ -1979,31 +1481,13 @@ private:
             f.finger_length = static_cast<float>(cfg_.get_double("finger_length", 1.0));
             f.tracked_blend = static_cast<float>(cfg_.get_double("skeleton_blend", 0.0));
             hands_[s]->set_fix(f);
+            hands_[s]->set_prediction_strength(prediction_strength_);
             hands_[s]->set_lengths(lengths == "reference_scaled");
             hands_[s]->set_system_button(system_button);
             hands_[s]->set_priorities(cfg_.get_int("hand_priority_tracked", 1000), cfg_.get_int("hand_priority_lost", -1000));
-            hands_[s]->set_smoothing(smooth, mp, aim_p);
-            // The laser uses Meta's system-pointer filter by default (aim_filter = meta_pointer); classic = one-euro.
-            // Anything but "classic" means Meta's filter: "meta" used to fall through to classic (a jittery laser).
-            hands_[s]->set_pointer_filter(cfg_.get_string("aim_filter", "meta_pointer") != "classic",
-                                          meta_hand_filter_preset("pointer"));
-            hands_[s]->set_interpolation(static_cast<float>(cfg_.get_double("interp_delay_ms", 0)),
-                                         static_cast<float>(cfg_.get_double("interp_extrapolate_ms", 20)),
-                                         interp_velocity_setting(),
-                                         static_cast<float>(cfg_.get_double("interp_predict_ms", 0)),
-                                         cfg_.get_bool("interp_lookahead", true),
-                                         interp_auto_setting("interp_angular_velocity", -1.0f, 0.0f),
-                                         interp_window_setting());
-            hands_[s]->set_velocity_brake(interp_auto_setting("interp_velocity_brake", 0.0f, 2.0f));
-            hands_[s]->set_velocity_adapt(static_cast<float>(cfg_.get_double("interp_velocity_adapt_calm_mps", 0.05)),
-                                          static_cast<float>(cfg_.get_double("interp_velocity_adapt_react_mps", 0.40)));
-            hands_[s]->set_max_speed(static_cast<float>(cfg_.get_double("max_hand_speed_mps", mp.max_speed[0])));
             // The hand model (fht_handview, on the Frame) is fed the same way as the debug skeleton view.
             hands_[s]->set_debug_view(cfg_.get_bool("debug_skeleton", false) || hand_model_wanted());
             hands_[s]->set_lost_hand_hold(cfg_.get_int("lost_hand_hold_ms", 0));
-            hands_[s]->set_lookahead_blend(static_cast<float>(cfg_.get_double("interp_lookahead_ease_ms", 30)),
-                                           static_cast<float>(cfg_.get_double("interp_lookahead_still_mps", 0.05)),
-                                           static_cast<float>(cfg_.get_double("interp_lookahead_full_mps", 0.20)));
             hands_[s]->set_swipe_accel(static_cast<float>(cfg_.get_double("swipe_accel_s", 0)),
                                        static_cast<float>(cfg_.get_double("swipe_accel_start", 0.4)));
             hands_[s]->set_render_model(cfg_.get_string(std::string("render_model_") + (s ? "right" : "left"), model));
@@ -2020,27 +1504,30 @@ private:
                                        v3("index_pose_offset"), v3("index_pose_turn"));
             hands_[s]->set_grip(v3("grip_offset"), v3("grip_turn"));
         }
-        log("hand settings: smoothing %s (Meta's %s preset), skeleton lengths %s", smooth ? "on" : "off", preset.c_str(),
-            lengths.c_str());
-        if (cfg_.get_string("motion", "interpolate") != "interpolate")
-            log("motion = %s: removed (2026-11-23); hands are always interpolated", cfg_.get_string("motion", "").c_str());
     }
 
     void receive_loop() {
         char buf[4096];
         uint32_t bad = 0;
+        bool version_logged = false;
         while (running_) {
             uint32_t from = 0;
             int n = sock_.recv(buf, sizeof(buf), 100, &from);
             if (n <= 0) continue;
+            const auto t = std::chrono::steady_clock::now();
             wire::Packet p;
-            if (!read_packet(buf, n, p)) {
-                if (bad++ % 500 == 0) log("ignored %d-byte packet (wrong program or version?)", n);
+            wire::UpsamplerPacket upsampler;
+            if (!read_packet(buf, n, p, &upsampler)) {
+                if (incompatible_packet(buf, n)) {
+                    if (!version_logged) log("Install matching UmeFrame versions on the Frame and PC (compact v5 required)");
+                    version_logged = true;
+                } else if (bad++ % 500 == 0) {
+                    log("ignored %d-byte packet (wrong program or version?)", n);
+                }
                 continue;
             }
             // Stay with the Frame we're getting hands from; another one (a second setup on the network) is taken only
             // once ours has been quiet for 3 s (it restarted on another address, or it's gone). No settings needed.
-            auto t = std::chrono::steady_clock::now();
             uint32_t cur = hand_sender_.load();
             if (from && cur && from != cur && t - sender_at_ < std::chrono::seconds(3)) {
                 if (t - other_logged_ > std::chrono::seconds(30)) {
@@ -2063,44 +1550,32 @@ private:
                 sender_at_ = t;
             }
             std::lock_guard<std::mutex> l(inbox_.m);
-            // Lost on the way: gaps in the real packets' sequence numbers (look-aheads share their real one's).
+            const auto& latest = inbox_.latest;
+            const bool new_epoch = (from && cur && from != cur) ||
+                (p.timestamp_ns < latest.packet.timestamp_ns && t - latest.received > std::chrono::seconds(2));
+            if (new_epoch) {
+                ++inbox_.latest.epoch;
+                inbox_.backlog.clear();
+            } else if (inbox_.have && upsampler.send_ns && latest.upsampler.send_ns &&
+                       (upsampler.send_ns <= latest.upsampler.send_ns || p.timestamp_ns < latest.packet.timestamp_ns)) {
+                continue;  // Reordered within the current sender's timeline.
+            }
+            // Lost on the way: gaps in the packets' sequence numbers.
             if (seq_have_ && p.sequence > seq_last_ && p.sequence - seq_last_ < 10000) {
                 seq_sent_ += p.sequence - seq_last_;
                 seq_lost_ += p.sequence - seq_last_ - 1;
             }
             if (!seq_have_ || p.sequence > seq_last_ || seq_last_ - p.sequence > 10000) seq_last_ = p.sequence;
             seq_have_ = true;
-            if (n != static_cast<int>(sizeof(wire::Packet))) wire_compact_ = true;
-            inbox_.packet = p;
+            inbox_.latest = {p, upsampler, t, latest.epoch};
             inbox_.have = true;
-            inbox_.received = std::chrono::steady_clock::now();
-            inbox_.backlog.push_back(p);
+            inbox_.backlog.push_back(inbox_.latest);
             while (inbox_.backlog.size() > 16) inbox_.backlog.pop_front();
         }
     }
 
     // The hand model on the Frame (hand_model in driver.txt): drawn by fht_handview, which the Frame's driver starts
     // with SteamVR and which reads its look from driver.txt too. The PC has no fht_handview.
-    // interp_velocity, interp_angular_velocity, interp_velocity_window_ms: auto (default) differs by where we run.
-    // Over Steam Link SteamVR predicts much further ahead, so the velocity's small wobbles were multiplied into a
-    // vibrating hand (Minty, 2026-12-07: velocity off "completely solved it" but felt laggy). On a PC auto = velocity
-    // on, turning off (it swings the fingertips most), measured over 200 ms: "hands feel smooth, and it feels like a
-    // reasonable amount of latency". A tester found that laggy (2026-12-07), so the PC's window is now adaptive
-    // (30-200 ms, see velocity_at). On the Frame: velocity and turning on, over 30 ms. A number is used as it is.
-    // PC auto = half the velocity (Minty, 2026-12-07: with braking and react 0.4 "a nice balance"; full velocity
-    // overshot stops over Steam Link, none felt laggy).
-    float interp_velocity_setting() { return interp_auto_setting("interp_velocity", 1.0f, 0.5f); }
-    // interp_velocity_window_ms: auto = 30 on the Frame, adaptive on a PC; "adaptive" on either (-1); or a number.
-    float interp_window_setting() {
-        if (cfg_.get_string("interp_velocity_window_ms", "auto") == "adaptive") return -1.0f;
-        return interp_auto_setting("interp_velocity_window_ms", 30.0f, -1.0f);
-    }
-    float interp_auto_setting(const char* key, float frame_value, float pc_value) {
-        std::string v = cfg_.get_string(key, "auto");
-        if (v == "auto" || v.empty()) return on_frame_ ? frame_value : pc_value;
-        return static_cast<float>(std::atof(v.c_str()));
-    }
-
     bool hand_model_wanted() {
         std::string m = cfg_.get_string("hand_model", "ghost");
         // Read by fht_handview; asked here too so they aren't reported as unknown settings.
@@ -2190,6 +1665,12 @@ private:
     bool handview_missing_logged_ = false;
 
     Config cfg_;
+    SenderClock sender_clock_;
+    uint64_t receiver_epoch_ = 0;
+    double display_hz_ = 90, vsync_to_photons_ = 0;
+    int prediction_strength_ = 50;
+    bool frequency_fallback_logged_ = false, photons_fallback_logged_ = false;
+    SteadyTime last_motion_log_{};
     bool dashboard_settings_active() const {
 #ifndef _WIN32
         return dashboard_settings_.joinable();
@@ -2250,7 +1731,7 @@ private:
     bool enabled_ = true;
     uint16_t port_ = wire::kDefaultPort;
     int stale_ms_ = 200;
-    bool head_at_capture_ = true, use_room_space_ = true, room_space_logged_ = false;
+    bool head_at_capture_ = true, room_space_logged_ = false;
     bool pc_detect_controllers_ = false;
     double assumed_capture_to_send_s_ = 0.04;  // PC: the Frame's camera-to-packet time, which the PC can't see
     double age_sum_ = 0, age_max_ = 0, turn_sum_ = 0, turn_max_ = 0;
@@ -2274,7 +1755,6 @@ private:
     uint32_t seq_last_ = 0;
     bool seq_have_ = false;
     std::atomic<uint32_t> seq_sent_{0}, seq_lost_{0};
-    std::atomic<bool> wire_compact_{false};
     std::chrono::steady_clock::time_point sender_at_{}, other_logged_{};  // receive thread only
     uint32_t head_dest_logged_ = 0;
     std::chrono::steady_clock::time_point last_hello_{}, hello_ips_at_{};

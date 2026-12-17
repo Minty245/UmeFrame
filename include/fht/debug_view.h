@@ -23,7 +23,7 @@ struct HandPacket {
     int64_t steady_ns = 0;  // sender's steady clock
     // All positions in meters, in the driver's tracking space (SteamVR's raw tracking space: identity
     // world-from-driver), at the moment shown to SteamVR.
-    float joints[kJoints][3] = {};  // the tracker's joints after the driver's smoothing and interpolation
+    float joints[kJoints][3] = {};  // the joints the driver shows (rebuilt for display time when upsampled)
     float bones[kBones][3] = {};    // each SteamVR bone's position: device pose x the chained skeleton
     float device[7] = {};           // the device pose SteamVR gets (x y z, qw qx qy qz)
     // Which way each bone is turned (the glove meshes follow this, the dots can't show it): each SteamVR bone's

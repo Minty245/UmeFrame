@@ -22,6 +22,7 @@ add_library(fht_core STATIC
   src/common/udp.cpp
   src/gestures/gestures.cpp
   src/output/hand_processor.cpp
+  src/output/hand_reconstructor.cpp
   src/output/packet.cpp
   src/output/steamvr_skeleton.cpp
 )

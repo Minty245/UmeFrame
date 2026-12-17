@@ -12,35 +12,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <sstream>
-#include <string>
 
 #include "fht/math.h"
 #include "gestures/powered_one_euro_common.h"
 
 namespace fht {
-
-// Meta's presets (Quest 3 build, generic "V204" set). Root position, root rotation, joint rotations; then velocity filters
-// (Hz), extrapolation offsets (ms) and max speeds (m/s, rad/s, rad/s) for each of the three.
-struct MetaHandFilterPreset {
-    PoweredOneEuroParams<float> root_pos, root_rot, joint_rot;
-    float velocity_hz[3], extrapolation_ms[3], max_speed[3];
-};
-
-inline MetaHandFilterPreset meta_hand_filter_preset(const std::string& name) {
-    if (name == "mr")  // HandsMR30hzUpsamplingV204
-        return {{0.6f, 6, 8, 3.5f, 1, 0.88f, 3}, {0.3f, 6, 0.5f, 2.25f, 0.95f, 0.5f, 3}, {0.3f, 6, 0.5f, 2.25f, 0.95f, 0.45f, 3},
-                {10, 20, 20}, {-42, -42, -42}, {3.5f, 8, 8}};
-    if (name == "fmm")  // HandsFMM60hzUpsamplingV204 (fast motion)
-        return {{0.55f, 3.5f, 5.33f, 3.5f, 1, 0.87f, 3}, {0.2f, 6, 0.4f, 2, 1, 0.5f, 3}, {0.25f, 6, 0.5f, 2, 0.95f, 0.45f, 3},
-                {3, 4, 8}, {-15, -15, -30}, {5, 8, 8}};
-    if (name == "pointer")  // ShellPointersUpsamplingV80: Meta's system laser pointer (heavier still-hand smoothing)
-        return {{0.35f, 20, 3, 4, 1, 0.85f, 1}, {0.5f, 20, 0.77f, 50, 1, 1, 1}, {0.3f, 20, 1.6f, 2, 1, 1, 1},
-                {1, 1, 1}, {-32, -55, -55}, {3.5f, 4.75f, 5.5f}};
-    // HandsVR30hzUpsamplingV204 (default)
-    return {{0.6f, 5, 7.5f, 3.5f, 1, 0.88f, 3}, {0.25f, 6, 0.5f, 2, 0.95f, 0.5f, 3}, {0.25f, 6, 0.5f, 2, 0.95f, 0.45f, 3},
-            {8, 8, 10}, {-15, -15, -30}, {3.5f, 8, 8}};
-}
 
 // ShellPointersUpsamplingV80, applied in room space at capture time.
 inline constexpr PoweredOneEuroParams<float> kPointerPosition{0.35f, 20, 3, 4, 1, 0.85f, 1};
@@ -61,10 +37,8 @@ inline float jitter_weight(float raw_speed, float dev_speed, float ratio) {
 // Smooth a position (meters); timestamps are absolute nanoseconds.
 class VelocityOneEuroVec3 {
 public:
-    explicit VelocityOneEuroVec3(PoweredOneEuroParams<float> p = {}) : p_(p) {}
-    void set_params(PoweredOneEuroParams<float> p) { p_ = p; }
+    explicit VelocityOneEuroVec3(PoweredOneEuroParams<float> p) : p_(p) {}
     void reset() { init_ = false; }
-    float speed() const { return speed_; }
 
     Vec3 filter(Vec3 x, int64_t t_ns) {
         using namespace velocity_one_euro_detail;
@@ -100,10 +74,8 @@ private:
 // Smooth a rotation, measuring its speed as rotation vectors.
 class VelocityOneEuroQuat {
 public:
-    explicit VelocityOneEuroQuat(PoweredOneEuroParams<float> p = {}) : p_(p) {}
-    void set_params(PoweredOneEuroParams<float> p) { p_ = p; }
+    explicit VelocityOneEuroQuat(PoweredOneEuroParams<float> p) : p_(p) {}
     void reset() { init_ = false; }
-    float speed() const { return speed_; }
 
     Quat filter(Quat x, int64_t t_ns) {
         using namespace velocity_one_euro_detail;
