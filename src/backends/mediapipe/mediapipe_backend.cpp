@@ -1,5 +1,6 @@
-// "mediapipe" backend: MediaPipe palm detection + 21 landmarks in every tracking camera, fused into 3D hands in the
-// head frame (one camera: metric hand shape placed along the rays; two or more: triangulated). docs/BACKEND_CHOICE.md.
+// UmeTrack's hand finder: MediaPipe palm detection (and Meta's hand detector) + 21 landmarks in the tracking cameras,
+// fused into 3D hands in the head frame (one camera: metric hand shape placed along the rays; two or more:
+// triangulated). UmeTrack calls it when it wants a search and follows the hands itself.
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -82,9 +83,6 @@ public:
         min_palm_ = static_cast<float>(cfg.get_double("mediapipe_min_palm", 0.25));
         min_presence_ = static_cast<float>(cfg.get_double("mediapipe_min_presence", 0.5));
         keep_presence_ = static_cast<float>(cfg.get_double("mediapipe_keep_presence", 0.4));
-        detect_every_ = std::max(1, cfg.get_int("mediapipe_detect_every_n_when_tracking", 3));
-        idle_after_s_ = cfg.get_double("idle_search_after_s", 5);
-        idle_search_ms_ = cfg.get_double("idle_search_ms", 100);
         held_search_ms_ = cfg.get_double("idle_search_held_ms", 500);
         std::string only = cfg.get_string("mediapipe_cameras", "all");
         debug_dir_ = cfg.get_path("mediapipe_debug_dir", "");
@@ -102,15 +100,9 @@ public:
         min_meta_ = static_cast<float>(cfg.get_double("mediapipe_meta_detector_min_score", 0.6));  // Meta's own cut
         // Batch the two cameras in one pair, alternating pairs when all four can search.
         meta_batch_ = cfg.get_bool("mediapipe_meta_detector_batch", true);
-        // Remember finds that turned out not to be hands for this long while the head stays within 5 cm (0 = off).
-        // Off by default since 2026-11-26: it kept skipping a real hand that one check had rejected, so a lost hand
-        // was slow to come back (Minty). A new key, so configs copied from older examples (which set
-        // mediapipe_false_find_memory_s = 5) get it off too; the old key is read and ignored.
+        // Remember finds that turned out not to be hands for this long while the head stays within 5 cm (0 = off;
+        // UmeTrack sets it from umetrack_finder_false_find_s).
         false_find_s_ = cfg.get_double("mediapipe_false_find_s", 0.0);
-        if (cfg.has("mediapipe_false_find_memory_s") && !cfg.has("mediapipe_false_find_s") &&
-            cfg.get_double("mediapipe_false_find_memory_s", 0) > 0)
-            std::fprintf(stderr, "fht-trackerd: mediapipe: mediapipe_false_find_memory_s is no longer used (the "
-                                 "false-find memory is off by default; mediapipe_false_find_s turns it on)\n");
         int meta_cams = 0;
         const bool direct = cfg.get_bool("mediapipe_meta_direct", false);
         const bool share_detector = meta_batch_ && (finder == "meta" || direct);
@@ -174,31 +166,16 @@ public:
     }
 
     BackendOutput process(const BackendInput& in) override {
-        // Idle (power): no hand for idle_search_after_s -> look only every idle_search_ms.
+        // A controller moving in a hand (not resting in it): look only every idle_search_held_ms. UmeTrack paces
+        // the other searches itself.
         bool searching_now = true;
         {
-            auto now = Clock::now();
             bool any = false;
             for (auto& c : cams_) any = any || c->tracks[0].active || c->tracks[1].active;
-            if (any) last_hand_ = now;
-            // A controller moving in a hand: look only every idle_search_held_ms; resting in it (maybe put down):
-            // every idle_search_ms (as in UmeTrack).
-            bool resting = (in.held & ~in.paused & 3) != 0;
-            bool idle = !any && idle_search_ms_ > 0 &&
-                        std::chrono::duration<double>(now - last_hand_).count() > idle_after_s_;
-            double pace = 0;
-            if (!any) {
-                if (resting) pace = idle_search_ms_;
-                else if (held_search_ms_ > 0 && (in.held & 3)) pace = std::max(held_search_ms_, idle ? idle_search_ms_ : 0.0);
-                else if (idle) pace = idle_search_ms_;
-            }
-            if (idle != idle_logged_) {
-                idle_logged_ = idle;
-                if (idle) std::fprintf(stderr, "fht-trackerd: mediapipe: no hands for %.0f s: searching every %.0f ms (idle)\n",
-                                       idle_after_s_, idle_search_ms_);
-            }
-            if (pace > 0) {
-                searching_now = std::chrono::duration<double, std::milli>(now - last_idle_search_).count() >= pace;
+            const bool resting = (in.held & ~in.paused & 3) != 0;
+            if (!any && !resting && (in.held & 3) && held_search_ms_ > 0) {
+                auto now = Clock::now();
+                searching_now = std::chrono::duration<double, std::milli>(now - last_idle_search_).count() >= held_search_ms_;
                 if (searching_now) last_idle_search_ = now;
             }
         }
@@ -223,7 +200,7 @@ public:
         }
         auto eligible = [&](size_t k) {
             const Cam& cam = *cams_[k];
-            return imgs[k].data && cam.search && cam.cadence.due(cam.tracks[0].active + cam.tracks[1].active, detect_every_);
+            return imgs[k].data && cam.search && cam.cadence.due(cam.tracks[0].active + cam.tracks[1].active, 1);
         };
         std::vector<bool> may_detect(cams_.size(), false);
         const bool batch = meta_batch_ && meta_only_;
@@ -629,11 +606,9 @@ private:
     std::vector<Hand3D> last_hands_;
     float min_palm_ = 0.25f, min_presence_ = 0.5f, keep_presence_ = 0.4f, min_meta_ = 0.6f;
     bool meta_only_ = false, meta_direct_ = false;
-    int detect_every_ = 3;
-    double idle_after_s_ = 5, idle_search_ms_ = 100, held_search_ms_ = 500;
-    Clock::time_point last_hand_ = Clock::now(), last_idle_search_{};
+    double held_search_ms_ = 500;
+    Clock::time_point last_idle_search_{};
 
-    bool idle_logged_ = false;
     int detect_per_frame_ = 1;
     bool meta_batch_ = true;
     double false_find_s_ = 0.0;

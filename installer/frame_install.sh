@@ -3,7 +3,7 @@
 # Builds UmeFrame from a source tarball, registers the SteamVR driver with the Frame's own SteamVR,
 # and creates default config files. Never touches system files; everything lives in the user's home.
 #
-#   frame_install.sh install <source.tar.gz> [--restart-steamvr] [--models mediapipe|umetrack|meta] [--meta-models <models.tar.gz>]
+#   frame_install.sh install <source.tar.gz> [--restart-steamvr] [--models umetrack|meta] [--meta-models <models.tar.gz>]
 #                    [--umetrack-models <models.tar.gz>]
 #                    [--camtap | --no-camtap]   (default: asks whether to turn the camera tap on, if it isn't yet)
 #                    [--hand-glb <name.glb>] [--hand-model <name>]   (a hand model you made, e.g. from your copy of The
@@ -227,7 +227,7 @@ cmd=${1:-}
 case "$cmd" in
 install|install-prebuilt)
     prebuilt=0; [ "$cmd" = install-prebuilt ] && prebuilt=1
-    tarball=${2:-}; [ -f "$tarball" ] || die "usage: $0 $cmd <$([ $prebuilt = 1 ] && echo fht-frame || echo source).tar.gz> [--restart-steamvr] [--models mediapipe|umetrack|meta] [--meta-models <tar.gz>] [--umetrack-models <tar.gz>]"
+    tarball=${2:-}; [ -f "$tarball" ] || die "usage: $0 $cmd <$([ $prebuilt = 1 ] && echo fht-frame || echo source).tar.gz> [--restart-steamvr] [--models umetrack|meta] [--meta-models <tar.gz>] [--umetrack-models <tar.gz>]"
     restart=0; models=""; meta_tar=""; ume_tar=""; camtap=ask; hand_glb=""; hand_model=""; build_models=""
     firmware_args=()
     shift 2
@@ -248,7 +248,7 @@ install|install-prebuilt)
         esac
         shift
     done
-    case "$models" in ""|mediapipe|umetrack|meta) ;; *) die "--models must be mediapipe, umetrack or meta" ;; esac
+    case "$models" in ""|umetrack|meta) ;; *) die "--models must be umetrack or meta" ;; esac
     case "$build_models" in ""|umetrack|meta) ;; *) die "--build-models must be umetrack or meta" ;; esac
     [ -z "$build_models" ] || [ -n "$models" ] || models=$build_models
     [ -z "$meta_tar" ] || [ -f "$meta_tar" ] || die "Meta models package not found: $meta_tar"
@@ -282,8 +282,8 @@ install|install-prebuilt)
     if [ -z "$build_models" ] && [ -z "$ume_tar" ] && [ -z "$meta_tar" ] && [ -t 0 ] && [ "$camtap" = ask ] &&
         [ -z "$models" ] &&
         ! ls "$MODELS_DIR"/umetrack/*_1view_int8.onnx >/dev/null 2>&1; then
-        say "This Frame has no UmeTrack or Meta models yet, so it would track with MediaPipe alone (lighter, less"
-        say "accurate). UmeTrack's models can be built here: a couple of minutes and ~1 GB of downloads the first time."
+        say "This Frame has no UmeTrack or Meta models yet."
+        say "UmeTrack's models can be built here: a couple of minutes and ~1 GB of downloads the first time."
         say "(Meta's: run again with --build-models meta --firmware <your archive's base URL>.)"
         read -r -p "[fht] Build UmeTrack's models on the Frame now? [y/N] " a || a=""
         case "$a" in [yY]*) build_models=umetrack; [ -n "$models" ] || models=umetrack ;; esac
@@ -370,7 +370,7 @@ install|install-prebuilt)
     mkdir -p "$ROOT/driver" "$ROOT/bin"
     rm -rf "$DRIVER"; cp -r "$BUILD/fht" "$DRIVER"
     cp "$BUILD/fht_fakehand" "$BUILD/fht_calib_show" "$ROOT/bin/"
-    for t in fht_mediapipe_offline fht_backend_offline fht_umetrack_bench fht_umetrack_check fht_vrsetting; do
+    for t in fht_mediapipe_offline fht_umetrack_bench fht_umetrack_check fht_vrsetting; do
         [ -f "$BUILD/$t" ] && cp "$BUILD/$t" "$ROOT/bin/"
     done
     if [ -f "$BUILD/fht_camtest" ]; then
@@ -482,10 +482,7 @@ DESKTOP
         set_conf hand_model "$hand_model" "$CONF/driver.txt"
         say "Hand model: $hand_model (hand_model in driver.txt; applies live)"
     fi
-    if [ "$models" = mediapipe ]; then
-        set_conf backend mediapipe
-        say "Tracking models: MediaPipe (backend = mediapipe)"
-    elif [ -n "$models" ]; then
+    if [ -n "$models" ]; then
         ume="$MODELS_DIR/umetrack"
         if [ "$models" = meta ]; then
             set_conf backend umetrack
@@ -583,6 +580,6 @@ uninstall)
     [ $rs = 1 ] && restart_steamvr || true
     ;;
 *)
-    die "usage: $0 install <source.tar.gz> | install-prebuilt <fht-frame.tar.gz>  [--models mediapipe|umetrack|meta] [--meta-models <tar.gz>] | uninstall | camtap-on | camtap-off | tracker-on | tracker-off | clock-off   [--restart-steamvr]"
+    die "usage: $0 install <source.tar.gz> | install-prebuilt <fht-frame.tar.gz>  [--models umetrack|meta] [--meta-models <tar.gz>] | uninstall | camtap-on | camtap-off | tracker-on | tracker-off | clock-off   [--restart-steamvr]"
     ;;
 esac

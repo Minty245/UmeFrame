@@ -1,6 +1,6 @@
 // Which models the tracker is really running, for the settings page: /run/user/<uid>/fht-trackerd.model holds one
-// word, meta | umetrack | mediapipe (or another backend's name), written once the models have started (after any
-// fallback: Meta's that don't start -> UmeTrack -> MediaPipe alone) and removed while the tracker starts or stops.
+// word, meta | umetrack (or another backend's name), written once the models have started (after any
+// fallback: Meta's that don't start -> UmeTrack) and removed while the tracker starts or stops.
 // Header-only: the settings app (tools/settings) includes it too.
 #pragma once
 #include <unistd.h>

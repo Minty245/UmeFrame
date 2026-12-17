@@ -48,18 +48,16 @@ public:
 }  // namespace
 
 #ifdef FHT_WITH_ORT
-std::unique_ptr<Backend> make_mediapipe_backend();
 std::unique_ptr<Backend> make_umetrack_backend();
 #endif
 
 std::unique_ptr<Backend> make_backend(const std::string& name) {
 #ifdef FHT_WITH_ORT
-    if (name == "mediapipe") return make_mediapipe_backend();
     if (name == "umetrack") return make_umetrack_backend();
 #endif
     if (name == "null") return std::make_unique<NullBackend>();
     if (name == "synthetic") return std::make_unique<SyntheticBackend>();
-    return nullptr;  // mediapipe / umetrack need ONNX Runtime at build time
+    return nullptr;  // umetrack need ONNX Runtime at build time
 }
 
 }  // namespace fht

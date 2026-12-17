@@ -1,4 +1,4 @@
-// Tracking backend interface. Every model (MediaPipe, UmeTrack, Meta firmware) sits behind this.
+// Tracking backend interface. Every model (UmeTrack, Meta firmware) sits behind this.
 #pragma once
 #include <array>
 #include <cstdint>
@@ -86,20 +86,20 @@ public:
     virtual bool idle() const = 0;
 };
 
-// Factory: "null", "synthetic", "mediapipe", "umetrack". Returns nullptr for unknown or not-built backends.
+// Factory: "null", "synthetic", "umetrack". Returns nullptr for unknown or not-built backends.
 std::unique_ptr<Backend> make_backend(const std::string& name);
 
-// The user's choice (`backend` in handtracking.conf): auto | meta | umetrack | synthetic, plus mediapipe and null for
+// The user's choice (`backend` in handtracking.conf): auto | meta | umetrack | synthetic, plus null for
 // testing. Returns the backend to build and writes the model settings the choice implies into `cfg` (the backend's
 // copy; settings the user wrote themselves win). `note` says what was picked, for the log.
 //   meta     = Meta's tracking model (fwdpe_*), Meta's hand detector, Meta's microgestures if mg_v32 is there
 //   umetrack = UmeTrack's public model, MediaPipe's palm detector finding the hands
-//   auto     = meta if its files are installed, else umetrack, else MediaPipe alone (no private files needed)
+//   auto     = meta if its files are installed, else umetrack
 // Older configs still work: backend = umetrack with umetrack_model = meta / meta_int8 is meta.
 std::string resolve_backend(const std::string& choice, Config& cfg, std::string& note);
 
 // What to try when `backend` (with the settings resolve_backend gave it) fails to start: Meta's models -> UmeTrack
-// (the installer always puts UmeTrack next to them) -> MediaPipe alone -> "" (nothing left).
+// (the installer always puts UmeTrack next to them) -> "" (nothing left).
 std::string fallback_backend(const std::string& backend, const Config& cfg);
 
 }  // namespace fht

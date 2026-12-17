@@ -26,7 +26,7 @@ echo "$VERSION" > "$B/VERSION"
 # Programs and libraries frame_install.sh copies from the build folder
 cp -r "$BUILD/fht" "$B/build/"
 for f in fht-trackerd fht_fakehand fht_calib_show fht_camtap_dump libfht_camtap.so fht_camtest libopenvr_api.so fht_handview fht_settings \
-         fht_mediapipe_offline fht_backend_offline fht_umetrack_bench fht_umetrack_check fht_vrsetting; do
+         fht_mediapipe_offline fht_umetrack_bench fht_umetrack_check fht_vrsetting; do
     [ -f "$BUILD/$f" ] && cp "$BUILD/$f" "$B/build/"
 done
 [ -d "$BUILD/fht_settings_assets" ] && cp -r "$BUILD/fht_settings_assets" "$B/build/"  # the settings page (fonts: OFL, inside)

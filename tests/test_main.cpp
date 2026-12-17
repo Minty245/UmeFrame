@@ -1683,7 +1683,7 @@ static void test_backend_choice() {
         return b;
     };
     std::string m, f;
-    CHECK(pick("auto", "") == "mediapipe");  // nothing installed
+    CHECK(pick("auto", "") == "umetrack");  // nothing installed
     touch("umetrack_hand_model.json");       // UmeTrack as the installer puts it (its own skeleton name)
     touch("umetrack_1view_int8.onnx");
     touch("umetrack_2view_int8.onnx");
@@ -1698,15 +1698,13 @@ static void test_backend_choice() {
         c.set("umetrack_model", "meta_int8");
         CHECK(fallback_backend("umetrack", c) == "umetrack");
         c.set("umetrack_model", "int8");
-        CHECK(fallback_backend("umetrack", c) == "mediapipe");
-        CHECK(fallback_backend("mediapipe", c).empty());
+        CHECK(fallback_backend("umetrack", c).empty());
     }
     CHECK(pick("umetrack", "", &m) == "umetrack" && m == "int8");                       // asked for UmeTrack
     CHECK(pick("umetrack", "umetrack_model = int8_fine\n", &m) == "umetrack" && m == "int8_fine");
     CHECK(pick("umetrack", "umetrack_model = meta_int8\n", &m, &f) == "umetrack" && m == "meta_int8" && f.empty());
     CHECK(pick("meta", "umetrack_model = meta\n", &m) == "umetrack" && m == "meta");
     CHECK(pick("umetrack", "mediapipe_hand_finder = auto\n", &m, &f) == "umetrack" && f == "auto");  // user's own
-    CHECK(pick("synthetic", "") == "synthetic");
     fs::remove_all(dir);
 }
 

@@ -156,15 +156,6 @@
       },
       {
         "control": "label",
-        "label": "Active model: MediaPipe only",
-        "requires": {
-          "/settings/driver_fht/frame_settings": true,
-          "/settings/driver_fht/selected_tab": 0,
-          "/settings/driver_fht/active_model_status": 3
-        }
-      },
-      {
-        "control": "label",
         "label": "Active model: Custom (handtracking.conf)",
         "requires": {
           "/settings/driver_fht/frame_settings": true,
@@ -197,15 +188,6 @@
           "/settings/driver_fht/frame_settings": true,
           "/settings/driver_fht/selected_tab": 0,
           "/settings/driver_fht/chosen_model_status": 2
-        }
-      },
-      {
-        "control": "label",
-        "label": "Chosen model: MediaPipe only",
-        "requires": {
-          "/settings/driver_fht/frame_settings": true,
-          "/settings/driver_fht/selected_tab": 0,
-          "/settings/driver_fht/chosen_model_status": 3
         }
       },
       {
@@ -284,10 +266,6 @@
             "label": "UmeTrack"
           },
           {
-            "value": "mediapipe",
-            "label": "MediaPipe"
-          },
-          {
             "value": "custom",
             "label": "Custom (handtracking.conf)"
           }
@@ -313,7 +291,7 @@
       },
       {
         "control": "label",
-        "label": "Auto will pick the best model available, in order: Meta, UmeTrack, MediaPipe.",
+        "label": "Auto will pick the best model available, in order: Meta, UmeTrack.",
         "requires": {
           "/settings/driver_fht/frame_settings": true,
           "/settings/driver_fht/selected_tab": 0

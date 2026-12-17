@@ -414,18 +414,10 @@ public:
                            access(det.c_str(), R_OK) == 0;
         }
         if (guess_seeds_) fcfg.set("mediapipe_meta_direct", "1");
-        // The finder is only called when this backend wants a search, which already follows idle_search_ms; its own
-        // idle timer on top skipped about every other idle search (the two clocks drift by a few ms).
-        fcfg.set("idle_search_ms", "0");
-        // The finder is called once per search (every 0.25-1 s), not every frame, and UmeTrack follows the hands
-        // itself. Its own every-3rd-frame detection while it follows a hand meant one look per camera about every
-        // 6 s with one hand up (the slow second hand, 2026-11-25): look on every call.
-        fcfg.set("mediapipe_detect_every_n_when_tracking", "1");
         // Its false-find memory (5 s) kept skipping a hand rejected while half in view (404 skips in two of Minty's
         // logs). Off here, as in Meta's runtime and as UmeTrack's own was on 2026-11-24 (rest spots cover non-hands);
         // umetrack_finder_false_find_s turns it back on (configs copied from older examples set the MediaPipe key).
         fcfg.set("mediapipe_false_find_s", std::to_string(cfg.get_double("umetrack_finder_false_find_s", 0)));
-        fcfg.set("mediapipe_false_find_memory_s", "0");  // the old key, from an older example config: no note here
         if (!finder_ || !finder_->init(rig, fcfg, error)) {
             error = "MediaPipe (hand finder): " + error;
             return false;

@@ -241,7 +241,7 @@ int main(int argc, char** argv) {
     std::string backend_name;
     {
         Config probe = cfg;
-        backend_name = resolve_backend(backend_choice, probe, backend_note);
+        backend_name = backend_override == "synthetic" || backend_override == "null" ? backend_override : resolve_backend(backend_choice, probe, backend_note);
     }
     if (!backend_note.empty()) log("tracking: %s (backend = %s)", backend_note.c_str(), backend_choice.c_str());
     std::unique_ptr<Backend> backend = make_backend(backend_name);
@@ -249,7 +249,7 @@ int main(int argc, char** argv) {
     bool fell_back_from_meta = false;  // Meta's models didn't start: UmeTrack's are used instead
     if (!backend) {
         log("backend '%s' isn't built yet; using 'null' (frames flow, no hands). For test hands: "
-            "--backend synthetic, or backend = synthetic in %s", backend_name.c_str(), config_path.c_str());
+            "--backend synthetic", backend_name.c_str());
         backend = make_backend("null");
     }
 
@@ -513,14 +513,14 @@ int main(int argc, char** argv) {
                 resolve_backend(backend_choice, bcfg, unused);
                 bool started = backend->init(r, bcfg, e);
                 cfg.note_requested(bcfg);
-                // Meta's models missing or broken -> UmeTrack -> MediaPipe alone, so the hands still work.
+                // Meta's models missing or broken -> UmeTrack.
                 while (!started) {
                     std::string next = fallback_backend(backend->name(), bcfg);
                     std::unique_ptr<Backend> nb = next.empty() ? nullptr : make_backend(next);
                     if (!nb) break;
                     std::string model = bcfg.get_string("umetrack_model", "");
                     log("%s didn't start (%s); falling back to %s", model.rfind("meta", 0) == 0 ? "Meta's models"
-                        : backend->name().c_str(), e.c_str(), next == "umetrack" ? "UmeTrack" : "MediaPipe alone");
+                        : backend->name().c_str(), e.c_str(), "UmeTrack");
                     if (next == "umetrack") fell_back_from_meta = true;
                     backend_choice = next;
                     backend = std::move(nb);

@@ -77,7 +77,7 @@ struct Card {
 
 struct Chip {
     Rml::String text;
-    int kind = 0;  // 1 pink, 2 mint, 3 gray, 4 green (good models running), 5 red (MediaPipe alone)
+    int kind = 0;  // 1 pink, 2 mint, 3 gray, 4 green (good models running)
 };
 
 // The hand colors offered (hand_color in driver.txt; auto = the look's own).
@@ -154,7 +154,7 @@ struct Page::Impl {
                (have("umetrack_hand_model.json") || have("hand_model.json"));
     }
 
-    // The tracking choice as the page shows it: auto | meta | umetrack | mediapipe (older configs: backend = umetrack
+    // The tracking choice as the page shows it: auto | meta | umetrack (older configs: backend = umetrack
     // with umetrack_model = meta_int8 is Meta's).
     std::string backend_choice() {
         std::string b = word(File::Tracker, "backend", "auto");
@@ -200,8 +200,8 @@ struct Page::Impl {
                                               : "Off: no hands until it's back on",
                                       enabled));
                 std::string b = backend_choice();
-                Row m = choice("backend", "Tracking models", "Auto will pick the best model available, in order: Meta, UmeTrack, MediaPipe.", b,
-                               {{"auto", "Auto"}, {"meta", "Meta’s"}, {"umetrack", "UmeTrack"}, {"mediapipe", "MediaPipe"}});
+                Row m = choice("backend", "Tracking models", "Auto will pick the best model available, in order: Meta, UmeTrack.", b,
+                               {{"auto", "Auto"}, {"meta", "Meta’s"}, {"umetrack", "UmeTrack"}});
                 for (Opt& o : m.options) {
                     if (o.id == "meta") o.off = !have_meta();
                     if (o.id == "umetrack") o.off = !have_umetrack();
@@ -213,7 +213,8 @@ struct Page::Impl {
                     m.note += "UmeTrack’s models are missing. Run the installer again to install them.";
                 }
                 if (std::none_of(m.options.begin(), m.options.end(), [](const Opt& o) { return o.on; }))
-                    m.note = "handtracking.conf has backend = " + b + " (a test setting): pick one to change it";
+                    m.note = "handtracking.conf has backend = " + b +
+                             ", which isn’t an option (treated as Auto): pick one to change it";
                 rows.push_back(m);
                 Row e = toggle("umetrack_emm", "Motion look-ahead", "Reduces latency by predicting motion with another model.",
                                flag(File::Tracker, "umetrack_emm", false));
@@ -339,21 +340,19 @@ struct Page::Impl {
         if (b == "auto") {  // as the tracker resolves it (resolve_backend)
             std::string m = lower(tracker.get("umetrack_model", ""));
             b = m.rfind("meta", 0) == 0 || (m.empty() && have_meta()) ? "meta"
-              : have_umetrack() || !m.empty()                         ? "umetrack"
-                                                                      : "mediapipe";
+              : "umetrack";
         }
-        // The model chip shows what the tracker really runs (after any fallback), green for Meta's or UmeTrack,
-        // red for MediaPipe alone (much weaker; usually means the other models are missing or didn't start).
+        // The model chip shows what the tracker really runs (after any fallback), green for Meta's or UmeTrack.
         auto name = [](const std::string& m) -> std::string {
-            return m == "meta" ? "Meta’s models" : m == "umetrack" ? "UmeTrack" : m == "mediapipe" ? "MediaPipe only"
+            return m == "meta" ? "Meta’s models" : m == "umetrack" ? "UmeTrack"
                  : "Custom (handtracking.conf)";
         };
         if (running == 1 && !active.empty()) {
             std::string t = "Active model: " + name(active);
             // Fell back from the chosen models (they didn't start; the tracker log says why): short, so the chip fits.
-            auto rank = [](const std::string& m) { return m == "meta" ? 3 : m == "umetrack" ? 2 : m == "mediapipe" ? 1 : 0; };
+            auto rank = [](const std::string& m) { return m == "meta" ? 3 : m == "umetrack" ? 2 : 0; };
             if (rank(b) > rank(active)) t += " (fallback)";
-            chips.push_back({t, active == "meta" || active == "umetrack" ? 4 : active == "mediapipe" ? 5 : 3});
+            chips.push_back({t, active == "meta" || active == "umetrack" ? 4 : 3});
         } else if (running == 1 && enabled) {
             chips.push_back({"Active model: starting…", 3});
         } else {
@@ -423,7 +422,7 @@ struct Page::Impl {
         }
         if (key == "backend") {
             // umetrack_model goes with it: Meta's need meta_int8, UmeTrack an UmeTrack variant (else the tracker reads
-            // the older "umetrack + meta_int8" as Meta's), auto and MediaPipe the default.
+            // the older "umetrack + meta_int8" as Meta's), auto the default.
             std::string m = tracker.get("umetrack_model", "");
             bool meta_model = lower(m).rfind("meta", 0) == 0;
             std::string want_model = id == "meta" ? (meta_model ? m : "meta_int8")

@@ -19,7 +19,7 @@ Started by install.bat / install.sh (which run it with the bundled uv), or direc
 Options (anything not given is asked, unless --yes):
   --target USER@HOST     the Frame's SSH address (default: the last one used, else steamos@frame.local)
   --models M             umetrack (default; keep if the Frame already has Meta's), meta (Meta's, built here from
-                         firmware; UmeTrack comes too, as the fallback), mediapipe (MediaPipe alone), or keep (leave
+                         firmware; UmeTrack comes too, as the fallback), or keep (leave
                          the Frame's setting as it is).
                          UmeTrack's models are installed whichever you pick.
   --firmware URL         for meta: the BASE URL of your firmware archive (its main address), not a
@@ -741,7 +741,7 @@ def main():
     ap = argparse.ArgumentParser(description='UmeFrame installer', formatter_class=argparse.RawDescriptionHelpFormatter,
                                  epilog=__doc__.split('\n\n', 1)[1])
     ap.add_argument('--target')
-    ap.add_argument('--models', choices=['mediapipe', 'meta', 'umetrack', 'keep'])
+    ap.add_argument('--models', choices=['meta', 'umetrack', 'keep'])
     ap.add_argument('--firmware', action='append', default=[])
     ap.add_argument('--firmware-zip', action='append', default=[])
     ap.add_argument('--rebuild', action='store_true')
