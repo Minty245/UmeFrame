@@ -31,6 +31,7 @@ target_include_directories(fht_core PUBLIC include src)
 add_library(fht_daemon_core STATIC src/daemon/frame_sets.cpp src/daemon/media_graph.cpp src/daemon/head_feed.cpp
   src/backends/backend_choice.cpp
   src/backends/mediapipe/hand_fusion.cpp
+  src/backends/umetrack/hand_motion_filter.cpp
   src/backends/umetrack/ume_geometry.cpp)
 target_link_libraries(fht_daemon_core PUBLIC fht_core)
 set_target_properties(fht_core PROPERTIES CXX_VISIBILITY_PRESET hidden)

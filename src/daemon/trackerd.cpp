@@ -39,6 +39,7 @@
 #include "daemon/media_topology.h"
 #include "output/hand_processor.h"
 #include "output/packet.h"
+#include "gestures/velocity_one_euro.h"
 
 using namespace fht;
 using Clock = std::chrono::steady_clock;
@@ -96,7 +97,7 @@ struct Mailbox {
 };
 
 struct Outputs {
-    std::mutex m;  // the in-between-frame sender (motion model upsampling) sends from its own thread
+    std::mutex m;
     UdpSocket local, pc;
     bool local_on = false, pc_on = false;
     std::string pc_target;
@@ -143,10 +144,13 @@ struct Outputs {
             }
         }
     }
-    void send(const wire::Packet& p) {
+    void send(const wire::Packet& p, wire::UpsamplerPacket& upsampler) {
         uint8_t buf[kWireBytes];
-        int n = encode_packet(p, buf);  // compact: one network packet (the raw one was split in two)
         std::lock_guard<std::mutex> l(m);
+        timespec sent{};
+        clock_gettime(CLOCK_MONOTONIC, &sent);
+        upsampler.send_ns = int64_t(sent.tv_sec) * 1'000'000'000 + sent.tv_nsec;
+        int n = encode_packet(p, buf, upsampler);
         if (local_on) local.send(buf, n);
         if (pc_on) pc.send(buf, n);
     }
@@ -182,22 +186,12 @@ int main(int argc, char** argv) {
 
     log("CPU: %s", CpuWatch::describe().c_str());
 
-    // Which models: the backend gets its own copy of the settings at start, with what that choice implies.
-    std::string backend_choice = backend_override.empty() ? cfg.get_string("backend", "auto") : backend_override;
-    std::string backend_note;
-    std::string backend_name;
-    {
-        Config probe = cfg;
-        backend_name = backend_override == "synthetic" || backend_override == "null" ? backend_override : resolve_backend(backend_choice, probe, backend_note);
-    }
-    if (!backend_note.empty()) log("tracking: %s (backend = %s)", backend_note.c_str(), backend_choice.c_str());
-    std::unique_ptr<Backend> backend = make_backend(backend_name);
-    clear_active_model();  // the settings page shows "starting" until the models are running
-    bool fell_back_from_meta = false;  // Meta's models didn't start: UmeTrack's are used instead
+    const bool test_source = backend_override == "synthetic" || backend_override == "null";
+    auto backend = test_source ? make_test_tracker(backend_override == "synthetic") : make_tracker();
+    clear_active_model();
     if (!backend) {
-        log("backend '%s' isn't built yet; using 'null' (frames flow, no hands). For test hands: "
-            "--backend synthetic", backend_name.c_str());
-        backend = make_backend("null");
+        log("No ONNX Runtime in this build. Running without hands.");
+        backend = make_test_tracker(false);
     }
 
     // Factory camera calibration (lens + placement on the head).
@@ -322,8 +316,6 @@ int main(int argc, char** argv) {
     CameraRig rig_used;
     DetRecorder det_rec;
     Clock::time_point first_partial{};
-    // In-between frames (motion model upsampling): one packet waits here and goes out at `due`, unless the next
-    // camera frame's packet goes first.
     // Choppiness check: how evenly packets go out, and how evenly spaced the camera captures behind them are.
     std::mutex pace_m;
     Pacing pace_send, pace_capture;
@@ -364,6 +356,8 @@ int main(int argc, char** argv) {
         bool streaming_seen = false;
         const bool pause_held = cfg.get_bool("pause_when_controllers_active", true);
         const bool room_space_out = cfg.get_bool("send_room_space", true);
+        VelocityOneEuroVec3 aim_positions[2]{VelocityOneEuroVec3(kPointerPosition), VelocityOneEuroVec3(kPointerPosition)};
+        VelocityOneEuroQuat aim_rotations[2]{VelocityOneEuroQuat(kPointerRotation), VelocityOneEuroQuat(kPointerRotation)};
         std::vector<ImagePtr> set;
         std::vector<std::string> set_roles;
         while (!g_stop) {
@@ -419,27 +413,19 @@ int main(int argc, char** argv) {
                     }
                 std::string e;
                 Config bcfg = cfg;
-                if (fell_back_from_meta) bcfg.set("umetrack_model", "int8");
-                std::string unused;
-                resolve_backend(backend_choice, bcfg, unused);
+                const auto choice = backend_override.empty() ? cfg.get_string("backend", "auto") : backend_override;
+                const bool meta = backend->name() == "umetrack" && select_tracking_model(choice, bcfg);
                 bool started = backend->init(r, bcfg, e);
                 cfg.note_requested(bcfg);
-                // Meta's models missing or broken -> UmeTrack.
-                while (!started) {
-                    std::string next = fallback_backend(backend->name(), bcfg);
-                    std::unique_ptr<Backend> nb = next.empty() ? nullptr : make_backend(next);
-                    if (!nb) break;
-                    std::string model = bcfg.get_string("umetrack_model", "");
-                    log("%s didn't start (%s); falling back to %s", model.rfind("meta", 0) == 0 ? "Meta's models"
-                        : backend->name().c_str(), e.c_str(), "UmeTrack");
-                    if (next == "umetrack") fell_back_from_meta = true;
-                    backend_choice = next;
-                    backend = std::move(nb);
+                if (!started && meta) {
+                    log("Quest models failed (%s), trying public UmeTrack", e.c_str());
+                    backend = make_tracker();
                     bcfg = cfg;
-                    if (fell_back_from_meta) bcfg.set("umetrack_model", "int8");
-                    resolve_backend(backend_choice, bcfg, unused);
+                    bcfg.set("umetrack_model", "int8");
+                    select_tracking_model("umetrack", bcfg);
                     e.clear();
                     started = backend->init(r, bcfg, e);
+                    cfg.note_requested(bcfg);
                 }
                 if (!started) {
                     log("backend %s failed to start: %s", backend->name().c_str(), e.c_str());
@@ -501,6 +487,7 @@ int main(int argc, char** argv) {
                     in.controller_valid |= static_cast<uint8_t>(1 << k);
             if (!in.frames.empty()) {
                 in.head_valid = head_feed.at(in.frames[0].timestamp_ns + head_off_ns, in.head);
+                in.motion_valid = in.head_valid && room_space_out;
                 ++(in.head_valid ? head_hits : head_misses);
                 // A missed head pose now and then (a late pose, a timing hiccup) keeps the last one for up to 300 ms
                 // instead of switching to head-relative tracking, which drops and re-finds both hands.
@@ -622,7 +609,44 @@ int main(int argc, char** argv) {
             for (int k = 0; k < 2; ++k)
                 for (const char* n : proc[k].notes)
                     std::fprintf(stderr, "fht-trackerd: input: %s hand, %s\n", k ? "right" : "left", n);
+            wire::UpsamplerPacket upsampler{};
+            auto to_wire = [](const Pose& q) -> wire::Pose {
+                return {q.position.x, q.position.y, q.position.z, q.orientation.w,
+                        q.orientation.x, q.orientation.y, q.orientation.z};
+            };
+            auto vector = [](Vec3 v) -> std::array<float, 3> { return {v.x, v.y, v.z}; };
+            for (int k = 0; k < 2; ++k) {
+                const auto& sample = o.motion[k];
+                auto& hand = p.hands[k];
+                if (hand.tracked && o.held_sample[k]) hand.flags |= wire::kHeldSample;
+                if (!sample || !hand.tracked) continue;
+                auto& data = upsampler.hands[k];
+                data.root = to_wire(sample->root_room);
+                data.velocity = vector(sample->v_room);
+                data.angular_velocity = vector(sample->w_room);
+                data.time_to_limit_ms = sample->tau_ms;
+                for (int joint = 0; joint < kJointCount; ++joint) {
+                    hand.joints[joint].pose = to_wire(sample->joints_head[joint].pose);
+                    data.joint_rates[joint] = vector(sample->joint_rates_local[joint]);
+                }
+                hand.flags |= wire::kUpsampled | (sample->preset << wire::kUpsamplerPresetShift);
+                if (sample->restart) hand.flags |= wire::kUpsamplerRestart;
+            }
             to_room(p);
+            for (int k = 0; k < 2; ++k) {
+                auto& hand = p.hands[k];
+                if (hand.flags & wire::kHeldSample) continue;
+                const bool marked = (hand.flags & wire::kUpsampled) != 0;
+                if (!marked || (hand.flags & wire::kUpsamplerRestart)) {
+                    aim_positions[k].reset();
+                    aim_rotations[k].reset();
+                }
+                if (marked) {
+                    const auto aim = hand.aim;
+                    hand.aim = to_wire({aim_positions[k].filter({aim.px, aim.py, aim.pz}, ts),
+                                        aim_rotations[k].filter({aim.qw, aim.qx, aim.qy, aim.qz}, ts)});
+                }
+            }
             {  // pass on which hands hold a controller (the Frame's driver sees the controllers; the PC can't)
                 uint8_t held = head_feed.controller_held() & 3;
                 if (held != held_seen) {
@@ -646,7 +670,7 @@ int main(int argc, char** argv) {
                 for (int k = 0; k < 2; ++k)
                     if (pc_ctl & (1 << k)) p.hands[k].flags |= wire::kPcHasController;
             }
-            out.send(p);
+            out.send(p, upsampler);
             ++processed;
             {
                 auto sent = Clock::now();

@@ -4,7 +4,9 @@
 #pragma once
 #include <cstdint>
 #include <cstdio>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 namespace fht::camtap {
 
