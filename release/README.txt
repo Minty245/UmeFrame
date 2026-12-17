@@ -52,7 +52,7 @@ Install
 Without the questions
   install.bat --target steamos@192.168.1.50 --yes                      (UmeTrack, the defaults)
   install.bat --target steamos@192.168.1.50 --models meta --firmware https://<your firmware archive>/   (its base URL)
-  install.bat --target steamos@192.168.1.50 --models meta --firmware-zip q3_53145330025800520.zip --firmware-zip q3_51943020052200520.zip
+  install.bat --target steamos@192.168.1.50 --models meta --firmware-zip q3_53145330025800520.zip
   install.bat --target steamos@192.168.1.50 --lab-hands lite --yes
   install.bat --pc-only                     (just this PC's SteamVR driver)
   install.bat --target steamos@192.168.1.50 --uninstall      (or uninstall.bat; add --purge to delete settings too)

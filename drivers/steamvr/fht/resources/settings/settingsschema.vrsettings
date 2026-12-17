@@ -306,6 +306,20 @@
         }
       },
       {
+        "name": "/settings/driver_fht/prediction_strength_pct",
+        "type": "int",
+        "control": "slider",
+        "label": "Prediction strength (%)",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 0
+        },
+        "min": 0,
+        "max": 100,
+        "step": 1,
+        "decimals": 0
+      },
+      {
         "control": "label",
         "label": " ",
         "requires": {

@@ -508,9 +508,6 @@ def linux_firewall_hint():
 OLD_DEFAULTS = [
     # 2026-12-06: with 4000, a controller held still in a game flipped to the hand.
     ('controller_rest_no_hand_ms', '4000', '0'),
-    # 2026-12-07: on the PC SteamVR's velocity carry-on made hands vibrate over Steam Link; auto = on, with turning
-    # off and a 200 ms window on a PC.
-    ('interp_velocity', '1', 'auto'),
 ]
 
 

@@ -99,6 +99,7 @@ struct Page::Impl {
     double next_poll = 0, next_status = 0;
     int running = -1;
     std::string active;  // the models the tracker really started (fht-trackerd.model), "" = not yet / not running
+    int prediction = 50;
     bool in_update = false, changed = true;
     std::string fast;  // tracking frequency now: off | auto | 60 | 90 (45: left by 1.1.x in XRService's file)
     Rml::ElementDocument* doc = nullptr;
@@ -216,6 +217,9 @@ struct Page::Impl {
                     m.note = "handtracking.conf has backend = " + b +
                              ", which isn’t an option (treated as Auto): pick one to change it";
                 rows.push_back(m);
+                prediction = std::clamp(std::atoi(driver.get("prediction_strength_pct", "50").c_str()), 0, 100);
+                rows.push_back({"prediction_strength_pct", "Prediction strength",
+                                "At 0%, hands still move at the display rate.", "prediction"});
                 // Tracking frequency: more camera frames for the hands, switched live through camtap (fast_hands.sh). 60 keeps
                 // the controllers (XRService's controller mode at that rate); 90 turns them off for the most hand
                 // frames. 45 was dropped: controller mode ignores it. One description whatever it's set to (a user who read it while off didn't know why their
@@ -331,7 +335,7 @@ struct Page::Impl {
                                                   : fast_on ? "Tracking on, " + fast + " Hz" : "Tracking on") : "Tracking off",
                          enabled ? 2 : 1});
         std::string b = backend_now();  // what's running (not a choice waiting for Apply)
-        if (b == "auto") {  // as the tracker resolves it (resolve_backend)
+        if (b == "auto") {  // as the tracker resolves it (select_tracking_model)
             std::string m = lower(tracker.get("umetrack_model", ""));
             b = m.rfind("meta", 0) == 0 || (m.empty() && have_meta()) ? "meta"
               : "umetrack";
@@ -393,7 +397,7 @@ struct Page::Impl {
             return;
         }
         static const std::map<std::string, bool> kDefaults = {
-            {"umetrack_emm", false}, {"debug_skeleton", false}, {"palm_pinch_recenter", true},
+            {"debug_skeleton", false}, {"palm_pinch_recenter", true},
             {"passthrough_pinch", true}, {"suppress_game_input_in_room_view", true}};
         auto it = kDefaults.find(key);
         if (it == kDefaults.end()) return;
@@ -531,6 +535,16 @@ struct Page::Impl {
             if (in_update || a.empty()) return;
             tab = arg(a, 0);
             rebuild();
+        });
+        c.Bind("prediction", &prediction);
+        c.BindEventCallback("predict", [this](Rml::DataModelHandle, Rml::Event& event, const Rml::VariantList&) {
+            if (in_update || confirm_shown) return;
+            int percent = std::clamp(int(std::lround(event.GetParameter<float>("value", 100))), 0, 100);
+            if (prediction == percent) return;
+            prediction = percent;
+            driver.set("prediction_strength_pct", std::to_string(percent));
+            save();
+            model.DirtyVariable("prediction");
         });
         c.BindEventCallback("toggle", [this, arg](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& a) {
             if (!in_update && !confirm_shown && !a.empty()) on_toggle(arg(a, 0));

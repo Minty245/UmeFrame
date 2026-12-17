@@ -39,6 +39,11 @@
 		.orow .pend { font-size: 13dp; color: #ff9cc8; margin-top: 4dp; }
 
 		/* bigger hit targets for the laser */
+		input.range { width: 260dp; height: 40dp; margin-right: 20dp; }
+		input.range slidertrack { margin-top: 16dp; height: 8dp; background-color: #454557; border-radius: 4dp; }
+		input.range sliderprogress { height: 8dp; background-color: #87e5cc; border-radius: 4dp; }
+		input.range sliderbar { margin-top: 4dp; width: 32dp; height: 32dp; background-color: #87e5cc; border-radius: 16dp; }
+		input.range sliderbar:hover { background-color: #ffffff; }
 		.orow .switch { width: 72dp; height: 40dp; border-radius: 20dp; padding: 5dp; }
 		.orow .switch .knob { width: 30dp; height: 30dp; border-radius: 15dp; }
 		.orow .switch.on .knob { margin-left: 32dp; }
@@ -98,6 +103,10 @@
 				<div class="hint">{{r.hint}}</div>
 				<div class="note" data-if="r.note != ''">{{r.note}}</div>
 				<div class="pend" data-if="r.pending">Not applied yet</div>
+			</div>
+			<div class="ctl" data-if="r.kind == 'prediction'">
+				<input type="range" min="0" max="100" step="1" data-attr-value="prediction" data-event-change="predict()"/>
+				<span>{{prediction}}%</span>
 			</div>
 			<div class="ctl" data-if="r.kind == 'switch'">
 				<div class="switch" data-class-on="r.on" data-event-click="toggle(r.key)"><div class="knob"/></div>

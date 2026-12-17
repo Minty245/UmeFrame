@@ -32,7 +32,7 @@ confidence, timestamp). Backends:
 | `umetrack` (Meta) | CC BY-NC 4.0 | Option; 4 fisheye mono views, matches the Frame's layout |
 | `meta` (Quest 3 firmware) | Meta's, never shipped | User supplies the files |
 
-**Filters.** One Euro filter on joint positions and the wrist pose. Hand-loss hold and fade-out.
+**Motion.** The tracker filters wrist poses, finger angles and pointer poses. Frame and PC use the same sender clock estimate and display timing calculation. Each driver reconstructs hands and pointers at its display rate.
 
 **Gestures** (`src/gestures`), independent of the backend:
 - *Pinch*: thumb-tip to index-tip distance → strength 0–1, with hysteresis and a minimum hold time.

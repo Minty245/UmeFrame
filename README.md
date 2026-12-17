@@ -158,8 +158,6 @@ smoother, quicker and use more battery. Will ask for confirmation first.
 | 60 Hz | 60 frames a second | Tracked |
 | 90 Hz | 90 frames a second | **Not tracked** (the cameras stop taking the controllers' frames) |
 
-Streaming to a PC? 60 Hz gives the smoothest hands there.
-
 How it works, so you know what it touches: the Frame's tracking service (Valve's XRService) can switch its cameras
 between modes and frame rates while it runs, but only from inside, through its own hidden dashboard. When you change
 **Tracking frequency**, the camera tap (which already runs inside XRService) calls those same two functions, and also sets the
@@ -168,6 +166,9 @@ Nothing in Valve's files changes: when XRService restarts it starts from its own
 your choice again a few seconds later. It only does this on the exact XRService version it was made for (checked
 before every switch); on any other version it does nothing and the switch falls back to editing XRService's settings
 file and restarting it (head tracking pauses ~15 s). The camera tap only applies a saved **Tracking frequency** choice.
+
+**[Prediction strength](docs/STEAMVR_DRIVER.md#filtering-prediction-and-upsampling)** scales
+predicted hand motion. Frame and PC each default to 50%. At 0%, hands still move at display rate.
 
 **Settings files**, for everything else (each setting is explained in the file):
 - On the Frame: `~/.config/frame-hand-tracking/handtracking.conf` (tracking) and `~/.config/frame-hand-tracking/driver.txt` (SteamVR driver, hand model).
