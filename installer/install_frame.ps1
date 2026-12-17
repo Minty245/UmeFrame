@@ -9,13 +9,9 @@
 #   -Models umetrack                 UmeTrack (third_party/umetrack/README.md)
 #   -Models meta                     Meta's own Quest 3 models, built here on the PC from firmware you choose:
 #   -Models meta -Firmware <URL>     the BASE URL of your firmware archive (its main address),
-#                                    not a link to one firmware file. The builds the tools were tested on are picked
-#                                    from it (Quest 3 53145330025800520 for the hand, detector and microgesture
-#                                    models; 51943020052200520 for the motion model) and only their ODM partitions are
-#                                    fetched. Without -Firmware you're asked, unless models built on an earlier run
-#                                    are there (-Rebuild to build again).
-#   -FirmwareZip <path|URL>          advanced, instead of -Firmware: OTA zips you already have (repeat it or separate
-#                                    with commas). Both builds above, or Meta's models come without the motion model.
+#                                    selects the tested build (Quest 3 53145330025800520) and fetches its ODM partition.
+#                                    Without -Firmware you're asked, unless there is an earlier build (-Rebuild to rebuild).
+#   -FirmwareZip <path|URL>          advanced, instead of -Firmware: a Quest 3 OTA zip, such as build 53145330025800520.
 #   -Python <exe>                    Python 3.11-3.13 to build with (default: py -3, python, python3). Needs the
 #                                    packages in requirements.txt; you're offered a pip install if they're missing.
 # Meta's models hold Meta's weights: they're built and kept in %LOCALAPPDATA%\frame-hand-tracking (private, never
@@ -129,10 +125,10 @@ function Build-MetaModels([string]$stage) {
     $exe = $py.exe; $pre = $py.pre
     $pyName = (@($exe) + $pre) -join ' '
     Write-Host "[fht] Building Meta's models with $pyName"
-    & $exe @pre -c "import torch, onnx, numpy, msgpack, truststore" 2>$null
+    & $exe @pre -c "import torch, onnx, onnxruntime, numpy, msgpack, truststore" 2>$null
     if ($LASTEXITCODE -ne 0) {
         $req = Join-Path $repo "requirements.txt"
-        $ans = Read-Host "[fht] The build needs the Python packages in requirements.txt (torch, onnx, numpy, msgpack, truststore; a few hundred MB). Install them with pip now? [Y/n]"
+        $ans = Read-Host "[fht] The build needs the Python packages in requirements.txt (torch, onnx, onnxruntime, numpy, msgpack, truststore; a few hundred MB). Install them with pip now? [Y/n]"
         if ($ans -and $ans -notmatch '^[Yy]') { throw "Install them with: $pyName -m pip install -r `"$req`"" }
         & $exe @pre -m pip install -r $req
         if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
@@ -160,32 +156,26 @@ function Build-MetaModels([string]$stage) {
 $metaTar = $null
 if (-not $Uninstall -and $Models -eq "meta") {
     $stage = Join-Path $env:LOCALAPPDATA "frame-hand-tracking\meta-models"
-    # -Firmware: the archive's base URL only (one firmware file leaves out the motion model's build); zips you already
-    # have go through -FirmwareZip.
+    # Use -FirmwareZip for a Quest OTA zip.
     $isFile = { param($u) $u -match '\.zip($|\?)' -or -not ($u -match '^https?://') }
     $Firmware = @($Firmware | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim().Trim('"') } | Where-Object { $_ })
     foreach ($f in $Firmware) {
         if (& $isFile $f) {
-            throw "-Firmware takes your firmware archive's BASE URL (its main address), not one firmware file ($f). Zips you already have: -FirmwareZip (both builds 53145330025800520 and 51943020052200520, or no motion model)."
+            throw "-Firmware takes your firmware archive's BASE URL (its main address). Use -FirmwareZip for an OTA zip ($f)."
         }
     }
     $zips = @($FirmwareZip | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim().Trim('"') } | Where-Object { $_ })
-    if ($zips.Count -eq 1) {
-        Write-Host "[fht] Note: one zip only: unless it's build 51943020052200520, Meta's models come without the motion model (EMM)."
-    }
     $Firmware += @($zips | ForEach-Object { "zip:$_" })
     $cached = Test-Path (Join-Path $stage "fwdpe_1view_int8.onnx")
     if ($Firmware.Count -eq 0 -and (-not $cached -or $Rebuild)) {
         Write-Host "[fht] Meta's models are built from Quest 3 firmware you provide (nothing Meta-owned ships with this repo)."
-        Write-Host "[fht] Give the BASE URL of your firmware archive (its main address), not a link to one firmware file."
-        Write-Host "      It picks the two builds it needs by itself (one is the motion model's) and fetches only the parts"
-        Write-Host "      it needs."
+        Write-Host "[fht] Give the BASE URL of your firmware archive (its main address)."
+        Write-Host "      The installer selects the build and fetches only the required parts."
         for ($try = 0; $try -lt 3 -and $Firmware.Count -eq 0; $try++) {
             $ans = (Read-Host "[fht] Firmware archive base URL").Trim().Trim('"')
             if (-not $ans) { throw "No firmware archive given" }
             if (& $isFile $ans) {
-                Write-Host "[fht] That looks like a single firmware file. Give the archive's base URL instead (its main address):"
-                Write-Host "      one file leaves out the motion model. (Zips you already have: -FirmwareZip.)"
+                Write-Host "[fht] Use -FirmwareZip for OTA zips, or enter the archive's base URL."
             } else {
                 $Firmware = @($ans)
             }
@@ -205,7 +195,7 @@ if (-not $Uninstall -and $Models -eq "meta") {
     if ($LASTEXITCODE -ne 0) { Write-Host "[fht] Couldn't split off the image backbones (see above): the Frame will run Meta's models in ONNX Runtime alone (slower)" }
     $metaTar = Join-Path $env:TEMP "fht-meta-models.tar.gz"
     if (Test-Path $metaTar) { Remove-Item $metaTar }
-    tar -czf $metaTar -C $stage .
+    tar --exclude 'emm_*.onnx' -czf $metaTar -C $stage .
     if ($LASTEXITCODE -ne 0) { throw "Couldn't pack Meta's models" }
 }
 
@@ -231,7 +221,7 @@ if (-not $Uninstall -and -not $Models) {
                 } else {
                     $metaTar = Join-Path $env:TEMP "fht-meta-models.tar.gz"
                     if (Test-Path $metaTar) { Remove-Item $metaTar }
-                    tar -czf $metaTar -C $stage .
+                    tar --exclude 'emm_*.onnx' -czf $metaTar -C $stage .
                     if ($LASTEXITCODE -ne 0) { throw "Couldn't pack Meta's models" }
                 }
             }

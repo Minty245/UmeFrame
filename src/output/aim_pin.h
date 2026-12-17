@@ -41,7 +41,6 @@ public:
         release_ts_ = 0;
     }
     bool pinned() const { return pinned_; }
-    bool stabilizing() const { return pinned_ || resyncing_; }
 
     // aim in a space that doesn't move with the head if possible (the room); click = the trigger is held.
     Pose update(const Pose& aim, bool click, int64_t ts) {

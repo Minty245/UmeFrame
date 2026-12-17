@@ -306,35 +306,6 @@
         }
       },
       {
-        "name": "/settings/driver_fht/umetrack_emm",
-        "type": "bool",
-        "control": "toggle",
-        "label": "Motion look-ahead",
-        "requires": {
-          "/settings/driver_fht/frame_settings": true,
-          "/settings/driver_fht/selected_tab": 0,
-          "/settings/driver_fht/has_motion_model": true
-        }
-      },
-      {
-        "control": "label",
-        "label": "Reduces latency by predicting motion with another model.",
-        "requires": {
-          "/settings/driver_fht/frame_settings": true,
-          "/settings/driver_fht/selected_tab": 0,
-          "/settings/driver_fht/has_motion_model": true
-        }
-      },
-      {
-        "control": "label",
-        "label": "This requires Meta's motion model. Select the optional second firmware in the installer.",
-        "requires": {
-          "/settings/driver_fht/frame_settings": true,
-          "/settings/driver_fht/selected_tab": 0,
-          "/settings/driver_fht/has_motion_model": false
-        }
-      },
-      {
         "control": "label",
         "label": " ",
         "requires": {
@@ -893,10 +864,6 @@
       {
         "name": "/settings/driver_fht/missing_backend",
         "type": "string"
-      },
-      {
-        "name": "/settings/driver_fht/has_motion_model",
-        "type": "bool"
       }
     ]
   }

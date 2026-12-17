@@ -86,7 +86,7 @@ const char* const kColors[][2] = {{"8CC7FF", "Pale blue"}, {"4FE0C8", "Mint"}, {
                                    {"303132", "Gray"}};
 
 // Settings the tracker only reads when it starts: changed together, written by Apply (which restarts it).
-bool needs_restart(const std::string& key) { return key == "backend" || key == "umetrack_emm" || key == "suppress_game_input_in_room_view"; }
+bool needs_restart(const std::string& key) { return key == "backend" || key == "suppress_game_input_in_room_view"; }
 
 }  // namespace
 
@@ -216,12 +216,6 @@ struct Page::Impl {
                     m.note = "handtracking.conf has backend = " + b +
                              ", which isn’t an option (treated as Auto): pick one to change it";
                 rows.push_back(m);
-                Row e = toggle("umetrack_emm", "Motion look-ahead", "Reduces latency by predicting motion with another model.",
-                               flag(File::Tracker, "umetrack_emm", false));
-                e.off = !have("emm_v1_q.onnx");
-                if (e.off) e.note = "This requires Meta's motion model. Select the optional second firmware in the installer.";
-                e.pending = pending.count("umetrack_emm") != 0;
-                rows.push_back(e);
                 // Tracking frequency: more camera frames for the hands, switched live through camtap (fast_hands.sh). 60 keeps
                 // the controllers (XRService's controller mode at that rate); 90 turns them off for the most hand
                 // frames. 45 was dropped: controller mode ignores it. One description whatever it's set to (a user who read it while off didn't know why their

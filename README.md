@@ -109,14 +109,14 @@ Then restart SteamVR on the Frame (or add `--restart-steamvr` to the last line).
 models you have, so it's the quick way to **update**.
 
 **No PC at all?** The models can be built on the Frame itself, in a few minutes: measured on a Frame, downloads
-included, UmeTrack's took about 1.5 minutes and Meta's (with UmeTrack's) about 2.5. It needs about 1 GB of downloads the first
+included, UmeTrack's took about 1.5 minutes. It needs about 1 GB of downloads the first
 time and ~1.3 GB of space for the build tools. (With a PC, the PC installer does the same and also sets up hands in
 PC games.) The installer offers it on a first install, or add an option to the last line:
 
 - `--build-models umetrack`: UmeTrack's models, from Meta's public release.
 - `--build-models meta --firmware <your firmware archive's base URL>`: Meta's Quest 3 models from firmware you
-  provide (UmeTrack's are built too, as the fallback). `--firmware-zip <zip>` (once per file) takes firmware zips
-  you already have instead.
+  provide (UmeTrack's are built too, as the fallback). `--firmware-zip <zip>` takes a firmware zip you
+  already have instead.
 
 Do it while you're not playing. Later updates keep the models, so it's a one-time step. It installs nothing on a PC, so hands in PC games over
 Steam Link still need the PC installer.

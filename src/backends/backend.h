@@ -67,9 +67,6 @@ struct BackendInput {
 
 struct BackendOutput {
     std::array<HandState, 2> hands;   // [0] left, [1] right, joints in the HMD frame
-    // Optional look-ahead (Meta's motion model): each hand one camera frame later, same frame as `hands`.
-    std::array<HandState, 2> ahead;
-    std::array<bool, 2> has_ahead{false, false};
     std::vector<HandState> recovery_candidates;  // internal finder results, in rank order
     // Direct finder boxes whose landmark check failed. The pose model must still confirm them.
     std::vector<HandState> recovery_detector_fallbacks;

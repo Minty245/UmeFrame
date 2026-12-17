@@ -23,11 +23,9 @@ Options (anything not given is asked, unless --yes):
                          the Frame's setting as it is).
                          UmeTrack's models are installed whichever you pick.
   --firmware URL         for meta: the BASE URL of your firmware archive (its main address), not a
-                         link to one firmware file. The builds needed are picked from it and only
-                         the parts needed are fetched, the motion model's build included.
-  --firmware-zip Z       for meta, instead of --firmware (advanced): Quest 3 OTA zips you already have (paths or
-                         direct URLs; repeat it). Needs build 53145330025800520, and 51943020052200520 too for
-                         the motion model: with only the first, Meta's models work without the motion model.
+                         link to one firmware file. It selects the build and fetches only the required parts.
+  --firmware-zip Z       for meta, instead of --firmware (advanced): a Quest 3 OTA zip, such as build
+                         53145330025800520 (local path or direct URL).
   --rebuild              build the models again even if an earlier build is there
   --camtap / --no-camtap turn the Frame's camera tap on (default) / leave it as it is
   --lab-hands L          The Lab's robot hands as the hand model: lite, full, or no (default: no)
@@ -230,9 +228,6 @@ def build_python():
     return py
 
 
-EMM_BUILD, MAIN_BUILD = '51943020052200520', '53145330025800520'
-
-
 def is_single_file(f):
     """A firmware zip (a path, or a URL to one file) rather than an archive's base URL."""
     return not f.startswith(('http://', 'https://')) or f.lower().split('?')[0].endswith('.zip')
@@ -252,10 +247,6 @@ def build_meta(firmware, ask):
         else:
             if archive: fail(f'Only one archive URL at a time (got {archive} and {f})')
             archive = f; args += ['--archive', f]
-    zips = [f[4:] for f in firmware if f.startswith('zip:')]
-    if zips and len(zips) < 2:
-        say(f'Note: one zip only: unless it\'s build {EMM_BUILD}, Meta\'s models come without the motion model (EMM). '
-            'Your firmware archive\'s base URL (--firmware) fetches both builds by itself.')
     if os.path.isdir(META_STAGE): shutil.rmtree(META_STAGE)
     say('Building Meta\'s models from your firmware (a few minutes)')
     r = subprocess.run([py, os.path.join(TOOLS, 'fetch_and_build.py'), *args, '--out', META_WORK, '--stage', META_STAGE],
@@ -311,15 +302,13 @@ def pack_umetrack():
 
 def ask_firmware(ask):
     say('Meta\'s models are built from Quest 3 firmware you provide (nothing of Meta\'s comes with this release).')
-    say('Give the BASE URL of your firmware archive (its main address), not a link to one firmware file. The')
-    say('installer picks the two builds it needs by itself (one of them is the motion model\'s) and fetches only the')
-    say('parts it needs.')
+    say("Give the BASE URL of your firmware archive (its main address). The installer selects the build and "
+        "fetches only the required parts.")
     for _ in range(3):
         ans = ask.text('Firmware archive base URL').strip().strip('"')
         if not ans: fail('No firmware archive given')
         if not is_single_file(ans): return [ans]
-        say('That looks like a single firmware file. Give the archive\'s base URL instead (its main address): one file')
-        say('leaves out the motion model. (Zips you already have: --firmware-zip, see README.txt.)')
+        say("That looks like a single firmware file. Use --firmware-zip for OTA zips, or enter the archive's base URL.")
     fail('No firmware archive base URL given')
 
 
@@ -328,7 +317,8 @@ def pack_meta():
     tmp = os.path.join(tempfile.gettempdir(), 'fht-meta-models.tar.gz')
     with tarfile.open(tmp, 'w:gz') as t:
         for f in sorted(os.listdir(META_STAGE)):
-            if f != 'BUILT': t.add(os.path.join(META_STAGE, f), arcname=f)
+            if f != 'BUILT' and not f.startswith('emm_'):
+                t.add(os.path.join(META_STAGE, f), arcname=f)
     return tmp
 
 
@@ -809,8 +799,7 @@ def main():
     for f in firmware:
         if is_single_file(f):
             fail(f'--firmware takes your firmware archive\'s BASE URL (its main address), not one firmware '
-                 f'file ({f}). Zips you already have: --firmware-zip (Meta\'s models then need build {EMM_BUILD} too for '
-                 'the motion model).')
+                 f'file ({f}). Use --firmware-zip for an OTA zip.')
     firmware += ['zip:' + p.strip().strip('"') for f in a.firmware_zip for p in f.split(',') if p.strip()]
     if models == 'meta':
         if not firmware and not a.rebuild and have_meta_build() and ask.enabled:

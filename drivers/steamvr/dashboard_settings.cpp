@@ -265,7 +265,6 @@ private:
         has_meta_float_ = meta_hand && have("fwdpe_1view.onnx") && have("fwdpe_2view.onnx");
         has_umetrack_ = have("umetrack_1view_int8.onnx") && have("umetrack_2view_int8.onnx") &&
             (have("umetrack_hand_model.json") || have("hand_model.json"));
-        has_motion_model_ = have("emm_v1_q.onnx");
         if ((missing_backend_ == "meta" && has_meta()) || (missing_backend_ == "umetrack" && has_umetrack_))
             missing_backend_.clear();
     }
@@ -336,9 +335,6 @@ private:
                 tracker.set("umetrack_model", model);
                 restart = true;
             } else if (key == kRoomViewKey) {  // the tracker reads it when it starts
-                tracker.set(key, edit.value);
-                restart = true;
-            } else if (key == "umetrack_emm" && has_motion_model_) {
                 tracker.set(key, edit.value);
                 restart = true;
             } else if (key == "tracking_enabled") {
@@ -457,10 +453,6 @@ private:
         it = changes.find(kRoomViewKey);
         if (it != changes.end())
             stage(kRoomViewKey, std::get<bool>(it->second) ? "1" : "0", tracker_.get_bool(kRoomViewKey, true) ? "1" : "0");
-        it = changes.find("umetrack_emm");
-        if (it != changes.end() && has_motion_model_)
-            stage("umetrack_emm", std::get<bool>(it->second) ? "1" : "0",
-                  tracker_.get_bool("umetrack_emm", false) ? "1" : "0");
         it = changes.find("fast_hands");
         if (it != changes.end()) {
             const auto& value = std::get<std::string>(it->second);
@@ -552,11 +544,9 @@ private:
             {"active_model_status", static_cast<int>(active)}, {"chosen_model_status", static_cast<int>(standby)},
             {"model_fallback", !active_model_.empty() && rank(active_model_) > 0 && rank(chosen) > rank(active_model_)},
             {"tracker_stopped", !tracker_running_}, {"missing_backend", missing_backend_},
-            {"has_motion_model", has_motion_model_},
             {"tracking_enabled", displayed("tracking_enabled", enabled ? "1" : "0") == "1"},
             {"backend", displayed("backend", choice(backend(), {"auto", "meta", "umetrack"}))},
             {kRoomViewKey, displayed(kRoomViewKey, tracker_.get_bool(kRoomViewKey, true) ? "1" : "0") == "1"},
-            {"umetrack_emm", displayed("umetrack_emm", tracker_.get_bool("umetrack_emm", false) ? "1" : "0") == "1"},
             {"fast_hands", displayed("fast_hands", choice(fast_hands_, {"off", "auto", "60", "90"}))},
             {"hand_model", choice(lower(driver_.get_string("hand_model", "ghost")), {"ghost", "solid", "capsules", "glove", "off"})},
             {"hand_color", custom_color_ ? "custom" : color_choice(disk_color_)},
@@ -595,7 +585,7 @@ private:
     bool camera_switching_ = false;
     std::array<int, 3> channels_ = rgb("auto");
     int selected_tab_ = 0;
-    bool tracker_running_ = false, has_umetrack_ = false, has_motion_model_ = false;
+    bool tracker_running_ = false, has_umetrack_ = false;
     bool has_meta_int8_ = false, has_meta_float_ = false;
     bool custom_color_ = false, initialized_ = false;
 };

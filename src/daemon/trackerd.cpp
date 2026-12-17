@@ -766,30 +766,6 @@ int main(int argc, char** argv) {
             const uint8_t measured_sides = (o.hands[0].predicted ? 0 : 1) | (o.hands[1].predicted ? 0 : 2);
             game_input.filter(p, measured_sides);
             out.send(p);
-            // A look-ahead only previews the pose and pointer. Buttons and gestures stay the measured frame's.
-            if (o.has_ahead[0] || o.has_ahead[1]) {
-                int64_t ats = 0;
-                HandFrame projected[2];
-                for (int k = 0; k < 2; ++k) {
-                    if (!o.has_ahead[k] || !p.hands[k].tracked) continue;
-                    ats = std::max(ats, o.ahead[k].timestamp_ns);
-                    projected[k] = proc[k].look_ahead(o.ahead[k], head, measured[k].aim);
-                }
-                wire::Packet pa = make_packet(projected[0], projected[1], p.sequence, ats);
-                to_room(pa);
-                for (int k = 0; k < 2; ++k) {
-                    wire::Hand& h = pa.hands[k];
-                    const wire::Hand& r = p.hands[k];
-                    h.tracked = r.tracked && o.has_ahead[k];
-                    h.buttons = r.buttons;
-                    h.flags = r.flags;
-                    h.gestures = r.gestures;
-                    h.grip = r.grip;
-                    std::copy(std::begin(r.pinch), std::end(r.pinch), std::begin(h.pinch));
-                }
-                pa.flags = p.flags | wire::kAhead;
-                if (ats) out.send(pa);
-            }
             ++processed;
             {
                 auto sent = Clock::now();
@@ -903,10 +879,10 @@ int main(int argc, char** argv) {
     auto start = Clock::now(), last_stats = start, last_reload = start;
     Clock::time_point ready_at{};  // when the backend started (the settings check waits for it to read its own)
     // Settings read only when the backend starts: changing them live does nothing until the tracker restarts.
-    const char* restart_keys[] = {"backend", "umetrack_model", "umetrack_emm", "umetrack_threads", "umetrack_hand_scale",
-                                 "umetrack_thumb_scale", "umetrack_emm_third_rate", "tracker_cpus", "umetrack_backbone",
+    const char* restart_keys[] = {"backend", "umetrack_model", "umetrack_threads", "umetrack_hand_scale",
+                                 "umetrack_thumb_scale", "tracker_cpus", "umetrack_backbone",
                                  "umetrack_backbone_check", "mediapipe_engine", "mediapipe_model"};
-    constexpr int kRestartKeys = 12;
+    constexpr int kRestartKeys = sizeof(restart_keys) / sizeof(restart_keys[0]);
     std::string restart_vals[kRestartKeys];
     for (int i = 0; i < kRestartKeys; ++i) restart_vals[i] = cfg.get_string(restart_keys[i], "");
     bool was_connected = false;

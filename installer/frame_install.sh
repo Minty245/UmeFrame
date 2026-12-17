@@ -155,7 +155,7 @@ restart_steamvr() {
 #   Meta:     docs/meta_runtime/tools/fetch_and_build.py from firmware the user points at (--firmware / --firmware-zip)
 # and split_backbone.py, packed like the PC's packages so the install below unpacks them the usual way.
 # ~1 GB of downloads the first time (PyTorch is most of it); UmeTrack's took 93 s on Minty's Frame, downloads and
-# packages included, and both with Meta's 151 s, ~375 MB of firmware fetched (2026-12-08). Meta's outputs matched the
+# packages included (2026-12-08). Meta's outputs matched the
 # tested build byte for byte; UmeTrack's int8 files differ by rounding only (ONNX vs PyTorch 0.0001 mm). Python
 # and packages are kept in
 # $MB (removed with the rest by uninstall), downloads in $MBCACHE (kept, so a retry is quick; removed by --purge).
@@ -291,6 +291,7 @@ install|install-prebuilt)
     [ -z "$build_models" ] || build_models_here "$build_models"
 
     mkdir -p "$MODELS_DIR"
+    rm -f "$MODELS_DIR"/umetrack/emm_v1*.onnx  # Meta's motion model (EMM), from older installs: no longer used
     if [ -d "$SRC/third_party/mediapipe" ]; then  # MediaPipe models ship with the source (Apache-2.0)
         mkdir -p "$MODELS_DIR/mediapipe"
         cp "$SRC"/third_party/mediapipe/*.onnx "$SRC/third_party/mediapipe/LICENSE" "$MODELS_DIR/mediapipe/"
@@ -315,7 +316,7 @@ install|install-prebuilt)
         mkdir -p "$MODELS_DIR/umetrack"
         tar -xzf "$meta_tar" -C "$MODELS_DIR/umetrack" || die "Couldn't unpack $meta_tar"
         chmod 600 "$MODELS_DIR"/umetrack/fwdpe_*.onnx "$MODELS_DIR"/umetrack/fwdpe_backbone.* "$MODELS_DIR"/umetrack/det_v81*.onnx \
-            "$MODELS_DIR"/umetrack/det_v81_backbone.* "$MODELS_DIR"/umetrack/mg_v32*.onnx "$MODELS_DIR"/umetrack/emm_v1*.onnx \
+            "$MODELS_DIR"/umetrack/det_v81_backbone.* "$MODELS_DIR"/umetrack/mg_v32*.onnx \
             2>/dev/null || true
         rm -f "$meta_tar"
         say "Meta's models installed in $MODELS_DIR/umetrack"
