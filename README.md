@@ -69,7 +69,6 @@ UmeFrame doesn't ship any hand tracking model of its own. The installer builds o
 |---|---|---|
 | **UmeTrack** (default) | Meta's public research model, [facebookresearch/UmeTrack](https://github.com/facebookresearch/UmeTrack) | Downloaded from Meta's GitHub and built on your PC. CC BY-NC 4.0: non-commercial use only. Always installed, as the fallback. |
 | **Meta's Quest 3 models** | The models Meta's Quest 3 uses | The best tracking, plus thumb swipes and taps. Built on your PC from Quest 3 firmware *you* provide. Nothing of Meta's is in this repo or its downloads. |
-| **MediaPipe** | Google's MediaPipe Hands | Lighter but less accurate. Shipped with UmeFrame (Apache-2.0). |
 
 ## Requirements
 

@@ -44,7 +44,7 @@ constexpr float kShouldersBlend = 0.2f;
 constexpr float kHandsBlend = 1.0f;
 
 // These IDs are matched by the model status rows in settingsschema.vrsettings.
-enum ModelStatus { NoModelStatus, MetaStatus, UmeTrackStatus, MediaPipeStatus, CustomStatus, StartingStatus };
+enum ModelStatus { NoModelStatus, MetaStatus, UmeTrackStatus, CustomStatus = 4, StartingStatus };
 
 void log(const std::string& message) {
     vr::VRDriverLog()->Log(("[fht] SteamVR settings: " + message).c_str());
@@ -429,7 +429,7 @@ private:
         it = changes.find("backend");
         if (it != changes.end()) {
             const auto& value = std::get<std::string>(it->second);
-            if (one_of(value, {"auto", "meta", "umetrack", "mediapipe"})) {
+            if (one_of(value, {"auto", "meta", "umetrack"})) {
                 missing_backend_.clear();
                 if ((value == "meta" && !has_meta()) || (value == "umetrack" && !has_umetrack_))
                     missing_backend_ = value;
@@ -497,15 +497,14 @@ private:
         auto chosen = backend();
         if (chosen == "auto")
             chosen = model.rfind("meta", 0) == 0 || (model.empty() && has_meta()) ? "meta"
-                   : has_umetrack_ || !model.empty() ? "umetrack" : "mediapipe";
+                   : "umetrack";
         auto status_model = [](const std::string& name) {
             if (name == "meta") return MetaStatus;
             if (name == "umetrack") return UmeTrackStatus;
-            if (name == "mediapipe") return MediaPipeStatus;
             return CustomStatus;
         };
         auto rank = [](const std::string& name) {
-            return name == "meta" ? 3 : name == "umetrack" ? 2 : name == "mediapipe" ? 1 : 0;
+            return name == "meta" ? 3 : name == "umetrack" ? 2 : 0;
         };
         bool enabled = tracker_.get_bool("enabled", true);
         ModelStatus active = NoModelStatus, standby = NoModelStatus;
@@ -532,7 +531,7 @@ private:
             {"tracker_stopped", !tracker_running_}, {"missing_backend", missing_backend_},
             {"has_motion_model", has_motion_model_},
             {"tracking_enabled", displayed("tracking_enabled", enabled ? "1" : "0") == "1"},
-            {"backend", displayed("backend", choice(backend(), {"auto", "meta", "umetrack", "mediapipe"}))},
+            {"backend", displayed("backend", choice(backend(), {"auto", "meta", "umetrack"}))},
             {"umetrack_emm", displayed("umetrack_emm", tracker_.get_bool("umetrack_emm", false) ? "1" : "0") == "1"},
             {"fast_hands", displayed("fast_hands", choice(fast_hands_, {"off", "60", "90"}))},
             {"hand_model", choice(lower(driver_.get_string("hand_model", "ghost")), {"ghost", "solid", "capsules", "glove", "off"})},

@@ -41,7 +41,6 @@ Install
   (sha256). The models are kept on this PC (Windows: %LOCALAPPDATA%\frame-hand-tracking, Linux:
   ~/.local/share/frame-hand-tracking-installer), so later updates reuse them (--rebuild to build again). Meta's hold
   Meta's weights: keep them to yourself.
-  (MediaPipe alone, lighter but less accurate: --models mediapipe.)
 
   On this PC it installs the SteamVR driver PC games get the hands through (Windows:
   %LOCALAPPDATA%\FrameHandTracking\driver\fht, Linux: ~/.local/share/frame-hand-tracking/driver/fht), registers it
