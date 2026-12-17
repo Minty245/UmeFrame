@@ -6,6 +6,7 @@
 #include <optional>
 
 #include "backends/umetrack/ume_geometry.h"
+#include "common/motion_math.h"
 #include "gestures/displacement_one_euro.h"
 #include "output/upsampler_preset.h"
 
