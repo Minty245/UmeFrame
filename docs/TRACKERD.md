@@ -185,16 +185,3 @@ the thumb's joint angles stay nearly still (`swipe_hold_still`, rad/s) for `swip
 pushed until the thumb moves again (`swipe_hold_move`), and the returning swipe is swallowed. On Minty's recording all
 held swipes held and no quick swipe did. Directions (from the same recording): swipe back = up, forward = down, to
 the knuckle = left, to the tip = right on the right hand; `swipe_inverted = 1` flips both axes.
-
-## Meta's motion model (EMM, experimental)
-
-`umetrack_emm = 1` (with Meta's tracking model and `emm_v1_q.onnx`): every confident frame, each hand's last two
-frames (20 joint angles, wrist transform in mm) go through Meta's External Motion Model (a GRU; its state carries
-over per hand), which predicts the next 6 frames. Used as Meta's tracker does:
-next frame's crops are placed on the predicted hand (`umetrack_emm_crops`), and a hand that briefly fails is bridged
-with the predicted frames instead of a constant-velocity guess (`umetrack_emm_bridge`, same 150 ms allowance). Offline:
-continues constant motion within ~1 mm one frame ahead (4-5 mm six ahead), also for mirrored (right-hand) wrists;
-fingers are continued at about half speed. ~0.1 ms per run on x86. The log line "motion model: ..." counts its uses.
-
-An upsampling mode (an extra packet half a frame ahead, ~60/s) was tried and removed on 2026-11-22: it stuttered more,
-and the driver's interpolation now gives even motion at 30/s.

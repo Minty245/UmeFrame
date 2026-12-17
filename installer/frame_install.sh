@@ -315,7 +315,7 @@ install|install-prebuilt)
         mkdir -p "$MODELS_DIR/umetrack"
         tar -xzf "$meta_tar" -C "$MODELS_DIR/umetrack" || die "Couldn't unpack $meta_tar"
         chmod 600 "$MODELS_DIR"/umetrack/fwdpe_*.onnx "$MODELS_DIR"/umetrack/fwdpe_backbone.* "$MODELS_DIR"/umetrack/det_v81*.onnx \
-            "$MODELS_DIR"/umetrack/det_v81_backbone.* "$MODELS_DIR"/umetrack/mg_v32*.onnx "$MODELS_DIR"/umetrack/emm_v1*.onnx \
+            "$MODELS_DIR"/umetrack/det_v81_backbone.* "$MODELS_DIR"/umetrack/mg_v32*.onnx \
             2>/dev/null || true
         rm -f "$meta_tar"
         say "Meta's models installed in $MODELS_DIR/umetrack"

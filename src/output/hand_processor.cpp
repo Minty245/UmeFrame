@@ -55,20 +55,6 @@ void HandProcessor::configure(const Config& c) {
     value_max_unclicked_ = static_cast<float>(c.get_double("pinch_value_max_unclicked", value_max_unclicked_));
 }
 
-HandFrame HandProcessor::look_ahead(const HandState& hand, const Pose& head, const Pose& measured_aim) const {
-    HandFrame frame;
-    frame.hand = hand;
-    frame.hand.side = side_;
-    // Click stabilization depends on measured input. For other frames, sample
-    // only the pointer filter and leave its live state unchanged.
-    if (pin_.stabilizing()) frame.aim = measured_aim;
-    else {
-        AimRay aim = aim_;
-        frame.aim = aim.update(hand, head);
-    }
-    return frame;
-}
-
 HandFrame HandProcessor::process(const HandState& in, const Pose& head) {
     notes.clear();
     HandFrame f;
