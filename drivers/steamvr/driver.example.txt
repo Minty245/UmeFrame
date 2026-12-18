@@ -129,7 +129,9 @@ device_pose = auto
 # ray, as in the dashboard; hand = the device pose (an Index controller's: its laser points down the handle, ~90 degrees
 # to the hand in games without hand support). device_pose = index puts it on the hand regardless.
 game_laser = pointer
-# Nudge the Index-style pose, in the controller's frame: mm (right, up, back) and degrees (about those three axes).
+# Nudge the Index-style pose, in the controller's frame as for the right hand (the left is mirrored): mm (right, up,
+# back) and degrees (about those three axes). Skeleton-driven hands don't move with it, only games that place their
+# hand from the controller's pose.
 index_pose_offset = 0 0 0
 index_pose_turn = 0 0 0
 # Nudge the grip pose OpenXR games hold things and draw controllers at (/pose/grip; from the palm), in the grip's own

@@ -643,9 +643,12 @@ static void test_index_device_pose() {
         SkeletonFix f = default_skeleton_fix(side);
         const Pose& w = h.joints[static_cast<int>(Joint::Wrist)].pose;
         {
-            // Composed with offset_mm / turn_deg, as the device pose was computed in one piece before the split.
-            const Vec3 off_mm{12, -7, 20}, turn_deg{10, -25, 40};
+            // Composed with offset_mm / turn_deg, as the device pose was computed in one piece before the split
+            // (the left hand with the mirrored nudge).
+            const Vec3 nudge_mm{12, -7, 20}, nudge_deg{10, -25, 40};
             const bool left = side == Side::Left;
+            const Vec3 off_mm = left ? Vec3{-nudge_mm.x, nudge_mm.y, nudge_mm.z} : nudge_mm;
+            const Vec3 turn_deg = left ? Vec3{nudge_deg.x, -nudge_deg.y, -nudge_deg.z} : nudge_deg;
             const Vec3 lp{left ? -0.034038f : 0.034038f, 0.036503f, 0.164722f};
             const Quat lq = left ? Quat{-0.055147f, -0.078608f, -0.920279f, 0.379296f}
                                  : Quat{-0.055147f, -0.078608f, 0.920279f, -0.379296f};
@@ -653,7 +656,7 @@ static void test_index_device_pose() {
             Quat r = wr * conj_q(lq);
             const Vec3 pos = w.position - rotate(r, lp) + rotate(r, off_mm * 0.001f);
             r = r * turn({1, 0, 0}, turn_deg.x) * turn({0, 1, 0}, turn_deg.y) * turn({0, 0, 1}, turn_deg.z);
-            const DevicePose split = index_device_pose(h, f, off_mm, turn_deg);
+            const DevicePose split = index_device_pose(h, f, nudge_mm, nudge_deg);
             CHECK(distance(split.origin.position, w.position) < 1e-6f);  // the origin is the wrist bone
             CHECK(quat_angle_deg(split.origin.orientation, wr) < 0.01f);
             const Pose dev = split.composed();
@@ -663,6 +666,24 @@ static void test_index_device_pose() {
             const Vec3 steamvr = split.origin.position + rotate(split.origin.orientation, split.offset.position);
             CHECK(distance(steamvr, dev.position) < 1e-6f);
             CHECK(std::fabs(length(split.offset.position) - length(off_mm * 0.001f - lp)) < 1e-5f);  // rigid
+        }
+        {
+            // The nudge, seen from the un-nudged device pose, is the right hand's mirror image on the left (x offset
+            // and y, z turns negated), and as given on the right.
+            const Vec3 off_mm{12, -7, 20}, turn_deg{10, -25, 40};
+            auto nudge = [&](const HandState& hand) {
+                return inverse(index_device_pose(hand, f).composed()) *
+                       index_device_pose(hand, f, off_mm, turn_deg).composed();
+            };
+            HandState right = h;
+            right.side = Side::Right;
+            const Pose r = nudge(right);
+            const Pose n = nudge(h);
+            const float mx = side == Side::Left ? -1.0f : 1.0f;
+            CHECK(distance(n.position, Vec3{mx * r.position.x, r.position.y, r.position.z}) < 1e-5f);
+            CHECK(quat_angle_deg(n.orientation, Quat{r.orientation.w, r.orientation.x, mx * r.orientation.y,
+                                                     mx * r.orientation.z}) < 0.01f);
+            CHECK(distance(r.position, off_mm * 0.001f) < 1e-5f);  // in the controller's frame
         }
         Pose dev = index_device_pose(h, f).composed();
         Vec3 local = rotate(conj_q(dev.orientation), w.position - dev.position);

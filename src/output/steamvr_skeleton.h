@@ -101,7 +101,9 @@ struct DevicePose {
 // Valve's reference offset from it (OpenGloves' Index emulation, MIT: glove_anim.glb's REF:wrist_r). Games built for
 // Index controllers (Half-Life: Alyx) place their hand at the controller's pose plus Index's own hand offset, not
 // from the skeleton. `offset_mm` / `turn_deg` nudge it in the controller's frame (x right, y up, z back; degrees about
-// x, y, z). Split as the wrist bone in the room (`origin`) and the controller in the wrist bone's frame (`offset`).
+// x, y, z) as for the right hand; the left gets the mirror image (x offset, y and z turns negated), as the left
+// controller's frame mirrors the right's. Split as the wrist bone in the room (`origin`) and the controller in the
+// wrist bone's frame (`offset`).
 DevicePose index_device_pose(const HandState& hand, const SkeletonFix& fix, Vec3 offset_mm = {0, 0, 0},
                              Vec3 turn_deg = {0, 0, 0});
 

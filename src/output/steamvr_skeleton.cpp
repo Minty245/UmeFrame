@@ -385,6 +385,11 @@ DevicePose index_device_pose(const HandState& hand, const SkeletonFix& fix, Vec3
     // The wrist bone in an Index controller's frame (right hand; the left mirrors x and flips the rotation's y and z),
     // as OpenGloves converts REF:wrist_r for its emulated Index controllers.
     const bool left = hand.side == Side::Left;
+    if (left) {  // the nudge is given as for the right hand
+        offset_mm.x = -offset_mm.x;
+        turn_deg.y = -turn_deg.y;
+        turn_deg.z = -turn_deg.z;
+    }
     const Vec3 lp{left ? -0.034038f : 0.034038f, 0.036503f, 0.164722f};
     const Quat lq = left ? Quat{-0.055147f, -0.078608f, -0.920279f, 0.379296f}
                          : Quat{-0.055147f, -0.078608f, 0.920279f, -0.379296f};
