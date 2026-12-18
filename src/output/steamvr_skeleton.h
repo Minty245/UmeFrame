@@ -88,13 +88,22 @@ struct ThumbAxis {
 };
 void thumb_frames_from_bend(HandState& hand, ThumbAxis& state);
 
+// A device pose split the way SteamVR's DriverPose_t takes it: `origin` goes in vecPosition / qRotation (the point
+// SteamVR moves with the velocities we send) and `offset` in driverFromHead (a fixed transform in the origin's
+// frame). Games get origin * offset.
+struct DevicePose {
+    Pose origin;
+    Pose offset;  // identity unless set
+    Pose composed() const { return origin * offset; }
+};
+
 // Where an Index controller held in this hand would be (its raw pose), from the tracked wrist: the wrist bone sits at
 // Valve's reference offset from it (OpenGloves' Index emulation, MIT: glove_anim.glb's REF:wrist_r). Games built for
 // Index controllers (Half-Life: Alyx) place their hand at the controller's pose plus Index's own hand offset, not
 // from the skeleton. `offset_mm` / `turn_deg` nudge it in the controller's frame (x right, y up, z back; degrees about
-// x, y, z).
-Pose index_device_pose(const HandState& hand, const SkeletonFix& fix, Vec3 offset_mm = {0, 0, 0},
-                       Vec3 turn_deg = {0, 0, 0});
+// x, y, z). Split as the wrist bone in the room (`origin`) and the controller in the wrist bone's frame (`offset`).
+DevicePose index_device_pose(const HandState& hand, const SkeletonFix& fix, Vec3 offset_mm = {0, 0, 0},
+                             Vec3 turn_deg = {0, 0, 0});
 
 // Rebuild bone poses in the device frame by chaining parents (for tests and debugging).
 std::array<BoneTransform, kSteamVRBoneCount> chain_to_device_space(

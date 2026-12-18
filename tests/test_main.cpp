@@ -487,6 +487,11 @@ static void test_packet() {
 }
 
 static Quat conj_q(Quat q) { return {q.w, -q.x, -q.y, -q.z}; }
+static float quat_angle_deg(Quat a, Quat b) {
+    // From the difference's vector part (asin), which keeps float precision near zero, unlike acos of the dot.
+    const Quat d = a * conj_q(b);
+    return 2 * std::asin(std::min(1.0f, std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z))) * 57.2958f;
+}
 
 static void test_palm_shape_keeps_spread() {
     // palm_shape only tilts the palm bones towards the palm: the knuckles' spread across the hand stays as tracked.
@@ -630,12 +635,36 @@ static void test_wrist_turn() {
 
 static void test_index_device_pose() {
     // The wrist bone, seen from the Index-style device pose, sits at Valve's reference offset (and the skeleton built
-    // on that device pose still lands on the tracked joints).
+    // on that device pose still lands on the tracked joints). The pose splits into the wrist bone (SteamVR's
+    // vecPosition / qRotation) and a fixed offset (driverFromHead), which compose to the same device pose as before.
+    auto turn = [](Vec3 axis, float deg) { return aa(axis, deg * 0.0174533f); };
     for (Side side : {Side::Right, Side::Left}) {
         HandState h = make_synthetic_hand(side, Pose{{0.1f, -0.2f, -0.4f}, aa({0.3f, 1, 0.2f}, 0.8f)}, {0.3f, 0.2f}, 0);
         SkeletonFix f = default_skeleton_fix(side);
-        Pose dev = index_device_pose(h, f);
         const Pose& w = h.joints[static_cast<int>(Joint::Wrist)].pose;
+        {
+            // Composed with offset_mm / turn_deg, as the device pose was computed in one piece before the split.
+            const Vec3 off_mm{12, -7, 20}, turn_deg{10, -25, 40};
+            const bool left = side == Side::Left;
+            const Vec3 lp{left ? -0.034038f : 0.034038f, 0.036503f, 0.164722f};
+            const Quat lq = left ? Quat{-0.055147f, -0.078608f, -0.920279f, 0.379296f}
+                                 : Quat{-0.055147f, -0.078608f, 0.920279f, -0.379296f};
+            const Quat wr = w.orientation * f.wrist;
+            Quat r = wr * conj_q(lq);
+            const Vec3 pos = w.position - rotate(r, lp) + rotate(r, off_mm * 0.001f);
+            r = r * turn({1, 0, 0}, turn_deg.x) * turn({0, 1, 0}, turn_deg.y) * turn({0, 0, 1}, turn_deg.z);
+            const DevicePose split = index_device_pose(h, f, off_mm, turn_deg);
+            CHECK(distance(split.origin.position, w.position) < 1e-6f);  // the origin is the wrist bone
+            CHECK(quat_angle_deg(split.origin.orientation, wr) < 0.01f);
+            const Pose dev = split.composed();
+            CHECK(distance(dev.position, pos) < 1e-5f);
+            CHECK(quat_angle_deg(dev.orientation, r) < 0.01f);
+            // driverFromHead as SteamVR applies it: position + rotation * offset, rotation * offset rotation.
+            const Vec3 steamvr = split.origin.position + rotate(split.origin.orientation, split.offset.position);
+            CHECK(distance(steamvr, dev.position) < 1e-6f);
+            CHECK(std::fabs(length(split.offset.position) - length(off_mm * 0.001f - lp)) < 1e-5f);  // rigid
+        }
+        Pose dev = index_device_pose(h, f).composed();
         Vec3 local = rotate(conj_q(dev.orientation), w.position - dev.position);
         float mx = side == Side::Left ? -1.0f : 1.0f;
         CHECK(distance(local, Vec3{0.034038f * mx, 0.036503f, 0.164722f}) < 1e-4f);

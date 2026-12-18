@@ -381,7 +381,7 @@ std::array<BoneTransform, kSteamVRBoneCount> to_steamvr_skeleton(const HandState
     return local;
 }
 
-Pose index_device_pose(const HandState& hand, const SkeletonFix& fix, Vec3 offset_mm, Vec3 turn_deg) {
+DevicePose index_device_pose(const HandState& hand, const SkeletonFix& fix, Vec3 offset_mm, Vec3 turn_deg) {
     // The wrist bone in an Index controller's frame (right hand; the left mirrors x and flips the rotation's y and z),
     // as OpenGloves converts REF:wrist_r for its emulated Index controllers.
     const bool left = hand.side == Side::Left;
@@ -389,16 +389,19 @@ Pose index_device_pose(const HandState& hand, const SkeletonFix& fix, Vec3 offse
     const Quat lq = left ? Quat{-0.055147f, -0.078608f, -0.920279f, 0.379296f}
                          : Quat{-0.055147f, -0.078608f, 0.920279f, -0.379296f};
     const Pose& w = hand.joints[static_cast<int>(Joint::Wrist)].pose;
-    Quat wr = w.orientation * fix.wrist;  // the wrist bone in the room
-    Quat r = wr * conj(lq);
-    Vec3 pos = w.position - rotate(r, lp);
-    pos = pos + rotate(r, offset_mm * 0.001f);
     auto turn = [](Vec3 axis, float deg) {
         float h = deg * 0.00872665f;
         return Quat{std::cos(h), axis.x * std::sin(h), axis.y * std::sin(h), axis.z * std::sin(h)};
     };
-    r = r * turn({1, 0, 0}, turn_deg.x) * turn({0, 1, 0}, turn_deg.y) * turn({0, 0, 1}, turn_deg.z);
-    return {pos, r};
+    // The controller in the wrist bone's frame: back out the wrist's place in the controller (lp, lq), then nudge
+    // by offset_mm / turn_deg in the controller's own frame.
+    const Quat to_controller = conj(lq);
+    DevicePose d;
+    d.origin = {w.position, w.orientation * fix.wrist};  // the wrist bone in the room
+    d.offset.position = rotate(to_controller, offset_mm * 0.001f - lp);
+    d.offset.orientation =
+        to_controller * turn({1, 0, 0}, turn_deg.x) * turn({0, 1, 0}, turn_deg.y) * turn({0, 0, 1}, turn_deg.z);
+    return d;
 }
 
 void thumb_frames_from_bend(HandState& hs, ThumbAxis& st) {

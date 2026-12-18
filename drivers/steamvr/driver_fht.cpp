@@ -503,7 +503,9 @@ public:
             // device_pose = aim keeps the older way (the laser's pose as the device pose).
             const bool laser_on_tip = tip_ok_ && device_mode_ != DeviceMode::Aim;
             const bool hand_dev = index_pose || laser_on_tip;
-            Pose dev = hand_dev ? index_device_pose(hs, fix_, index_offset_mm_, index_turn_deg_) : aim;
+            const DevicePose split = hand_dev ? index_device_pose(hs, fix_, index_offset_mm_, index_turn_deg_)
+                                              : DevicePose{aim, {}};
+            const Pose dev = split.composed();  // what games get; the skeleton and components are relative to it
             // In a game, /pose/tip is the laser too (OpenXR's aim pose and most games' pointer come from it). It used
             // to be the device pose there, whose forward axis (an Index controller's raw pose) points down the handle:
             // lasers came out at ~90 degrees to the hand in games without hand support (users, 2026-12-08). Now Meta's
