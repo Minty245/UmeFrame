@@ -15,14 +15,19 @@ The driver adds two controllers, `FHT-HAND-L` and `FHT-HAND-R` (controller type 
 | `/input/index_pinch` … `/input/pinky_pinch` (value, click) | Thumb-to-fingertip pinches |
 | `/input/grip` (value, click) | Fist (middle, ring, little curl) |
 | `/input/system/click` | Dashboard gesture (palm to the eyes + pinch) |
-| `/pose/raw`, `/pose/tip` | The aim ray (laser pointer) |
+| `/pose/raw` | The device pose: where an Index controller held in the hand would be (`device_pose`, `index_pose_offset` / `index_pose_turn`) |
+| `/pose/tip` | The laser: Meta's pointer ray (`game_laser`), or the device pose |
 | `/pose/grip`, `/pose/openxr_grip`, `/pose/openxr_aim` | OpenXR's grip (`/pose/grip` is what SteamVR's generated OpenXR bindings use) (from the palm joint, fitted in Beat Saber and checked in Cubism: 40 mm to the palm side, 7 mm to the thumb side, 50 mm towards the fingers, turned 55 degrees so the handle runs across the palm; `grip_offset` / `grip_turn` nudge it live) and aim (as `/pose/tip`). For games that see a controller whose model isn't simulated (Frame controllers): SteamVR otherwise takes the grip from the controller model, and ours has none |
 
 Dashboard bindings: index pinch = click (and switches the laser to that hand), pinky pinch = right click, system =
 `ToggleDashboard`. The render model defaults to an invisible one (`render_model` in `driver.txt`, swapped live).
 
-The device pose *is* the aim ray, so the SteamVR laser works with no render-model components; the skeleton is
-expressed relative to it. The input layout mirrors Steam Link's own `svl_hand_interaction_augmented` profile
+The device pose is sent as Steam Link sends Quest 3's hands: the wrist bone as the pose SteamVR moves
+(`vecPosition` / `qRotation`, with the velocities below) and the fixed wrist-to-controller offset in
+`driverFromHead`, which SteamVR applies on top. A turning hand then swings the controller point around the wrist,
+and SteamVR adds the lever arm to the velocity games read. With `device_pose = aim` the laser's pose is the device
+pose, with no offset. The skeleton and the pose components are expressed relative to the device pose. The input
+layout mirrors Steam Link's own `svl_hand_interaction_augmented` profile
 (index/middle/ring/pinky pinch, grip, system, skeleton), so binding ideas carry over. Our files are our own.
 
 The tracker normally sends room-space poses using the Frame's head pose at camera capture.
@@ -102,10 +107,12 @@ delays playback to buffer network jitter.
 
 Both drivers use tracker velocities to reconstruct the display pose. They submit it with the display lead, so
 SteamVR only extrapolates the few milliseconds between that and the application's own prediction. The velocity
-sent with it is the shown device pose's own motion, smoothed with a 50 ms time constant (0.8 / 0.2 per frame at
-90 Hz, as Steam Link does with Quest 3's wrist velocity) and capped at 3.5 m/s and 8 rad/s: a raw velocity flips
-at once when a hand reverses, and SteamVR carried the hand past the turn. It starts over when the hand is lost and
-when the device pose switches between the hand and the laser.
+sent with it is the shown wrist's own motion, smoothed with a 50 ms time constant (0.8 / 0.2 per frame at 90 Hz,
+as Steam Link does with Quest 3's wrist velocity) and capped at 10 m/s and 30 rad/s, above real hand motion: a raw
+velocity flips at once when a hand reverses, and SteamVR carried the hand past the turn. The angular velocity is
+in the wrist's own axes, which is how SteamVR reads it (Steam Link sends Quest 3's hands in world axes, which
+SteamVR turns about the wrong axis). It starts over when the hand is lost and when the device pose switches
+between the hand and the laser.
 Without a current room-space measurement the driver can still show the received pose.
 
 Each machine reads `prediction_strength_pct` from its own `driver.txt` (0–100, default 50).

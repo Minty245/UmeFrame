@@ -19,8 +19,10 @@ public:
 
     static constexpr double kTimeConstant = 0.05;   // s: 0.8 / 0.2 per frame at 90 Hz
     static constexpr double kMaxGap = 0.1;          // s: a longer gap between shown poses starts over
-    static constexpr double kMaxSpeed = 3.5;        // m/s (Meta's root position limit)
-    static constexpr double kMaxAngularSpeed = 8.0; // rad/s (Meta's root rotation limit)
+    // Glitch limits only, above real hand motion: throws pass 3.5 m/s and the wrist turns at 20-30 rad/s (captures,
+    // 2026-12-18). At 8 rad/s the sent turn fell short of the shown one and SteamVR's extrapolation snapped back.
+    static constexpr double kMaxSpeed = 10.0;        // m/s
+    static constexpr double kMaxAngularSpeed = 30.0; // rad/s
 
     // A shown device pose at display time t_ns. Returns the smoothed velocity to send with it.
     Result update(upsampler::Vec3d position, upsampler::Quatd rotation, int64_t t_ns) {

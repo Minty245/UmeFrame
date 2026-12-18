@@ -534,28 +534,40 @@ public:
                 last_index_pose_ = index_pose;
                 last_pose_why_ = why;
             }
-            p.vecPosition[0] = dev.position.x;
-            p.vecPosition[1] = dev.position.y;
-            p.vecPosition[2] = dev.position.z;
-            p.qRotation = to_vr(dev.orientation);
+            // The wrist bone as the origin (vecPosition / qRotation), the Index offset in driverFromHead, as Steam
+            // Link does for Quest 3's hands. SteamVR moves the origin with the velocities we send and then applies
+            // driverFromHead (and adds the lever arm to the velocity games read; probe, 2026-12-18), so a turning
+            // hand swings the controller point around the wrist on an arc, as it really moves.
+            p.vecPosition[0] = split.origin.position.x;
+            p.vecPosition[1] = split.origin.position.y;
+            p.vecPosition[2] = split.origin.position.z;
+            p.qRotation = to_vr(split.origin.orientation);
+            p.vecDriverFromHeadTranslation[0] = split.offset.position.x;
+            p.vecDriverFromHeadTranslation[1] = split.offset.position.y;
+            p.vecDriverFromHeadTranslation[2] = split.offset.position.z;
+            p.qDriverFromHeadRotation = to_vr(split.offset.orientation);
             if (display_pose) {
                 // The pose already targets display time, so SteamVR only extrapolates the few ms between that and
                 // the app's own prediction. It still needs a velocity (games and reprojection use it), so send the
-                // shown pose's own motion, smoothed (DisplayVelocity): the segment's velocity flips at a reversal
-                // and SteamVR carried the hand past the turn. Hand vs laser device poses jump: start over.
+                // origin's own motion as shown, smoothed (DisplayVelocity): the segment's velocity flips at a
+                // reversal and SteamVR carried the hand past the turn. The origin jumps when the device pose moves
+                // between hand and laser: start over.
                 if (hand_dev != last_vel_hand_dev_) display_velocity_.reset();
                 last_vel_hand_dev_ = hand_dev;
-                const auto vel = display_velocity_.update(
-                    {dev.position.x, dev.position.y, dev.position.z},
-                    upsampler::normalized(upsampler::Quatd{dev.orientation.w, dev.orientation.x, dev.orientation.y,
-                                                           dev.orientation.z}),
-                    timing.target_ns());
+                const Pose& o = split.origin;
+                const upsampler::Quatd oq = upsampler::normalized(
+                    upsampler::Quatd{o.orientation.w, o.orientation.x, o.orientation.y, o.orientation.z});
+                const auto vel = display_velocity_.update({o.position.x, o.position.y, o.position.z}, oq,
+                                                          timing.target_ns());
+                // SteamVR reads the angular velocity in the origin's own axes (probe, 2026-12-18: world axes turned
+                // the hand about the wrong axis; Steam Link sends Quest 3's hands that way, wrongly).
+                const upsampler::Vec3d w = upsampler::rotate(upsampler::conj(oq), vel.w);
                 p.vecVelocity[0] = vel.v.x;
                 p.vecVelocity[1] = vel.v.y;
                 p.vecVelocity[2] = vel.v.z;
-                p.vecAngularVelocity[0] = vel.w.x;
-                p.vecAngularVelocity[1] = vel.w.y;
-                p.vecAngularVelocity[2] = vel.w.z;
+                p.vecAngularVelocity[0] = w.x;
+                p.vecAngularVelocity[1] = w.y;
+                p.vecAngularVelocity[2] = w.z;
                 p.poseTimeOffset = timing.lead_seconds;
                 ++stats_.queries;
                 stats_.age_ms += (timing.sender_now_ns - sample_ns_) * 1e-6;
