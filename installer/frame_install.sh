@@ -3,7 +3,7 @@
 # Builds UmeFrame from a source tarball, registers the SteamVR driver with the Frame's own SteamVR,
 # and creates default config files. Never touches system files; everything lives in the user's home.
 #
-#   frame_install.sh install <source.tar.gz> [--restart-steamvr] [--models mediapipe|umetrack|meta] [--meta-models <models.tar.gz>]
+#   frame_install.sh install <source.tar.gz> [--restart-steamvr] [--models umetrack|meta] [--meta-models <models.tar.gz>]
 #                    [--umetrack-models <models.tar.gz>]
 #                    [--camtap | --no-camtap]   (default: asks whether to turn the camera tap on, if it isn't yet)
 #                    [--hand-glb <name.glb>] [--hand-model <name>]   (a hand model you made, e.g. from your copy of The
@@ -155,7 +155,7 @@ restart_steamvr() {
 #   Meta:     docs/meta_runtime/tools/fetch_and_build.py from firmware the user points at (--firmware / --firmware-zip)
 # and split_backbone.py, packed like the PC's packages so the install below unpacks them the usual way.
 # ~1 GB of downloads the first time (PyTorch is most of it); UmeTrack's took 93 s on Minty's Frame, downloads and
-# packages included, and both with Meta's 151 s, ~375 MB of firmware fetched (2026-12-08). Meta's outputs matched the
+# packages included (2026-12-08). Meta's outputs matched the
 # tested build byte for byte; UmeTrack's int8 files differ by rounding only (ONNX vs PyTorch 0.0001 mm). Python
 # and packages are kept in
 # $MB (removed with the rest by uninstall), downloads in $MBCACHE (kept, so a retry is quick; removed by --purge).
@@ -227,7 +227,7 @@ cmd=${1:-}
 case "$cmd" in
 install|install-prebuilt)
     prebuilt=0; [ "$cmd" = install-prebuilt ] && prebuilt=1
-    tarball=${2:-}; [ -f "$tarball" ] || die "usage: $0 $cmd <$([ $prebuilt = 1 ] && echo fht-frame || echo source).tar.gz> [--restart-steamvr] [--models mediapipe|umetrack|meta] [--meta-models <tar.gz>] [--umetrack-models <tar.gz>]"
+    tarball=${2:-}; [ -f "$tarball" ] || die "usage: $0 $cmd <$([ $prebuilt = 1 ] && echo fht-frame || echo source).tar.gz> [--restart-steamvr] [--models umetrack|meta] [--meta-models <tar.gz>] [--umetrack-models <tar.gz>]"
     restart=0; models=""; meta_tar=""; ume_tar=""; camtap=ask; hand_glb=""; hand_model=""; build_models=""
     firmware_args=()
     shift 2
@@ -248,7 +248,7 @@ install|install-prebuilt)
         esac
         shift
     done
-    case "$models" in ""|mediapipe|umetrack|meta) ;; *) die "--models must be mediapipe, umetrack or meta" ;; esac
+    case "$models" in ""|umetrack|meta) ;; *) die "--models must be umetrack or meta" ;; esac
     case "$build_models" in ""|umetrack|meta) ;; *) die "--build-models must be umetrack or meta" ;; esac
     [ -z "$build_models" ] || [ -n "$models" ] || models=$build_models
     [ -z "$meta_tar" ] || [ -f "$meta_tar" ] || die "Meta models package not found: $meta_tar"
@@ -282,8 +282,8 @@ install|install-prebuilt)
     if [ -z "$build_models" ] && [ -z "$ume_tar" ] && [ -z "$meta_tar" ] && [ -t 0 ] && [ "$camtap" = ask ] &&
         [ -z "$models" ] &&
         ! ls "$MODELS_DIR"/umetrack/*_1view_int8.onnx >/dev/null 2>&1; then
-        say "This Frame has no UmeTrack or Meta models yet, so it would track with MediaPipe alone (lighter, less"
-        say "accurate). UmeTrack's models can be built here: a couple of minutes and ~1 GB of downloads the first time."
+        say "This Frame has no UmeTrack or Meta models yet."
+        say "UmeTrack's models can be built here: a couple of minutes and ~1 GB of downloads the first time."
         say "(Meta's: run again with --build-models meta --firmware <your archive's base URL>.)"
         read -r -p "[fht] Build UmeTrack's models on the Frame now? [y/N] " a || a=""
         case "$a" in [yY]*) build_models=umetrack; [ -n "$models" ] || models=umetrack ;; esac
@@ -291,6 +291,7 @@ install|install-prebuilt)
     [ -z "$build_models" ] || build_models_here "$build_models"
 
     mkdir -p "$MODELS_DIR"
+    rm -f "$MODELS_DIR"/umetrack/emm_v1*.onnx  # Meta's motion model (EMM), from older installs: no longer used
     if [ -d "$SRC/third_party/mediapipe" ]; then  # MediaPipe models ship with the source (Apache-2.0)
         mkdir -p "$MODELS_DIR/mediapipe"
         cp "$SRC"/third_party/mediapipe/*.onnx "$SRC/third_party/mediapipe/LICENSE" "$MODELS_DIR/mediapipe/"
@@ -315,7 +316,7 @@ install|install-prebuilt)
         mkdir -p "$MODELS_DIR/umetrack"
         tar -xzf "$meta_tar" -C "$MODELS_DIR/umetrack" || die "Couldn't unpack $meta_tar"
         chmod 600 "$MODELS_DIR"/umetrack/fwdpe_*.onnx "$MODELS_DIR"/umetrack/fwdpe_backbone.* "$MODELS_DIR"/umetrack/det_v81*.onnx \
-            "$MODELS_DIR"/umetrack/det_v81_backbone.* "$MODELS_DIR"/umetrack/mg_v32*.onnx "$MODELS_DIR"/umetrack/emm_v1*.onnx \
+            "$MODELS_DIR"/umetrack/det_v81_backbone.* "$MODELS_DIR"/umetrack/mg_v32*.onnx \
             2>/dev/null || true
         rm -f "$meta_tar"
         say "Meta's models installed in $MODELS_DIR/umetrack"
@@ -370,7 +371,7 @@ install|install-prebuilt)
     mkdir -p "$ROOT/driver" "$ROOT/bin"
     rm -rf "$DRIVER"; cp -r "$BUILD/fht" "$DRIVER"
     cp "$BUILD/fht_fakehand" "$BUILD/fht_calib_show" "$ROOT/bin/"
-    for t in fht_mediapipe_offline fht_backend_offline fht_umetrack_bench fht_umetrack_check fht_vrsetting; do
+    for t in fht_mediapipe_offline fht_umetrack_bench fht_umetrack_check fht_vrsetting; do
         [ -f "$BUILD/$t" ] && cp "$BUILD/$t" "$ROOT/bin/"
     done
     if [ -f "$BUILD/fht_camtest" ]; then
@@ -482,10 +483,7 @@ DESKTOP
         set_conf hand_model "$hand_model" "$CONF/driver.txt"
         say "Hand model: $hand_model (hand_model in driver.txt; applies live)"
     fi
-    if [ "$models" = mediapipe ]; then
-        set_conf backend mediapipe
-        say "Tracking models: MediaPipe (backend = mediapipe)"
-    elif [ -n "$models" ]; then
+    if [ -n "$models" ]; then
         ume="$MODELS_DIR/umetrack"
         if [ "$models" = meta ]; then
             set_conf backend umetrack
@@ -583,6 +581,6 @@ uninstall)
     [ $rs = 1 ] && restart_steamvr || true
     ;;
 *)
-    die "usage: $0 install <source.tar.gz> | install-prebuilt <fht-frame.tar.gz>  [--models mediapipe|umetrack|meta] [--meta-models <tar.gz>] | uninstall | camtap-on | camtap-off | tracker-on | tracker-off | clock-off   [--restart-steamvr]"
+    die "usage: $0 install <source.tar.gz> | install-prebuilt <fht-frame.tar.gz>  [--models umetrack|meta] [--meta-models <tar.gz>] | uninstall | camtap-on | camtap-off | tracker-on | tracker-off | clock-off   [--restart-steamvr]"
     ;;
 esac

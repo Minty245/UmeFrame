@@ -1,19 +1,18 @@
-// Frame -> PC hand packet (UDP). Little-endian, packed. One packet carries both hands.
+// Frame -> PC hand packet (UDP). One packet carries both hands, in the compact little-endian encoding of
+// output/packet.cpp (kCompactVersion); Packet and Hand below are its decoded form. HeadPose and Hello go on the wire
+// as they are (packed).
 // Poses are in the HMD (head) frame (+X right, +Y up, -Z forward, meters) and the driver attaches them to the HMD's
 // pose; or, with kRoomSpace set, already in the room, placed with the Frame's own head pose at capture time.
 #pragma once
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
 namespace fht::wire {
 
 constexpr uint32_t kMagic = 0x31544846;  // "FHT1"
-constexpr uint16_t kVersion = 2;  // 2: Hand.gestures. The layout below (Packet), as sent raw by older senders.
-// What goes on the network since 2026-12-07 is the compact form of the same Packet (version 3, under one network
-// packet; see output/packet.h): the raw one was 1802 bytes, so every update was split in two on the network and
-// lost whole if either half was (over Wi-Fi with Steam Link streaming, about 2 in 3 at 90 a second). Receivers read
-// both.
-constexpr uint16_t kCompactVersion = 3;
+// The compact wire form fits in one datagram (see output/packet.h). Version 5 adds upsampler samples.
+constexpr uint16_t kCompactVersion = 5;
 constexpr uint16_t kDefaultPort = 27870;
 constexpr int kHandJoints = 26;
 
@@ -54,15 +53,18 @@ enum PacketFlags : uint32_t {
                              // Frame's driver then keeps its hands out of a hand role until the PC has that side's
                              // controller (kPcHasController): Steam Link builds each PC controller once, from whatever
                              // holds the role on the Frame when it first looks, and refuses our hands.
-    kAhead = 1u << 2,  // a look-ahead: the hands one camera frame after the packet with the same sequence, predicted
-                       // by Meta's motion model (timestamp = that later moment). Sent right after the real packet;
-                       // drivers blend towards it instead of waiting a frame (interp_lookahead).
+    // Bit 2 is reserved.
 };
 
 enum HandFlags : uint8_t {
     kControllerHeld = 1 << 0,  // a controller is in this hand (seen by the Frame's driver): leave the side to it
     kPcHasController = 1 << 1,  // the PC has a controller for this hand (Steam Link's copy of the Frame's)
+    kHeldSample = 1 << 2,       // intentional half-rate skip, keep the last measured motion segment
+    kUpsampled = 1 << 3,        // filtered joints and a valid sample payload in a room-space packet
+    kUpsamplerRestart = 1 << 4,
+    kUpsamplerPresetMask = 3 << 5,
 };
+constexpr unsigned kUpsamplerPresetShift = 5; // 0 vr, 1 reserved, 2 fmm, 3 reserved
 
 #pragma pack(push, 1)
 struct Pose {
@@ -79,7 +81,7 @@ struct Hand {
     uint8_t tracked;   // 0/1
     uint8_t side;      // 0 left, 1 right
     uint8_t buttons;   // Buttons bits
-    uint8_t flags;     // HandFlags bits (was reserved: 0 from older senders)
+    uint8_t flags;     // HandFlags bits
     float confidence;  // 0-1
     float pinch[4];    // index, middle, ring, pinky strength 0-1
     float grip;        // 0-1 (fist)
@@ -91,13 +93,27 @@ struct Hand {
 struct Packet {
     uint32_t magic;
     uint16_t version;
-    uint16_t size;          // sizeof(Packet), lets the receiver reject mismatches
+    uint16_t size;          // encoded size in bytes
     uint32_t sequence;
-    uint32_t flags;         // PacketFlags (was reserved: 0 from older senders = head-relative poses)
-    int64_t timestamp_ns;   // sender's CLOCK_MONOTONIC at capture (for latency stats only)
+    uint32_t flags;         // PacketFlags bits
+    int64_t timestamp_ns;   // sender's CLOCK_MONOTONIC at capture
     Hand hands[2];          // [0] left, [1] right
 };
 #pragma pack(pop)
+
+// Motion data is decoded only by consumers that use it.
+struct UpsamplerHand {
+    Pose root{};
+    std::array<float, 3> velocity{};          // room space, m/s
+    std::array<float, 3> angular_velocity{};  // room space, rad/s
+    std::array<std::array<float, 3>, kHandJoints> joint_rates{};  // joint-local, rad/s
+    std::array<uint8_t, kHandJoints> time_to_limit_ms{};         // 255 = no limit
+};
+
+struct UpsamplerPacket {
+    int64_t send_ns = 0;  // sender's monotonic clock immediately before encoding
+    std::array<UpsamplerHand, 2> hands{};
+};
 
 // Head pose, SteamVR driver on the Frame -> fht-trackerd (UDP, localhost), every RunFrame. Lets the tracker work in
 // room space (tracking universe). timestamp_ns: CLOCK_MONOTONIC when the pose was read.

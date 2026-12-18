@@ -4,7 +4,7 @@ The Frame's Steam Link client has no hand tracking path (probe 2: no hand string
 `/opt/steamvr/tools/vrlink`), so hands reach PC SteamVR through our own driver:
 
 ```
-Frame: fht-trackerd ──UDP 27870 (wire::Packet, compact: 930 bytes)──► PC: driver_fht.dll ──► SteamVR
+Frame: fht-trackerd ──UDP 27870 (wire::Packet, compact: v5, 1400 bytes)──► PC: driver_fht.dll ──► SteamVR
 ```
 
 The driver adds two controllers, `FHT-HAND-L` and `FHT-HAND-R` (controller type `fht_hand`):
@@ -15,19 +15,24 @@ The driver adds two controllers, `FHT-HAND-L` and `FHT-HAND-R` (controller type 
 | `/input/index_pinch` … `/input/pinky_pinch` (value, click) | Thumb-to-fingertip pinches |
 | `/input/grip` (value, click) | Fist (middle, ring, little curl) |
 | `/input/system/click` | Dashboard gesture (palm to the eyes + pinch) |
-| `/pose/raw`, `/pose/tip` | The aim ray (laser pointer) |
+| `/pose/raw` | The device pose: where an Index controller held in the hand would be (`device_pose`, `index_pose_offset` / `index_pose_turn`) |
+| `/pose/tip` | The laser: Meta's pointer ray (`game_laser`), or the device pose |
 | `/pose/grip`, `/pose/openxr_grip`, `/pose/openxr_aim` | OpenXR's grip (`/pose/grip` is what SteamVR's generated OpenXR bindings use) (from the palm joint, fitted in Beat Saber and checked in Cubism: 40 mm to the palm side, 7 mm to the thumb side, 50 mm towards the fingers, turned 55 degrees so the handle runs across the palm; `grip_offset` / `grip_turn` nudge it live) and aim (as `/pose/tip`). For games that see a controller whose model isn't simulated (Frame controllers): SteamVR otherwise takes the grip from the controller model, and ours has none |
 
 Dashboard bindings: index pinch = click (and switches the laser to that hand), pinky pinch = right click, system =
 `ToggleDashboard`. The render model defaults to an invisible one (`render_model` in `driver.txt`, swapped live).
 
-The device pose *is* the aim ray, so the SteamVR laser works with no render-model components; the skeleton is
-expressed relative to it. The input layout mirrors Steam Link's own `svl_hand_interaction_augmented` profile
+The device pose is sent as Steam Link sends Quest 3's hands: the wrist bone as the pose SteamVR moves
+(`vecPosition` / `qRotation`, with the velocities below) and the fixed wrist-to-controller offset in
+`driverFromHead`, which SteamVR applies on top. A turning hand then swings the controller point around the wrist,
+and SteamVR adds the lever arm to the velocity games read. With `device_pose = aim` the laser's pose is the device
+pose, with no offset. The skeleton and the pose components are expressed relative to the device pose. The input
+layout mirrors Steam Link's own `svl_hand_interaction_augmented` profile
 (index/middle/ring/pinky pinch, grip, system, skeleton), so binding ideas carry over. Our files are our own.
 
-Hand poses are sent **relative to the HMD** at the moment the cameras saw them. The driver keeps a second of HMD
-poses and attaches each hand to the head pose at capture time, then smooths in room space (wrist, fingers relative
-to the wrist, laser) and predicts the hand forward (below).
+The tracker normally sends room-space poses using the Frame's head pose at camera capture.
+For head-relative samples the driver uses its head history to place the hand in the room.
+Install matching tracker and driver builds together. Only compact v5 packets are supported.
 
 The driver also sends the HMD pose back to fht-trackerd (UDP 27871, `wire::HeadPose`, every RunFrame) at the
 address the hand packets come from, so the tracker can follow hands in room space. Over Steam Link the Frame's own
@@ -86,36 +91,40 @@ it has to use those.
 - **The SteamVR dashboard while streaming is drawn by the Frame**, so hand input on it comes from the Frame's
   driver, not the PC's.
 
-## Prediction and smoothing
+## Filtering, prediction and upsampling
 
-`driver.txt`, all live:
-- Motion: the hand is shown `interp_delay_ms` behind the cameras (0 = auto: the usual delivery lateness + one
-  camera interval), blended between the two camera frames around that moment. The camera timestamps are mapped to the
-  local clock by the fastest delivery seen, so late or bunched packets don't change the pace; a late frame is
-  extrapolated along the last step for up to `interp_extrapolate_ms` (20). SteamVR gets the shown motion's velocity
-  (`interp_velocity`) and can be asked to look further ahead (`interp_predict_ms`). Minty: "finally true smoothness".
-  On a PC (Steam Link) `auto` gives SteamVR no turn rate (`interp_angular_velocity`) and an adaptive velocity
-  window (`interp_velocity_window_ms`): 200 ms while the hand is still or moving steadily, 30 ms when it starts, stops
-  or changes direction (`interp_velocity_adapt_calm_mps`, `interp_velocity_adapt_react_mps`). A number fixes the
-  window; `adaptive` uses the adaptive one on the Frame too. The Frame's auto is 30 ms and the turn rate.
-  `interp_velocity` auto gives SteamVR all of the velocity on the Frame and half on a PC.
-  `interp_velocity_brake` (auto: 2 on a PC, off on the Frame) cuts the velocity faster than the hand slows down, so
-  SteamVR's carry-on doesn't run the hand past a stop.
-  Log: "interpolation: shown N ms behind".
-- Removed 2026-11-23: `motion = predict` (velocity prediction, rotation prediction and gliding corrections). Once the
-  tracker's own choppiness was fixed, it still left 3-5 visible copies of a moving hand; interpolation didn't. Its
-  settings (`motion`, `predict*`, `ease_corrections_ms`) are ignored.
-- `smooth`, `meta_filter_preset` (`vr` / `mr` / `fmm`), `meta_root_pos` / `meta_root_rot` / `meta_joint_rot`:
-  Meta's PoweredOneEuroFilterV3 on the wrist position, wrist rotation and each joint's rotation (relative to the
-  wrist); fingers are rebuilt from the filtered rotations.
-  `aim_min_cutoff_hz` / `aim_beta`: the laser. Our earlier plain one-euro hand smoothing was removed: Meta's
-  filter replaced it.
+The tracker filters measured wrist motion, joint angles and pointer poses at camera rate.
+It selects the VR filter below 40 Hz and FMM at higher rates after two seconds of stable cadence.
+On power-saving skips, the drivers keep the last measured segment.
+Gesture recognition uses the measured hand. A recovery pose can maintain continuity without
+starting a click or becoming a fresh measurement for prediction.
+
+Both drivers reconstruct the hand and pointer for each SteamVR frame. They estimate the
+tracking service's current time from packet send and arrival timestamps, then add one display
+interval and the headset's vsync-to-photons time. The clock estimate includes the fastest
+one-way delivery time, so the PC can underestimate sample age by that amount. Neither driver
+delays playback to buffer network jitter.
+
+Both drivers use tracker velocities to reconstruct the display pose. They submit it with the display lead, so
+SteamVR only extrapolates the few milliseconds between that and the application's own prediction. The velocity
+sent with it is the shown wrist's own motion, smoothed with a 50 ms time constant (0.8 / 0.2 per frame at 90 Hz,
+as Steam Link does with Quest 3's wrist velocity) and capped at 10 m/s and 30 rad/s, above real hand motion: a raw
+velocity flips at once when a hand reverses, and SteamVR carried the hand past the turn. The angular velocity is
+in the wrist's own axes, which is how SteamVR reads it (Steam Link sends Quest 3's hands in world axes, which
+SteamVR turns about the wrong axis). It starts over when the hand is lost and when the device pose switches
+between the hand and the laser.
+Without a current room-space measurement the driver can still show the received pose.
+
+Each machine reads `prediction_strength_pct` from its own `driver.txt` (0–100, default 50).
+The Frame's **Prediction strength** slider changes only the Frame setting. At 0% the driver
+still resamples filtered poses at display rate.
 
 ## Diagnostics in `vrserver.txt`
 
+During tracking, the motion summary reports display frequency, mean sample age, mean time from capture to display target and hand timing resets once a minute.
+
 - `hand data age when used …; head turned …` every 10 s.
-- `FHT-HAND-L skeleton: N updates, N refused by SteamVR …, wrist in device frame …, wrist-to-index-tip … mm |
-  prediction moved the hand … mm`: whether SteamVR takes the finger data and whether it's sane.
+- The skeleton log reports SteamVR submission errors, wrist position and wrist-to-index-tip distance.
 - `head poses sent to fht-trackerd at <ip>:27871: N valid, N invalid`.
 - `FHT-HAND-R: input profile …`.
 
@@ -196,7 +205,7 @@ On the Frame, open **SteamVR Settings → UmeFrame → Hand model** to choose th
 or enable **Debug skeleton**. **Visibility** offers **Dashboard & No App** (`auto`), **Dashboard Only**
 (`dashboard`), and **Always** (`always`).
 
-The Frame's driver sends, per hand and update, its tracked joints (after smoothing and interpolation), each SteamVR
+The Frame's driver sends, per hand and update, its tracked joints (at display time), each SteamVR
 bone's position (device pose x the chained skeleton) and the device pose, to `127.0.0.1:27873`
 (`include/fht/debug_view.h`), while `hand_model` isn't `off` or `debug_skeleton = 1`. It also starts `fht_handview`
 (`tools/fht_handview.cpp`, installed on the Frame) then, with SteamVR, and again if it stops (up to 5 quick failures,
@@ -305,12 +314,3 @@ in OpenGloves (`glove_anim.glb`, MIT).
 | Both motion ranges (with/without controller) updated, no grip limit pose for a free hand | allowed | yes |
 
 Rotations stay tracked; only proportions follow the reference, because games rig their hand meshes to it.
-
-## Smoothing: Meta's hand pose filter (2026-11-20)
-`smoothing = meta` (default) uses Meta's `PoweredOneEuroFilterV3` (a one-euro filter whose cutoff follows a power law of
-speed, with a jitter guard) and its `HandsVR30hzUpsamplingV204` preset, as decoded from Meta's tracker:
-root position, root rotation and each joint's rotation (relative to the
-wrist) are filtered; finger chains are rebuilt from the filtered rotations and their bone lengths. Prediction defaults follow
-the preset (extrapolation 15 ms short of the data age, 8 Hz velocity filter, 3.5 m/s cap). `src/gestures/powered_one_euro.h`;
-tests reproduce the preset's worked example (0.6 / 2.8 / 19 / 64 Hz at 0 / 0.1 / 0.5 / 1 m/s). The jitter-guard weight is
-inferred, not read directly.

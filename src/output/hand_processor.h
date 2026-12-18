@@ -15,7 +15,6 @@ public:
     void configure(const Config& c);
     // `head`: HMD pose in the same frame as the hand's joints (identity when joints are head-relative).
     HandFrame process(const HandState& hand, const Pose& head);
-    HandFrame look_ahead(const HandState& hand, const Pose& head, const Pose& measured_aim) const;
     // The head pose in the room for the next process() (for the laser's shoulder estimate); valid = false without.
     // The passthrough gesture (both hands, trackerd): from the last process(), whether this hand makes the dashboard's
     // open-palm pinch (palm towards you, hand open, index pinched; the dashboard's angle and openness, whatever

@@ -69,7 +69,6 @@ UmeFrame doesn't ship any hand tracking model of its own. The installer builds o
 |---|---|---|
 | **UmeTrack** (default) | Meta's public research model, [facebookresearch/UmeTrack](https://github.com/facebookresearch/UmeTrack) | Downloaded from Meta's GitHub and built on your PC. CC BY-NC 4.0: non-commercial use only. Always installed, as the fallback. |
 | **Meta's Quest 3 models** | The models Meta's Quest 3 uses | The best tracking, plus thumb swipes and taps. Built on your PC from Quest 3 firmware *you* provide. Nothing of Meta's is in this repo or its downloads. |
-| **MediaPipe** | Google's MediaPipe Hands | Lighter but less accurate. Shipped with UmeFrame (Apache-2.0). |
 
 ## Requirements
 
@@ -110,14 +109,14 @@ Then restart SteamVR on the Frame (or add `--restart-steamvr` to the last line).
 models you have, so it's the quick way to **update**.
 
 **No PC at all?** The models can be built on the Frame itself, in a few minutes: measured on a Frame, downloads
-included, UmeTrack's took about 1.5 minutes and Meta's (with UmeTrack's) about 2.5. It needs about 1 GB of downloads the first
+included, UmeTrack's took about 1.5 minutes. It needs about 1 GB of downloads the first
 time and ~1.3 GB of space for the build tools. (With a PC, the PC installer does the same and also sets up hands in
 PC games.) The installer offers it on a first install, or add an option to the last line:
 
 - `--build-models umetrack`: UmeTrack's models, from Meta's public release.
 - `--build-models meta --firmware <your firmware archive's base URL>`: Meta's Quest 3 models from firmware you
-  provide (UmeTrack's are built too, as the fallback). `--firmware-zip <zip>` (once per file) takes firmware zips
-  you already have instead.
+  provide (UmeTrack's are built too, as the fallback). `--firmware-zip <zip>` takes a firmware zip you
+  already have instead.
 
 Do it while you're not playing. Later updates keep the models, so it's a one-time step. It installs nothing on a PC, so hands in PC games over
 Steam Link still need the PC installer.
@@ -159,8 +158,6 @@ smoother, quicker and use more battery. Will ask for confirmation first.
 | 60 Hz | 60 frames a second | Tracked |
 | 90 Hz | 90 frames a second | **Not tracked** (the cameras stop taking the controllers' frames) |
 
-Streaming to a PC? 60 Hz gives the smoothest hands there.
-
 How it works, so you know what it touches: the Frame's tracking service (Valve's XRService) can switch its cameras
 between modes and frame rates while it runs, but only from inside, through its own hidden dashboard. When you change
 **Tracking frequency**, the camera tap (which already runs inside XRService) calls those same two functions, and also sets the
@@ -169,6 +166,9 @@ Nothing in Valve's files changes: when XRService restarts it starts from its own
 your choice again a few seconds later. It only does this on the exact XRService version it was made for (checked
 before every switch); on any other version it does nothing and the switch falls back to editing XRService's settings
 file and restarting it (head tracking pauses ~15 s). The camera tap only applies a saved **Tracking frequency** choice.
+
+**[Prediction strength](docs/STEAMVR_DRIVER.md#filtering-prediction-and-upsampling)** scales
+predicted hand motion. Frame and PC each default to 50%. At 0%, hands still move at display rate.
 
 **Settings files**, for everything else (each setting is explained in the file):
 - On the Frame: `~/.config/frame-hand-tracking/handtracking.conf` (tracking) and `~/.config/frame-hand-tracking/driver.txt` (SteamVR driver, hand model).

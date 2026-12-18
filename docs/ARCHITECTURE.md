@@ -7,7 +7,7 @@
  │                                                          ▼    │
  │ fht-trackerd                                                  │
  │   CameraSource → Backend → Filters → Gestures → HandState     │
- │                  (mediapipe | umetrack)               │
+ │                  (UmeTrack)                           │
  │        │                                       │              │
  │        ▼                                       ▼              │
  │ Frame-local SteamVR driver           Output to PC:            │
@@ -30,9 +30,9 @@ confidence, timestamp). Backends:
 |---|---|---|
 | `mercury` (Monado) | Code BSL-1.0, models [?] | Tried and removed: its models didn't suit the Frame's cameras |
 | `umetrack` (Meta) | CC BY-NC 4.0 | Option; 4 fisheye mono views, matches the Frame's layout |
-| `meta_fw` (Quest 3 firmware) | Meta's, never shipped | Lumince's track; user supplies the files |
+| `meta` (Quest 3 firmware) | Meta's, never shipped | User supplies the files |
 
-**Filters.** One Euro filter on joint positions and the wrist pose. Hand-loss hold and fade-out.
+**Motion.** The tracker filters wrist poses, finger angles and pointer poses. Frame and PC use the same sender clock estimate and display timing calculation. Each driver reconstructs hands and pointers at its display rate.
 
 **Gestures** (`src/gestures`), independent of the backend:
 - *Pinch*: thumb-tip to index-tip distance → strength 0–1, with hysteresis and a minimum hold time.

@@ -105,7 +105,7 @@ private:
     // Each camera's rhythm: the gaps between its frames (scene or not). In XRService's controller mode at 60 the
     // lower cameras repeat 8.4 / 8.4 / 16.7 ms (scene frames evenly every 16.7) while the upper camera repeats
     // 25.1 / 8.4 (a scene frame every 33.4): every other set has no upper frame at all, and waited 20 ms for it
-    // (Minty, 2026-12-09: laggy, choppy without the motion model). A repeating pattern (period 1-3 gaps) predicts
+    // A repeating pattern (period 1-3 gaps) predicts
     // the camera's next frame; a camera whose next frame is due after a set's moment isn't waited for.
     struct Rhythm {
         int64_t last_ts = 0;

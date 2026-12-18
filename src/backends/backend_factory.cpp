@@ -1,4 +1,4 @@
-// Backend factory, plus two backends that need no models:
+// The tracker and two model-free sources for command-line diagnostics.
 //   null      - reports no hands (pipeline and power testing)
 //   synthetic - a hand waving in front of you, driven by the camera clock: proves frames -> backend -> drivers works
 //               end to end on the Frame before a real model is in place.
@@ -48,18 +48,20 @@ public:
 }  // namespace
 
 #ifdef FHT_WITH_ORT
-std::unique_ptr<Backend> make_mediapipe_backend();
 std::unique_ptr<Backend> make_umetrack_backend();
 #endif
 
-std::unique_ptr<Backend> make_backend(const std::string& name) {
+std::unique_ptr<Backend> make_tracker() {
 #ifdef FHT_WITH_ORT
-    if (name == "mediapipe") return make_mediapipe_backend();
-    if (name == "umetrack") return make_umetrack_backend();
+    return make_umetrack_backend();
+#else
+    return nullptr;
 #endif
-    if (name == "null") return std::make_unique<NullBackend>();
-    if (name == "synthetic") return std::make_unique<SyntheticBackend>();
-    return nullptr;  // mediapipe / umetrack need ONNX Runtime at build time
+}
+
+std::unique_ptr<Backend> make_test_tracker(bool synthetic) {
+    if (synthetic) return std::make_unique<SyntheticBackend>();
+    return std::make_unique<NullBackend>();
 }
 
 }  // namespace fht

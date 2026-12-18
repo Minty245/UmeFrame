@@ -23,13 +23,6 @@ inline bool can_predict_missing_hand(int good_frames, int64_t measured_age_ns, d
            measured_age_ns <= limit_ms * (std::min(good_frames, 5) / 5.0) * 1'000'000;
 }
 
-inline bool plausible_short_prediction(const std::array<Vec3, 21>& measured, const std::array<Vec3, 21>& estimated) {
-    if (!(distance(estimated[0], measured[0]) <= 0.045f)) return false;
-    for (size_t j = 1; j < measured.size(); ++j)
-        if (!(distance(estimated[j], measured[j]) <= 0.075f)) return false;
-    return true;
-}
-
 // Inputs are MediaPipe-order joints in the head frame (meters, forward is -Z).
 // A side camera can still see the wrist after it passes the headset. Only admit
 // these poses if the wrist and most of the hand fit a calibrated camera together.

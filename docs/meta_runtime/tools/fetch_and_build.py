@@ -6,15 +6,15 @@ pulls the hand tracking models out of the ODM partition, and runs the decode/exp
 folder on them. What it writes holds Meta's weights: it's for your own use, keep it private.
 
   python3 fetch_and_build.py --archive <archive URL> --out <dir>
-  python3 fetch_and_build.py --zip q3_53145330025800520.zip --zip q3_51943020052200520.zip --out <dir>
+  python3 fetch_and_build.py --zip q3_53145330025800520.zip --out <dir>
   python3 fetch_and_build.py --zip https://.../q3_53145330025800520.zip --out <dir> --stage <dir>
 
---zip takes a local OTA zip or a direct URL to one (repeat it for several builds). The build number comes from
-the file name (<dev>_<build>.zip) or, failing that, the zip's own OTA metadata.
+--zip takes a local OTA zip or a direct URL to one (repeat it to offer several; --build picks which is used).
+The build number comes from the file name (<dev>_<build>.zip) or, failing that, the zip's own OTA metadata.
 --stage copies just the files the Frame's tracker loads into one folder (the installer copies that folder over).
 After a successful run only <out>/onnx is kept: the unpacked firmware, downloads and intermediate files are deleted
 (--keep-firmware keeps them; a failed run keeps them so a rerun skips the download).
-Exit status: 0 when the hand pose model (DPE) was built, 1 otherwise (detector, microgestures and EMM are extras).
+Exit status: 0 when the hand pose model (DPE) was built, 1 otherwise (detector and microgestures are extras).
 
 Archive: the base URL of a firmware archive with one page per device (`<archive>/Quest_3_firmware`) that
 links the OTA zips by file name (`q3_<build>.zip`). No archive is built in: pass the one you use.
@@ -29,13 +29,10 @@ Builds (each step is skipped with a message if its file or a Python package is m
     defaultProfile.msgpack -> hand_model.json (Meta's generic hand, the tracker's skeleton; replaces UmeTrack's),
                      defaultfbx_restSkeletons.msgpack -> meta_rest_skeletons.json (reference only)
     MGV32MG.ptl     -> mg_v32.onnx, mg_v32_float.onnx
-  EMM build (default 51943020052200520 or 51943020065300520, the Quest 3 builds known to ship it; --no-emm to skip)
-    emm.pte         -> emm_v1.onnx, emm_v1_q.onnx
 
 No third-party packages are needed for fetching and unpacking (zip, payload.bin, ext4 are read here).
 The build steps need the packages in requirements.txt at the repo root (torch, onnx, numpy, msgpack, and truststore for downloads; Python 3.11-3.13);
 no executorch (pte_read.py reads .pte).
-The EMM model ships only in the Quest 3 51943020* builds (52200520, 65300520): without one (or an archive) it's skipped.
 Every model is checked against the file the tools were tested on; newer model versions are flagged (--scan only reports).
 """
 import argparse, bz2, html, io, lzma, os, re, struct, subprocess, sys, threading, urllib.error, urllib.parse, urllib.request, zlib
@@ -46,22 +43,19 @@ UA = {'User-Agent': 'frame-hand-tracking-fetch/1.0'}
 # Builds checked to carry the models these tools were made and tested with (same files in each, see KNOWN).
 # DPEV32MG, MGV32MG and DET_ENC_V81 are also byte-identical in Quest 3S build 4183210012200610.
 MAIN_BUILDS = ['53145330025800520', '53145330010400520']   # Quest 3: DPEV32MG, MGV32MG, DET_ENC_V81
-EMM_BUILDS = ['51943020052200520', '51943020065300520']    # Quest 3: experimental emm.pte (not in the 5314 builds)
-EMM_BUILD = EMM_BUILDS[0]
 # sha256 of the model files the tools were built and checked against. A different file (a newer firmware's model)
 # may still convert, but its output is unchecked: the build says so.
 KNOWN = {
     'DPEV32MG.ptez': 'd4333db07519c3b953fa3b531bd3d19cb58abc65fd28f639162b62950579ab3a',
     'MGV32MG.ptl': '9d718646a1953055f4f3b4602383a0f6107603c8ef904efd0d7869353ef75a6a',
     'DET_ENC_V81.ptl': '68dd5e67fcd3c7b2a68d874543269a81cd87b0cc5ec81aa02dceb38bce0e2133',
-    'emm.pte': '5ec0a8d3a3c91b170aca94abcf0ffdb29b24530f58817bc56cef7951c60abea8',
     'defaultProfile.msgpack': '10282731f703669daa10040612a9d48a8cb133c17050da0c1aabbc41dc287ea8',
 }
 RUNTIME = 'etc/handtracking/runtime'
 # What the Frame's tracker loads (models/umetrack): Meta's hand pose model (float + int8, with the hand sizing
-# model), the detector, microgestures and the motion model. Missing extras are simply left out.
+# model), the detector and microgestures. Missing extras are simply left out.
 FRAME_FILES = ['fwdpe_1view.onnx', 'fwdpe_1view_int8.onnx', 'fwdpe_2view.onnx', 'fwdpe_2view_int8.onnx',
-               'fwdpe_scale.onnx', 'fwdpe_scale_int8.onnx', 'det_v81_int8.onnx', 'mg_v32.onnx', 'emm_v1_q.onnx',
+               'fwdpe_scale.onnx', 'fwdpe_scale_int8.onnx', 'det_v81_int8.onnx', 'mg_v32.onnx',
                'hand_model.json']
 # sha256 of what these tools build from the KNOWN files (checked identical on Linux and Windows, Python 3.11-3.13,
 # torch 2.15 / onnx 1.23). A different torch or onnx version may write different bytes for the same model: the run
@@ -69,8 +63,6 @@ FRAME_FILES = ['fwdpe_1view.onnx', 'fwdpe_1view_int8.onnx', 'fwdpe_2view.onnx', 
 BUILT = {
     'det_v81.onnx': 'b6c740fd8b238a13c0396aa3d3e6c4e58f636e866e14e00f8d63b9da75ba3d72',
     'det_v81_int8.onnx': '6b41bb29c1bb16c1801dc069c0c041796f570b3d0e256fcf505147a37435def5',
-    'emm_v1.onnx': '3d9f40ee7295a773e755f4701c38e750f1f413d934721007496b93090cd52ced',
-    'emm_v1_q.onnx': 'f16cae19d4fb77e931186016699e10b5c0377977df001b5aeed03af8b32c084e',
     'fwdpe_1view.onnx': 'e079ac4ccb7bb481abf07b164dd0ab38f1ef92c269fc5ebf66ce3f6a8dd60f7e',
     'fwdpe_1view_int8.onnx': 'e6c2b0b22cfe199347716f5d0bda00b58442311df9884fe7e9436b82d6e70196',
     'fwdpe_2view.onnx': 'f943fb3183b1462d895608e3d23e73dedee7c51f964a2430de8593a8543d42c9',
@@ -579,17 +571,6 @@ def build_main(rt, out, a, res):
         except Missing as e: res['mg'] = str(e); log('  ' + str(e))
 
 
-def build_emm(rt, out, res):
-    log('\n== EMM (motion model)')
-    emm = find(rt, 'emm.pte')
-    if not emm: res['emm'] = 'emm.pte not in this build'; return
-    onnx = os.path.join(out, 'onnx'); os.makedirs(onnx, exist_ok=True)
-    try:
-        ok = have('torch', 'onnx') and run('emm/export_emm_onnx.py', emm, onnx)
-        res['emm'] = 'ok' if ok else 'failed'
-    except Missing as e: res['emm'] = str(e); log('  ' + str(e))
-
-
 def check_outputs(onnx_dir, inputs_known):
     """Compare each built file with the sha256 of the tested build. Returns the names that differ."""
     import hashlib
@@ -636,11 +617,10 @@ def main():
     ap.add_argument('--device', default='Quest 3', help='archive page for the main build (default "Quest 3")')
     ap.add_argument('--build', help=f'main build number, or "newest" (default: the tested build, {MAIN_BUILDS[0]}, '
                                     'or the newest if the archive doesn\'t list it)')
-    ap.add_argument('--emm-build', help=f'Quest 3 build with emm.pte (default: {" or ".join(EMM_BUILDS)})')
-    ap.add_argument('--scan', action='store_true', help='only unpack the chosen build(s) and report their models '
+    ap.add_argument('--scan', action='store_true', help='only unpack the chosen build and report its models '
                                                         '(new or changed ones flagged); builds nothing')
-    ap.add_argument('--no-emm', action='store_true')
-    ap.add_argument('--zip', action='append', default=[], help='OTA zip (local path or direct URL); repeat for several')
+    ap.add_argument('--zip', action='append', default=[], help='OTA zip (local path or direct URL); repeat to offer '
+                                                                   'several (see --build)')
     ap.add_argument('--dpe-params', help='optional fitted head32_params.pt (default: head biases computed from the context)')
     ap.add_argument('--list', action='store_true', help='list the builds on the archive and exit')
     ap.add_argument('--stage', help='also copy the files the Frame loads into this folder')
@@ -684,45 +664,30 @@ def main():
             return
     avail = {**builds, **local}
     if a.build == 'newest':
-        cand = [b for b in avail if b not in EMM_BUILDS] or list(avail)
-        main_build = max(cand, key=int)
+        main_build = max(avail, key=int)
     elif a.build:
         main_build = a.build
     else:
         main_build = next((b for b in MAIN_BUILDS if b in avail), None)
         if not main_build:
-            cand = [b for b in avail if b not in EMM_BUILDS] or list(avail)
-            main_build = max(cand, key=int)
+            main_build = max(avail, key=int)
             log(f'note: none of the tested builds ({", ".join(MAIN_BUILDS)}) given; using {main_build}')
-    emm_page = {}
-    if not a.no_emm:
-        if a.archive:
-            emm_page = builds if a.device == 'Quest 3' else list_builds(a.archive, 'Quest 3')
-        a.emm_build = a.emm_build or next((b for b in EMM_BUILDS if b in local or b in emm_page), None)
-        if not a.emm_build or (a.emm_build not in local and a.emm_build not in emm_page):
-            log(f'EMM: needs Quest 3 build {" or ".join(EMM_BUILDS)} (another --zip, or --archive); skipped')
-            a.no_emm = True
-    log(f'main build {main_build}' + ('' if a.no_emm else f', EMM build {a.emm_build}'))
+    log(f'main build {main_build}')
 
-    def where(b, dev_page):
+    def where(b):
         if b in local: return local[b]
-        if b in dev_page: return dev_page[b]
+        if b in builds: return builds[b]
         sys.exit(f'build {b}: not on the archive page and no --zip given')
 
     res = {}
-    rt = pull_runtime(where(main_build, builds), main_build, out)
+    rt = pull_runtime(where(main_build), main_build, out)
     inputs_known = check_models(rt, main_build)
-    if not a.no_emm:
-        ert = rt if a.emm_build == main_build else pull_runtime(where(a.emm_build, emm_page), a.emm_build, out)
-        if ert != rt: inputs_known &= check_models(ert, a.emm_build)
     if a.scan:
         if not a.keep_firmware: cleanup(out)
         return
-    for step in (lambda: build_main(rt, out, a, res), None if a.no_emm else lambda: build_emm(ert, out, res)):
-        if step is None: continue
-        try: step()
-        except Missing as e:
-            log('  ' + str(e)); res.setdefault('note', []).append(str(e))
+    try: build_main(rt, out, a, res)
+    except Missing as e:
+        log('  ' + str(e)); res.setdefault('note', []).append(str(e))
 
     bad = check_outputs(os.path.join(out, 'onnx'), inputs_known)
     log('\n== summary')

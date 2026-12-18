@@ -22,6 +22,7 @@ add_library(fht_core STATIC
   src/common/udp.cpp
   src/gestures/gestures.cpp
   src/output/hand_processor.cpp
+  src/output/hand_reconstructor.cpp
   src/output/packet.cpp
   src/output/steamvr_skeleton.cpp
 )
@@ -31,6 +32,7 @@ target_include_directories(fht_core PUBLIC include src)
 add_library(fht_daemon_core STATIC src/daemon/frame_sets.cpp src/daemon/media_graph.cpp src/daemon/head_feed.cpp
   src/backends/backend_choice.cpp
   src/backends/mediapipe/hand_fusion.cpp
+  src/backends/umetrack/hand_motion_filter.cpp
   src/backends/umetrack/ume_geometry.cpp)
 target_link_libraries(fht_daemon_core PUBLIC fht_core)
 set_target_properties(fht_core PROPERTIES CXX_VISIBILITY_PRESET hidden)
@@ -247,7 +249,7 @@ if(UNIX AND NOT APPLE)
   endif()
   target_compile_options(fht-trackerd PRIVATE -Wall -Wextra)
 
-  # ---- Model backends: mediapipe, umetrack (need ONNX Runtime; the installer downloads it)
+  # ---- Model backend: umetrack, with MediaPipe as its hand finder (needs ONNX Runtime; the installer downloads it)
   set(FHT_ONNXRUNTIME_DIR "$ENV{HOME}/.local/share/frame-hand-tracking/onnxruntime" CACHE PATH
       "ONNX Runtime folder (include/ + lib/) for the model backends")
   find_path(ORT_INCLUDE onnxruntime_c_api.h PATHS "${FHT_ONNXRUNTIME_DIR}/include" NO_DEFAULT_PATH)
@@ -289,11 +291,7 @@ if(UNIX AND NOT APPLE)
     endif()
     set_target_properties(fht_model_tests PROPERTIES BUILD_RPATH "${ORT_LIB_DIR}")
     # Developer tools (private repo only; the public UmeFrame repo leaves them out)
-    if(EXISTS "${CMAKE_SOURCE_DIR}/tools/fht_backend_offline.cpp")
-      add_executable(fht_backend_offline tools/fht_backend_offline.cpp src/backends/backend_factory.cpp)
-      target_link_libraries(fht_backend_offline PRIVATE fht_models)
-      target_compile_definitions(fht_backend_offline PRIVATE FHT_WITH_ORT)
-      set_target_properties(fht_backend_offline PROPERTIES BUILD_RPATH "${ORT_LIB_DIR}" INSTALL_RPATH "${ORT_LIB_DIR}")
+    if(EXISTS "${CMAKE_SOURCE_DIR}/tools/fht_umetrack_bench.cpp")
       add_executable(fht_umetrack_bench tools/fht_umetrack_bench.cpp)
       add_executable(fht_umetrack_check tools/fht_umetrack_check.cpp)
       target_link_libraries(fht_umetrack_check PRIVATE fht_daemon_core fht_core)

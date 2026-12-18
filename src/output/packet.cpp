@@ -35,8 +35,8 @@ wire::Packet make_packet(const HandFrame& left, const HandFrame& right, uint32_t
     wire::Packet p;
     std::memset(&p, 0, sizeof(p));
     p.magic = wire::kMagic;
-    p.version = wire::kVersion;
-    p.size = static_cast<uint16_t>(sizeof(wire::Packet));
+    p.version = wire::kCompactVersion;
+    p.size = kWireBytes;
     p.sequence = sequence;
     p.timestamp_ns = timestamp_ns;
     fill(p.hands[0], left, 0);
@@ -73,12 +73,48 @@ struct Reader {
 };
 constexpr float kPosStep = 0.00002f;     // 0.02 mm: joint offsets from the palm
 constexpr float kRadiusStep = 0.00001f;  // 0.01 mm
+constexpr float kJointRateStep = 0.001f;  // rad/s
+constexpr float kMaxJointRate = 32767 * kJointRateStep;
 constexpr int kHeaderBytes = 24;
 constexpr int kHandBytes = 5 + 6 + 12 + 20 + wire::kHandJoints * 16 - 6;  // the palm's own offset isn't sent
+constexpr int kUpsamplerHandBytes = 12 + 8 + 12 + 12 + wire::kHandJoints * (6 + 1);
+constexpr uint8_t kUpsamplerFlags = wire::kUpsampled | wire::kUpsamplerRestart | wire::kUpsamplerPresetMask;
+
+bool has_upsampler_sample(uint32_t packet_flags, const wire::Hand& hand) {
+    return (packet_flags & wire::kRoomSpace) && hand.tracked && (hand.flags & wire::kUpsampled);
+}
+
+void write_upsampler_hand(Writer& w, const wire::UpsamplerHand& h) {
+    w.put(h.root.px);
+    w.put(h.root.py);
+    w.put(h.root.pz);
+    w.quat(h.root);
+    for (float v : h.velocity) w.put(v);
+    for (float v : h.angular_velocity) w.put(v);
+    for (const auto& rate : h.joint_rates) {
+        for (float v : rate) {
+            const float capped = std::isnan(v) ? 0.0f : std::clamp(v, -kMaxJointRate, kMaxJointRate);
+            w.i16(capped, kJointRateStep);
+        }
+    }
+    for (uint8_t cap : h.time_to_limit_ms) w.put(cap);
+}
+
+void read_upsampler_hand(Reader& r, wire::UpsamplerHand& h) {
+    h.root.px = r.get<float>();
+    h.root.py = r.get<float>();
+    h.root.pz = r.get<float>();
+    r.quat(h.root);
+    for (float& v : h.velocity) v = r.get<float>();
+    for (float& v : h.angular_velocity) v = r.get<float>();
+    for (auto& rate : h.joint_rates)
+        for (float& v : rate) v = r.i16(kJointRateStep);
+    for (uint8_t& cap : h.time_to_limit_ms) cap = r.get<uint8_t>();
+}
 
 }  // namespace
 
-int encode_packet(const wire::Packet& p, uint8_t* out) {
+int encode_packet(const wire::Packet& p, uint8_t* out, const wire::UpsamplerPacket& upsampler) {
     Writer w{out};
     w.put<uint32_t>(wire::kMagic);
     w.put<uint16_t>(wire::kCompactVersion);
@@ -90,7 +126,7 @@ int encode_packet(const wire::Packet& p, uint8_t* out) {
         w.put<uint8_t>(h.tracked);
         w.put<uint8_t>(h.side);
         w.put<uint8_t>(h.buttons);
-        w.put<uint8_t>(h.flags);
+        w.put<uint8_t>(has_upsampler_sample(p.flags, h) ? h.flags : h.flags & ~kUpsamplerFlags);
         w.put<uint8_t>(h.gestures);
         w.u8(h.confidence);
         for (float v : h.pinch) w.u8(v);
@@ -110,23 +146,37 @@ int encode_packet(const wire::Packet& p, uint8_t* out) {
             w.put<uint16_t>(static_cast<uint16_t>(std::clamp(std::lround(jt.radius / kRadiusStep), 0L, 65535L)));
         }
     }
+    // Reserved v5 finger confidence bytes. This tracker supplies no per-finger scores.
+    for (int i = 0; i < 10; ++i) w.put<uint8_t>(255);
+    w.put(upsampler.send_ns);
+    for (size_t side = 0; side < upsampler.hands.size(); ++side) {
+        if (has_upsampler_sample(p.flags, p.hands[side])) {
+            write_upsampler_hand(w, upsampler.hands[side]);
+        } else {
+            std::memset(w.p, 0, kUpsamplerHandBytes);
+            w.p += kUpsamplerHandBytes;
+        }
+    }
     return static_cast<int>(w.p - out);
 }
 
-bool read_packet(const void* data, int size, wire::Packet& out) {
-    if (size == static_cast<int>(sizeof(wire::Packet))) {  // the raw form (older senders)
-        std::memcpy(&out, data, sizeof(out));
-        return out.magic == wire::kMagic && out.version == wire::kVersion && out.size == sizeof(wire::Packet);
-    }
+bool incompatible_packet(const void* data, int size) {
+    if (size < kHeaderBytes) return false;
+    Reader r{static_cast<const uint8_t*>(data)};
+    return r.get<uint32_t>() == wire::kMagic && r.get<uint16_t>() != wire::kCompactVersion &&
+           r.get<uint16_t>() == size;
+}
+
+bool read_packet(const void* data, int size, wire::Packet& out, wire::UpsamplerPacket* upsampler) {
+    if (upsampler) *upsampler = {};
     if (size != kWireBytes) return false;
     Reader r{static_cast<const uint8_t*>(data)};
     std::memset(&out, 0, sizeof(out));
     out.magic = r.get<uint32_t>();
     out.version = r.get<uint16_t>();
     uint16_t bytes = r.get<uint16_t>();
-    if (out.magic != wire::kMagic || out.version != wire::kCompactVersion || bytes != kWireBytes) return false;
-    out.size = static_cast<uint16_t>(sizeof(wire::Packet));
-    out.version = wire::kVersion;  // read as the raw layout from here on
+    if (out.magic != wire::kMagic || out.version != wire::kCompactVersion || bytes != size) return false;
+    out.size = bytes;
     out.sequence = r.get<uint32_t>();
     out.flags = r.get<uint32_t>();
     out.timestamp_ns = r.get<int64_t>();
@@ -135,6 +185,7 @@ bool read_packet(const void* data, int size, wire::Packet& out) {
         h.side = r.get<uint8_t>();
         h.buttons = r.get<uint8_t>();
         h.flags = r.get<uint8_t>();
+        if (!has_upsampler_sample(out.flags, h)) h.flags &= ~kUpsamplerFlags;
         h.gestures = r.get<uint8_t>();
         h.confidence = r.u8();
         for (float& v : h.pinch) v = r.u8();
@@ -155,10 +206,22 @@ bool read_packet(const void* data, int size, wire::Packet& out) {
             jt.radius = r.get<uint16_t>() * kRadiusStep;
         }
     }
+    if (upsampler) {
+        r.p += 10;
+        upsampler->send_ns = r.get<int64_t>();
+        for (size_t side = 0; side < upsampler->hands.size(); ++side) {
+            if (out.hands[side].flags & wire::kUpsampled) {
+                read_upsampler_hand(r, upsampler->hands[side]);
+            } else {
+                r.p += kUpsamplerHandBytes;
+            }
+        }
+    }
     return true;
 }
 
-static_assert(kHeaderBytes + 2 * kHandBytes == kWireBytes, "compact packet size");
+static_assert(kHeaderBytes + 2 * kHandBytes + 10 + 8 + 2 * kUpsamplerHandBytes == kWireBytes);
+static_assert(kWireBytes <= 1452, "compact frame must fit a 1500-byte path without fragmentation");
 
 Pose to_pose(const wire::Pose& p) { return {{p.px, p.py, p.pz}, {p.qw, p.qx, p.qy, p.qz}}; }
 

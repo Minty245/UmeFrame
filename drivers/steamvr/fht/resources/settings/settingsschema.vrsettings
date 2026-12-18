@@ -156,15 +156,6 @@
       },
       {
         "control": "label",
-        "label": "Active model: MediaPipe only",
-        "requires": {
-          "/settings/driver_fht/frame_settings": true,
-          "/settings/driver_fht/selected_tab": 0,
-          "/settings/driver_fht/active_model_status": 3
-        }
-      },
-      {
-        "control": "label",
         "label": "Active model: Custom (handtracking.conf)",
         "requires": {
           "/settings/driver_fht/frame_settings": true,
@@ -197,15 +188,6 @@
           "/settings/driver_fht/frame_settings": true,
           "/settings/driver_fht/selected_tab": 0,
           "/settings/driver_fht/chosen_model_status": 2
-        }
-      },
-      {
-        "control": "label",
-        "label": "Chosen model: MediaPipe only",
-        "requires": {
-          "/settings/driver_fht/frame_settings": true,
-          "/settings/driver_fht/selected_tab": 0,
-          "/settings/driver_fht/chosen_model_status": 3
         }
       },
       {
@@ -284,10 +266,6 @@
             "label": "UmeTrack"
           },
           {
-            "value": "mediapipe",
-            "label": "MediaPipe"
-          },
-          {
             "value": "custom",
             "label": "Custom (handtracking.conf)"
           }
@@ -313,7 +291,7 @@
       },
       {
         "control": "label",
-        "label": "Auto will pick the best model available, in order: Meta, UmeTrack, MediaPipe.",
+        "label": "Auto will pick the best model available, in order: Meta, UmeTrack.",
         "requires": {
           "/settings/driver_fht/frame_settings": true,
           "/settings/driver_fht/selected_tab": 0
@@ -328,33 +306,18 @@
         }
       },
       {
-        "name": "/settings/driver_fht/umetrack_emm",
-        "type": "bool",
-        "control": "toggle",
-        "label": "Motion look-ahead",
+        "name": "/settings/driver_fht/prediction_strength_pct",
+        "type": "int",
+        "control": "slider",
+        "label": "Prediction strength (%)",
         "requires": {
           "/settings/driver_fht/frame_settings": true,
-          "/settings/driver_fht/selected_tab": 0,
-          "/settings/driver_fht/has_motion_model": true
-        }
-      },
-      {
-        "control": "label",
-        "label": "Reduces latency by predicting motion with another model.",
-        "requires": {
-          "/settings/driver_fht/frame_settings": true,
-          "/settings/driver_fht/selected_tab": 0,
-          "/settings/driver_fht/has_motion_model": true
-        }
-      },
-      {
-        "control": "label",
-        "label": "This requires Meta's motion model. Select the optional second firmware in the installer.",
-        "requires": {
-          "/settings/driver_fht/frame_settings": true,
-          "/settings/driver_fht/selected_tab": 0,
-          "/settings/driver_fht/has_motion_model": false
-        }
+          "/settings/driver_fht/selected_tab": 0
+        },
+        "min": 0,
+        "max": 100,
+        "step": 1,
+        "decimals": 0
       },
       {
         "control": "label",
@@ -915,10 +878,6 @@
       {
         "name": "/settings/driver_fht/missing_backend",
         "type": "string"
-      },
-      {
-        "name": "/settings/driver_fht/has_motion_model",
-        "type": "bool"
       }
     ]
   }

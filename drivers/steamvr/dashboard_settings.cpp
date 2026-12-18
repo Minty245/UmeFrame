@@ -44,7 +44,7 @@ constexpr float kShouldersBlend = 0.2f;
 constexpr float kHandsBlend = 1.0f;
 
 // These IDs are matched by the model status rows in settingsschema.vrsettings.
-enum ModelStatus { NoModelStatus, MetaStatus, UmeTrackStatus, MediaPipeStatus, CustomStatus, StartingStatus };
+enum ModelStatus { NoModelStatus, MetaStatus, UmeTrackStatus, CustomStatus = 4, StartingStatus };
 
 void log(const std::string& message) {
     vr::VRDriverLog()->Log(("[fht] SteamVR settings: " + message).c_str());
@@ -265,7 +265,6 @@ private:
         has_meta_float_ = meta_hand && have("fwdpe_1view.onnx") && have("fwdpe_2view.onnx");
         has_umetrack_ = have("umetrack_1view_int8.onnx") && have("umetrack_2view_int8.onnx") &&
             (have("umetrack_hand_model.json") || have("hand_model.json"));
-        has_motion_model_ = have("emm_v1_q.onnx");
         if ((missing_backend_ == "meta" && has_meta()) || (missing_backend_ == "umetrack" && has_umetrack_))
             missing_backend_.clear();
     }
@@ -336,9 +335,6 @@ private:
                 tracker.set("umetrack_model", model);
                 restart = true;
             } else if (key == kRoomViewKey) {  // the tracker reads it when it starts
-                tracker.set(key, edit.value);
-                restart = true;
-            } else if (key == "umetrack_emm" && has_motion_model_) {
                 tracker.set(key, edit.value);
                 restart = true;
             } else if (key == "tracking_enabled") {
@@ -433,6 +429,10 @@ private:
                 tracker.set("aim_hand_blend", std::to_string(pending_blend_->value));
             pending_blend_.reset();
         }
+        if (auto strength = changes.find("prediction_strength_pct"); strength != changes.end()) {
+            const int percent = std::clamp(std::get<int>(strength->second), 0, 100);
+            driver.set("prediction_strength_pct", std::to_string(percent));
+        }
         accept_color(changes, driver);
 
         it = changes.find("tracking_enabled");
@@ -447,7 +447,7 @@ private:
         it = changes.find("backend");
         if (it != changes.end()) {
             const auto& value = std::get<std::string>(it->second);
-            if (one_of(value, {"auto", "meta", "umetrack", "mediapipe"})) {
+            if (one_of(value, {"auto", "meta", "umetrack"})) {
                 missing_backend_.clear();
                 if ((value == "meta" && !has_meta()) || (value == "umetrack" && !has_umetrack_))
                     missing_backend_ = value;
@@ -457,10 +457,6 @@ private:
         it = changes.find(kRoomViewKey);
         if (it != changes.end())
             stage(kRoomViewKey, std::get<bool>(it->second) ? "1" : "0", tracker_.get_bool(kRoomViewKey, true) ? "1" : "0");
-        it = changes.find("umetrack_emm");
-        if (it != changes.end() && has_motion_model_)
-            stage("umetrack_emm", std::get<bool>(it->second) ? "1" : "0",
-                  tracker_.get_bool("umetrack_emm", false) ? "1" : "0");
         it = changes.find("fast_hands");
         if (it != changes.end()) {
             const auto& value = std::get<std::string>(it->second);
@@ -518,15 +514,14 @@ private:
         auto chosen = backend();
         if (chosen == "auto")
             chosen = model.rfind("meta", 0) == 0 || (model.empty() && has_meta()) ? "meta"
-                   : has_umetrack_ || !model.empty() ? "umetrack" : "mediapipe";
+                   : "umetrack";
         auto status_model = [](const std::string& name) {
             if (name == "meta") return MetaStatus;
             if (name == "umetrack") return UmeTrackStatus;
-            if (name == "mediapipe") return MediaPipeStatus;
             return CustomStatus;
         };
         auto rank = [](const std::string& name) {
-            return name == "meta" ? 3 : name == "umetrack" ? 2 : name == "mediapipe" ? 1 : 0;
+            return name == "meta" ? 3 : name == "umetrack" ? 2 : 0;
         };
         bool enabled = tracker_.get_bool("enabled", true);
         ModelStatus active = NoModelStatus, standby = NoModelStatus;
@@ -553,12 +548,11 @@ private:
             {"active_model_status", static_cast<int>(active)}, {"chosen_model_status", static_cast<int>(standby)},
             {"model_fallback", !active_model_.empty() && rank(active_model_) > 0 && rank(chosen) > rank(active_model_)},
             {"tracker_stopped", !tracker_running_}, {"missing_backend", missing_backend_},
-            {"has_motion_model", has_motion_model_},
             {"tracking_enabled", displayed("tracking_enabled", enabled ? "1" : "0") == "1"},
-            {"backend", displayed("backend", choice(backend(), {"auto", "meta", "umetrack", "mediapipe"}))},
+            {"backend", displayed("backend", choice(backend(), {"auto", "meta", "umetrack"}))},
             {kRoomViewKey, displayed(kRoomViewKey, tracker_.get_bool(kRoomViewKey, true) ? "1" : "0") == "1"},
-            {"umetrack_emm", displayed("umetrack_emm", tracker_.get_bool("umetrack_emm", false) ? "1" : "0") == "1"},
             {"fast_hands", displayed("fast_hands", choice(fast_hands_, {"off", "auto", "60", "90"}))},
+            {"prediction_strength_pct", std::clamp(driver_.get_int("prediction_strength_pct", 50), 0, 100)},
             {"hand_model", choice(lower(driver_.get_string("hand_model", "ghost")), {"ghost", "solid", "capsules", "glove", "off"})},
             {"hand_color", custom_color_ ? "custom" : color_choice(disk_color_)},
             {"lost_hand_hold_ms", choice(driver_.get_string("lost_hand_hold_ms", "0"), {"0", "500", "1000", "2000", "3000"})},
@@ -596,7 +590,7 @@ private:
     bool camera_switching_ = false;
     std::array<int, 3> channels_ = rgb("auto");
     int selected_tab_ = 0;
-    bool tracker_running_ = false, has_umetrack_ = false, has_motion_model_ = false;
+    bool tracker_running_ = false, has_umetrack_ = false;
     bool has_meta_int8_ = false, has_meta_float_ = false;
     bool custom_color_ = false, initialized_ = false;
 };

@@ -30,6 +30,7 @@
 #include "backends/backend.h"
 #include "backends/hand_visibility.h"
 #include "backends/mediapipe/hand_fusion.h"
+#include "backends/umetrack/hand_motion_filter.h"
 #include "backends/mediapipe/mp_hands.h"
 #include "backends/ort_session.h"
 #include "backends/split_net.h"
@@ -107,25 +108,6 @@ struct Track {
     int good_frames = 0;                       // confident frames in a row before it (Meta caps at 5)
     bool hiding = false;                       // currently hidden from the output (unsure past the bridge); for the log
     int64_t hide_ts = 0;                       // when it was hidden
-    // Meta's motion model (EMM, experimental): its GRU state, the last confident frame, and its 6 predicted frames.
-    std::array<float, 256> emm_h{};
-    int emm_n = 0;  // confident frames fed (capped at 5, as Meta's bridging allowance)
-    std::array<float, 20> emm_ja_prev{};
-    Mat4 emm_w_prev;
-    std::array<std::array<float, 20>, 6> emm_ja{};
-    std::array<Mat4, 6> emm_w{};
-    int64_t emm_ts = 0;
-    float emm_dt = 0.033f;  // time per predicted step (the tracking interval)
-    bool emm_real = false;  // the last run's input was the network's result (not a filled-in prediction)
-    // The run before the last, kept to measure how good two frames ahead is (logged; nothing uses it yet).
-    std::array<std::array<float, 20>, 6> emm_ja_old{};
-    std::array<Mat4, 6> emm_w_old{};
-    int64_t emm_ts_old = 0;
-    bool emm_real_old = false;
-    // A half-rate frame filled in by the motion model: its prediction for this frame, fed back to it as this frame's
-    // input (so it still sees one frame per camera frame) and shown instead of the velocity guess.
-    std::array<Vec3, kMpJoints> fill_mp{};
-    bool fill_ok = false;
     Vec3 pos{}, vel{};                         // hand center (tracking frame) and its velocity, m/s
     int64_t pos_ts = 0;
     // Half-rate (umetrack_half_rate): how far the fingers moved against the wrist between the last two runs, and
@@ -133,7 +115,7 @@ struct Track {
     std::array<Vec3, kMpJoints> prev_rel{};
     float finger_move = 1;
     bool skip = false;
-    int skip_run = 0;  // frames skipped in a row (half-rate: 1; with umetrack_emm_third_rate: up to 2)
+    int skip_run = 0;
     // Easing the jump when the hand goes from two camera views to one or back (umetrack_view_change_ease_ms).
     int last_views = 0;
     Vec3 view_off{}, out_c{}, out_vel{};
@@ -206,12 +188,6 @@ public:
         half_rate_ = cfg.get_bool("umetrack_half_rate", true);  // on by default since 2026-11-24 (Minty's tuning)
         half_speed_ = static_cast<float>(cfg.get_double("umetrack_half_rate_speed", 0.10));
         half_finger_ = static_cast<float>(cfg.get_double("umetrack_half_rate_finger_mm", 3.0)) * 0.001f;
-        // Fast camera mode (no dark frames, 45-90 a second): a steady hand needs a real frame only this often; the
-        // motion model fills the frames between (more frames skipped in a row at higher rates). 0 = as at 30 a second.
-        fast_steady_ms_ = static_cast<float>(cfg.get_double("umetrack_fast_steady_ms", 33.0));
-        // With the motion model: a hand under this speed (m/s; fingers under twice the half-rate limit) skips every
-        // other frame, the model filling the one between (at 30 a second and in fast camera mode). 0 = off.
-        mid_speed_ = static_cast<float>(cfg.get_double("umetrack_mid_rate_speed", 0.30));
         // Resting hands (power): a hand low in your view (wrist more than umetrack_low_hand_m below your eyes, in
         // the head's frame: at your side or in your lap while you look ahead) with the thumb away from the index
         // may skip only while the wrist and fingers are steady. 0 = off.
@@ -347,28 +323,6 @@ public:
             mem_size_ = 18 * hw * hw;
             has_existence_ = net_[0].has_output("hand_existence") && net_[1].has_output("hand_existence");
             has_mv_ = net_[0].has_output("mv_img_features") && net_[1].has_output("mv_img_features");
-            // Meta's External Motion Model (experimental, off by default; Meta ships it only in an experimental folder).
-            std::string emm = cfg.get_path("umetrack_emm_model", dir + "/emm_v1_q.onnx");
-            if (cfg.get_bool("umetrack_emm", false)) {
-                std::string e;
-                if (access(emm.c_str(), R_OK) != 0) {
-                    std::fprintf(stderr, "fht-trackerd: umetrack: umetrack_emm is on but %s isn't there\n", emm.c_str());
-                } else if (!emm_.load(emm, 1, e)) {
-                    std::fprintf(stderr, "fht-trackerd: umetrack: motion model didn't load (%s)\n", e.c_str());
-                } else {
-                    emm_on_ = true;
-                    emm_bridge_ = cfg.get_bool("umetrack_emm_bridge", true);
-                    emm_crops_ = cfg.get_bool("umetrack_emm_crops", true);
-                    emm_ahead_ = cfg.get_bool("umetrack_emm_lookahead", true);
-                    // Half-rate and resting hands stay on: the skipped frames are the motion model's prediction.
-                    emm_fill_ = cfg.get_bool("umetrack_emm_half_rate", true);
-                    // Experimental (off by default): skip a second frame in a row while the prediction says the hand
-                    // stays steady (measured 2026-11-29: steady hands 2.0 mm off two frames ahead, 1.7 one ahead).
-                    third_rate_ = emm_fill_ && cfg.get_bool("umetrack_emm_third_rate", false);
-                    std::fprintf(stderr, "fht-trackerd: umetrack: Meta's motion model on (experimental): %s%s\n",
-                                 emm_crops_ ? "aims crops" : "", emm_bridge_ ? (emm_crops_ ? ", bridges gaps" : "bridges gaps") : "");
-                }
-            }
             // Meta's microgestures (MGV32): need V32's image features. Model private like the DPE (mg_v32.onnx).
             std::string mg = cfg.get_path("umetrack_microgesture_model", dir + "/mg_v32.onnx");
             if (has_mv_ && cfg.get_bool("umetrack_microgestures", true) && access(mg.c_str(), R_OK) == 0) {
@@ -414,18 +368,10 @@ public:
                            access(det.c_str(), R_OK) == 0;
         }
         if (guess_seeds_) fcfg.set("mediapipe_meta_direct", "1");
-        // The finder is only called when this backend wants a search, which already follows idle_search_ms; its own
-        // idle timer on top skipped about every other idle search (the two clocks drift by a few ms).
-        fcfg.set("idle_search_ms", "0");
-        // The finder is called once per search (every 0.25-1 s), not every frame, and UmeTrack follows the hands
-        // itself. Its own every-3rd-frame detection while it follows a hand meant one look per camera about every
-        // 6 s with one hand up (the slow second hand, 2026-11-25): look on every call.
-        fcfg.set("mediapipe_detect_every_n_when_tracking", "1");
         // Its false-find memory (5 s) kept skipping a hand rejected while half in view (404 skips in two of Minty's
         // logs). Off here, as in Meta's runtime and as UmeTrack's own was on 2026-11-24 (rest spots cover non-hands);
         // umetrack_finder_false_find_s turns it back on (configs copied from older examples set the MediaPipe key).
         fcfg.set("mediapipe_false_find_s", std::to_string(cfg.get_double("umetrack_finder_false_find_s", 0)));
-        fcfg.set("mediapipe_false_find_memory_s", "0");  // the old key, from an older example config: no note here
         if (!finder_ || !finder_->init(rig, fcfg, error)) {
             error = "MediaPipe (hand finder): " + error;
             return false;
@@ -540,7 +486,7 @@ public:
             frame_dt_ = frame_dt_ > 0 ? frame_dt_ + 0.05f * (dt - frame_dt_) : dt;
         }
         cur_ts_ = ts;
-        update_steady_skips();
+        update_finger_scale();
         // Room space when the SteamVR driver sends head poses: hands stay put when the head turns, so crops land on
         // them and UmeTrack's memory sees real hand motion. Without head poses, everything is head-relative.
         if (in.head_valid != room_) {
@@ -579,35 +525,25 @@ public:
         for (int s = 0; s < 2; ++s) {
             Track& t = tracks_[s];
             t.skip = false;
-            t.fill_ok = false;
             if (!t.active) continue;
             ++stats_.hand_frames;
-            // With the motion model, only once it has a prediction to fill the skipped frame with.
-            bool emm_ready = !emm_on_ || (emm_fill_ && t.emm_n >= 2 && t.emm_ts && cur_ts_ > t.emm_ts);
-            // More skips in a row (umetrack_emm_third_rate; fast camera mode: up to umetrack_fast_steady_ms between
-            // real frames) only while the motion model says the hand stays steady.
             const float hf = half_finger_ * finger_scale_;
             const float speed = length(t.vel);
             const bool steady_now = speed < half_speed_ && t.finger_move < hf;
-            // Middle tier (with the motion model): a hand moving at a moderate pace skips one frame, never two in a
-            // row; the frame between is the model's prediction one frame ahead.
-            const bool mid_now = !steady_now && mid_speed_ > 0 && emm_on_ && emm_fill_ && speed < mid_speed_ &&
-                                 t.finger_move < 2 * hf;
-            bool again = steady_now && t.skip_run >= 1 && t.skip_run < max_skips_ && emm_ready && emm_on_ && emm_still(t);
-            bool settled = emm_ready && (t.skip_run == 0 || again) && !t.guess && t.frames > 10 && t.doubt == 0 && !t.pose_only;
+            bool settled = !t.skip_run && !t.guess && t.frames > 10 && t.doubt == 0 && !t.pose_only;
             // Not while Meta's gesture model runs and the thumb is near the index: a tap or swipe starts with small
             // movements (under the finger threshold), and the model wants every frame (as resting hands, below).
             bool gesture_ready = mg_.active() && thumb_to_index_mm(t.mp) <= std::max(low_thumb_mm_, 1.0f);
             if (settled && half_rate_ && !gesture_ready && t.sigma > 0 && t.sigma < confident_sigma_ &&
-                (steady_now || (mid_now && t.skip_run == 0))) {
+                steady_now) {
                 t.skip = true;
-                if (++t.skip_run >= 2) ++stats_.second_skipped;
-                ++(steady_now ? stats_.half_skipped : stats_.mid_skipped);
+                ++t.skip_run;
+                ++stats_.half_skipped;
                 continue;
             }
             if (settled && steady_now && low_hand_m_ > 0 && is_low(t)) {
                 t.skip = true;
-                if (++t.skip_run >= 2) ++stats_.second_skipped;
+                ++t.skip_run;
                 ++stats_.low_skipped;
                 continue;
             }
@@ -719,50 +655,6 @@ public:
                 drop(tracks_[0].sigma > tracks_[1].sigma ? 0 : 1, "same hand as the other side");
         }
 
-        // 4a. Meta's motion model (experimental): predict the next 6 frames from this one and the last.
-        if (emm_on_) {
-            // How far the look-ahead sent last frame was from what the cameras then saw (what the drivers snap by
-            // when the real frame replaces the prediction).
-            for (int s2 = 0; s2 < 2; ++s2) {
-                const Track& t = tracks_[s2];
-                if (!t.active || t.good_ts != cur_ts_ || t.emm_n < 2 || !t.emm_ts || cur_ts_ <= t.emm_ts) continue;
-                std::array<Vec3, kMpJoints> pred = emm_mp(t, cur_ts_);
-                double w = distance(pred[0], t.mp[0]) * 1000.0, tip = distance(pred[8], t.mp[8]) * 1000.0;
-                stats_.ahead_err += w;
-                stats_.ahead_err_max = std::max(stats_.ahead_err_max, w);
-                stats_.ahead_tip_err += tip;
-                ++stats_.ahead_err_n;
-                // Measurement only (Minty, 2026-11-29: could the second predicted frame be used?): the run two frames
-                // back, from a real frame, predicting this one; and both, split by whether the hand was steady (what
-                // half-rate skips on), where a "run every third frame, fill two" power saver would apply.
-                const bool steady = length(t.vel) < half_speed_ && t.finger_move < half_finger_;
-                if (steady) {
-                    stats_.ahead_steady += w;
-                    ++stats_.ahead_steady_n;
-                }
-                if (t.emm_real_old && t.emm_ts_old && cur_ts_ > t.emm_ts_old) {
-                    int k = emm_step_from(t.emm_ts_old, t.emm_dt, cur_ts_);
-                    if (k == 1) {  // two frames on from that run (not a gap)
-                        std::array<float, kJoints> a{};
-                        std::copy_n(t.emm_ja_old[k].begin(), 20, a.begin());
-                        std::array<Vec3, kMpJoints> p2 =
-                            to_mediapipe_order(skel_.skin(a, t.emm_w_old[k]), skel_.thumb_base(t.emm_w_old[k]));
-                        double w2 = distance(p2[0], t.mp[0]) * 1000.0;
-                        stats_.ahead2_err += w2;
-                        stats_.ahead2_err_max = std::max(stats_.ahead2_err_max, w2);
-                        stats_.ahead2_tip_err += distance(p2[8], t.mp[8]) * 1000.0;
-                        ++stats_.ahead2_err_n;
-                        if (steady) {
-                            stats_.ahead2_steady += w2;
-                            stats_.ahead2_steady_max = std::max(stats_.ahead2_steady_max, w2);
-                            ++stats_.ahead2_steady_n;
-                        }
-                    }
-                }
-            }
-            run_emm();
-        }
-
         // 4b. Microgestures: every hand Meta's model is sure of adds this frame to its history.
         if (mg_.active()) {
             for (int s = 0; s < 2; ++s) {
@@ -794,6 +686,7 @@ public:
 
         // 5. Output.
         BackendOutput o;
+        std::array<Vec3, 2> view_shift{};
         o.hands[0].side = Side::Left;
         o.hands[1].side = Side::Right;
         for (int s = 0; s < 2; ++s) {
@@ -849,7 +742,6 @@ public:
             h.right = s == 1;
             h.presence = t.last_presence;
             h.cameras = static_cast<int>(t.crops.size());
-            std::array<Vec3, kMpJoints> shift{};  // what view-change easing moved this frame (the look-ahead gets it too)
             if (bridge) {
                 float age = static_cast<float>(cur_ts_ - t.good_ts) * 1e-9f;
                 auto predicted = t.good_mp;
@@ -857,19 +749,8 @@ public:
                 const float reach = length(move);
                 if (reach > 0.045f) move = move * (0.045f / reach);
                 for (auto& joint : predicted) joint = joint + move;
-                if (emm_on_ && emm_bridge_ && t.emm_n >= 2 && t.emm_ts == t.strict_ts) {
-                    const auto learned = emm_mp(t, cur_ts_);
-                    if (plausible_short_prediction(t.good_mp, learned)) {
-                        predicted = learned;
-                        ++stats_.emm_bridged;
-                    }
-                }
                 h.joints = to_head(predicted);
                 ++stats_.bridged;
-            } else if (t.skip && t.fill_ok) {
-                // Half-rate frame with the motion model: its prediction for this frame (fingers keep moving).
-                h.joints = to_head(t.fill_mp);
-                ++stats_.emm_filled;
             } else if (t.skip) {
                 // Half-rate frame: the last pose moved on by the hand's velocity.
                 float age = std::clamp(static_cast<float>(cur_ts_ - t.pos_ts) * 1e-9f, 0.0f, 0.1f);
@@ -878,31 +759,15 @@ public:
                 h.joints = to_head(w);
             } else {
                 std::array<Vec3, kMpJoints> w = t.mp;
-                ease_view_change(t, w);
-                for (int j = 0; j < kMpJoints; ++j) shift[j] = w[j] - t.mp[j];
+                view_shift[s] = ease_view_change(t, w);
                 h.joints = to_head(w);
             }
-            // No smoothing here: the drivers smooth in room space (head turns don't drag the hands).
             last_ns_[s] = ts;
             o.hands[s] = mediapipe::to_openxr(h, ts);
             o.hands[s].predicted = bridge || t.skip;
-            // Look-ahead (umetrack_emm_lookahead): the motion model's hand one frame later, so the drivers can blend
-            // towards it instead of waiting for the next camera frame.
-            if (emm_on_ && emm_ahead_ && t.emm_n >= 2 && !t.guess &&
-                !t.pose_only && !bridge && t.emm_ts == cur_ts_) {
-                int64_t dt = static_cast<int64_t>(std::clamp(t.emm_dt, 0.005f, 0.050f) * 1e9f);
-                std::array<Vec3, kMpJoints> pw = emm_mp(t, cur_ts_ + dt);
-                if (plausible_short_prediction(t.mp, pw)) {
-                    for (int j = 0; j < kMpJoints; ++j) pw[j] = pw[j] + shift[j];
-                    Hand3D ha = h;
-                    ha.joints = to_head(pw);
-                    o.ahead[s] = mediapipe::to_openxr(ha, ts + dt);
-                    o.has_ahead[s] = true;
-                    ++stats_.emm_ahead;
-                }
-            }
             o.hands[s].pose_only = t.pose_only || bridge;
         }
+        filter_motion(o, ts, in.motion_valid, view_shift);
         if (independent_recovery_ && finish_recovery_frame()) start_background(in);
         debug_dump();
         still_test();
@@ -916,6 +781,48 @@ public:
     }
 
 private:
+    void filter_motion(BackendOutput& output, int64_t timestamp_ns, bool valid,
+                       const std::array<Vec3, 2>& view_shift) {
+        const auto preset = cadence_.observe(timestamp_ns, output.hands[0].tracked || output.hands[1].tracked);
+        for (int side = 0; side < 2; ++side) {
+            auto& filter = motion_[side];
+            const auto& hand = output.hands[side];
+            const auto& track = tracks_[side];
+            if (!valid || !room_ || !hand.tracked || hand.pose_only || track.guess) {
+                filter.reset();
+                continue;
+            }
+            if (hand.predicted || track.good_ts != cur_ts_) {
+                if (track.skip && filter.active()) output.held_sample[side] = true;
+                else filter.reset();
+                continue;
+            }
+            // Remove the local reflection before converting to a proper rotation.
+            const Mat4 wrist = track.right ? track.wrist * Mat4::scale(-1, 1, 1) : track.wrist;
+            const auto p = wrist.translation() + view_shift[side];
+            const auto rotation = quat_from_basis(wrist.rotate({1, 0, 0}), wrist.rotate({0, 1, 0}), wrist.rotate({0, 0, 1}));
+            hand_motion::MotionPose pose{{p.x, p.y, p.z}, {rotation.w, rotation.x, rotation.y, rotation.z}};
+            std::copy(track.angles.begin(), track.angles.end(), pose.angles.begin());
+            const auto sample = filter.add(timestamp_ns, pose, preset);
+            if (!sample) continue;
+            const auto joints = motion_skinner_.sample(skel_, *sample, world_from_head_, side == 1);
+            auto to_float = [](upsampler::Vec3d v) { return Vec3{float(v.x), float(v.y), float(v.z)}; };
+            BackendMotionSample result;
+            result.joints_head = joints.joints_head;
+            const auto q = sample->pose.rot;
+            result.root_room = {to_float(sample->pose.pos), {float(q.w), float(q.x), float(q.y), float(q.z)}};
+            result.v_room = to_float(sample->velocity);
+            result.w_room = to_float(sample->angular_velocity);
+            result.tau_ms = joints.tau_ms;
+            for (int k = 0; k < kJointCount; ++k) {
+                result.joint_rates_local[k] = to_float(joints.joint_rates_local[k]);
+            }
+            result.preset = static_cast<uint8_t>(preset);
+            result.restart = sample->restart;
+            output.motion[side] = result;
+        }
+    }
+
     void world_cams(const Pose& world_from_head, std::vector<SourceCamera>& out) const {
         out = cams_;
         Mat4 w = Mat4::from_pose(world_from_head);
@@ -1469,6 +1376,7 @@ private:
     }
 
     void drop(int side, const char* why) {
+        motion_[side].reset();
         if (!tracks_[side].active) return;
         bool confirmed = !tracks_[side].guess && tracks_[side].frames > 0;
         if (confirmed) remember_confirmed(side);
@@ -1481,7 +1389,7 @@ private:
     // Going from two camera views to one (or back) moves the network's answer a little: one view judges depth less
     // well (Minty: the hand jumps a tad). At that frame, keep the hand where it was heading and let the difference fade
     // out over view_ease_ms_. Jumps over 6 cm are real (a re-found hand) and are shown at once.
-    void ease_view_change(Track& t, std::array<Vec3, kMpJoints>& w) {
+    Vec3 ease_view_change(Track& t, std::array<Vec3, kMpJoints>& w) {
         int views = static_cast<int>(t.crops.size());
         Vec3 c = center_of(w);
         // At 60 Hz the upper and lower pairs can alternate between one and two usable
@@ -1514,24 +1422,15 @@ private:
         t.out_c = c;
         t.out_vel = t.vel;
         t.out_ts = cur_ts_;
+        return off;
     }
 
     // Picks up to 2 cameras and builds their crops + pixels. False if no camera sees the hand well enough.
     bool place_crops(Track& t, const std::vector<const CameraFrame*>& img) {
         t.crops.clear();
         // (seed points are in MediaPipe order; order doesn't matter for crops or visibility)
-        bool emm = emm_on_ && emm_crops_ && !t.seeded && t.emm_n >= 2 && cur_ts_ > t.emm_ts;
         Mat4 wrist = t.wrist;
-        std::array<Vec3, kLandmarks> predicted{};
-        if (emm) {  // Meta's crop prior: where the motion model expects the hand now
-            int k = emm_step(t, cur_ts_);
-            wrist = t.emm_w[k];
-            std::array<float, kJoints> a{};
-            std::copy_n(t.emm_ja[k].begin(), 20, a.begin());
-            predicted = skel_.skin(a, wrist);
-            ++stats_.emm_crops;
-        }
-        const auto& current = emm ? predicted : t.seeded ? t.seed_points : t.landmarks_ume;
+        const auto& current = t.seeded ? t.seed_points : t.landmarks_ume;
         std::array<Vec3, 3 * kLandmarks> pts;
         auto out = std::copy(current.begin(), current.end(), pts.begin());
         for (const auto& p : neutral_crop_) *out++ = wrist.apply(p);
@@ -1541,9 +1440,7 @@ private:
         const auto& hint = recovery_[t.right ? 1 : 0];
         const bool recent = hint.ts > 0 && cur_ts_ >= hint.ts && cur_ts_ - hint.ts < 2'000'000'000;
         float focal = t.probe && !recent ? 0.75f : 0.95f;
-        if (emm) {  // already aimed by the prediction; still widen at higher tracking frequencies
-            focal -= 0.2f * std::min(length(t.vel), 1.0f);
-        } else if (!t.seeded && t.pos_ts && cur_ts_ > t.pos_ts) {
+        if (!t.seeded && t.pos_ts && cur_ts_ > t.pos_ts) {
             float dt = std::min(static_cast<float>(cur_ts_ - t.pos_ts) * 1e-9f, 0.1f);
             Vec3 ahead = t.vel * (dt * crop_lead_);
             for (auto& p : pts) p = p + ahead;
@@ -1908,6 +1805,7 @@ private:
 
     void update_skeleton() {
         skel_ = generic_.scaled(scale_).with_digits(digits_);
+        motion_skinner_.initialize(skel_);
         neutral_angles_ = skel_.neutral_angles();
         neutral_crop_ = skel_.skin(neutral_angles_, Mat4{});
         open_crop_ = skel_.skin({}, Mat4{});
@@ -2127,32 +2025,14 @@ private:
                       (stats_.near_controller ? ", " + std::to_string(stats_.near_controller) + " finds next to a held controller skipped" : "") +
                       (stats_.strayed ? ", " + std::to_string(stats_.strayed) + " strayed hands moved back to where MediaPipe sees them" : "") +
                       (stats_.rest_skipped ? ", " + std::to_string(stats_.rest_skipped) + " finds at a recent non-hand spot skipped" : "") +
-                      (stats_.half_skipped || stats_.low_skipped || stats_.mid_skipped
+                      (stats_.half_skipped || stats_.low_skipped
                            ? ", network skipped on " +
-                                 std::to_string(100 * (stats_.half_skipped + stats_.low_skipped + stats_.mid_skipped) /
+                                 std::to_string(100 * (stats_.half_skipped + stats_.low_skipped) /
                                                 std::max(1, stats_.hand_frames)) +
-                                 "% of hand frames (steady " + std::to_string(stats_.half_skipped) + ", moving slowly " +
-                                 std::to_string(stats_.mid_skipped) + ", resting low " + std::to_string(stats_.low_skipped) +
-                                 (max_skips_ > 1 ? ", more than one in a row " + std::to_string(stats_.second_skipped) : std::string()) + ")"
+                                 "% of hand frames (steady " + std::to_string(stats_.half_skipped) +
+                                 ", resting low " + std::to_string(stats_.low_skipped) + ")"
                            : ""))
                          .c_str());
-        if (emm_on_ && stats_.emm_runs)
-            std::fprintf(stderr, "fht-trackerd: umetrack: motion model: %.2f ms per run x%d, crops aimed %d, gaps bridged %d, "
-                         "look-aheads sent %d, half-rate frames filled %d; look-ahead off by %.1f mm at the wrist (%.0f max), "
-                         "%.1f at the index tip\n",
-                         stats_.emm_ms / stats_.emm_runs, stats_.emm_runs, stats_.emm_crops, stats_.emm_bridged, stats_.emm_ahead,
-                         stats_.emm_filled, stats_.ahead_err_n ? stats_.ahead_err / stats_.ahead_err_n : 0.0,
-                         stats_.ahead_err_max, stats_.ahead_err_n ? stats_.ahead_tip_err / stats_.ahead_err_n : 0.0);
-        if (emm_on_ && stats_.ahead2_err_n) {
-            auto avg = [](double sum, int n) { return n ? sum / n : 0.0; };
-            std::fprintf(stderr, "fht-trackerd: umetrack: motion model, two frames ahead (measured only): off by %.1f mm at the "
-                         "wrist (%.0f max), %.1f at the index tip, x%d; steady hand: one ahead %.1f mm (x%d), two ahead %.1f "
-                         "(%.0f max, x%d)\n",
-                         avg(stats_.ahead2_err, stats_.ahead2_err_n), stats_.ahead2_err_max,
-                         avg(stats_.ahead2_tip_err, stats_.ahead2_err_n), stats_.ahead2_err_n,
-                         avg(stats_.ahead_steady, stats_.ahead_steady_n), stats_.ahead_steady_n,
-                         avg(stats_.ahead2_steady, stats_.ahead2_steady_n), stats_.ahead2_steady_max, stats_.ahead2_steady_n);
-        }
         if (mg_.loaded() && mg_.runs) {
             std::string c;
             for (int g = 1; g < MicroGestures::kGestures; ++g)
@@ -2209,11 +2089,6 @@ private:
         int guesses_kept = 0, guesses_rejected = 0;
         int recovery_alternatives[2]{}, recovery_rechecks[2]{}, recovery_verified[2]{};
         int recovery_local_checks[2]{}, recovery_detector_fallbacks[2]{};
-        int emm_bridged = 0, emm_crops = 0, emm_runs = 0, emm_ahead = 0, emm_filled = 0, ahead_err_n = 0;
-        double ahead_err = 0, ahead_err_max = 0, ahead_tip_err = 0;
-        double ahead2_err = 0, ahead2_err_max = 0, ahead2_tip_err = 0, ahead_steady = 0, ahead2_steady = 0, ahead2_steady_max = 0;
-        int ahead2_err_n = 0, ahead_steady_n = 0, ahead2_steady_n = 0, second_skipped = 0, mid_skipped = 0;
-        double emm_ms = 0;
         int frames = 0, checks = 0, searches = 0, seeds = 0, drops = 0, relabels = 0, refound = 0, bridged = 0, hidden = 0,
             out_of_reach = 0, dupes = 0, hidden_dropped = 0, half_skipped = 0, low_skipped = 0, hand_frames = 0, near_controller = 0, strayed = 0,
             rest_skipped = 0, net_frames = 0, cam_changes = 0;
@@ -2261,6 +2136,9 @@ private:
     Pose world_from_head_{};
     Pose head_from_world_{};
     Vec3 up_world_{0, 1, 0};
+    upsampler::UpsamplerPresetChooser cadence_;
+    std::array<hand_motion::HandMotionFilter, 2> motion_;
+    hand_motion::MotionSkinner motion_skinner_;
     bool room_ = false;
     std::vector<std::string> names_;
     Track tracks_[2];
@@ -2298,27 +2176,11 @@ private:
     float low_hand_m_ = 0.40f, low_thumb_mm_ = 30.0f;
     float half_speed_ = 0.10f, half_finger_ = 0.003f;
     // Frame interval and what follows from it: the half-rate finger limit is per frame (set for 30 a second), so it
-    // shrinks with faster frames; in fast camera mode a steady hand may skip several frames in a row.
-    float frame_dt_ = 0, fast_steady_ms_ = 33.0f, finger_scale_ = 1.0f, mid_speed_ = 0.30f;
-    int max_skips_ = 1;
-    bool fast_logged_ = false;
-    void update_steady_skips() {
+    // shrinks with faster frames.
+    float frame_dt_ = 0, finger_scale_ = 1.0f;
+    void update_finger_scale() {
         bool fast = frame_dt_ > 0 && frame_dt_ < 0.025f;
         finger_scale_ = fast ? std::clamp(frame_dt_ / 0.0333f, 0.25f, 1.0f) : 1.0f;
-        int base = third_rate_ ? 2 : 1;
-        int m = base;
-        if (fast && emm_on_ && emm_fill_ && fast_steady_ms_ > 0)
-            m = std::clamp(static_cast<int>(std::lround(fast_steady_ms_ * 0.001f / frame_dt_)) - 1, 1, 5);
-        if (m != max_skips_ || fast != fast_logged_) {
-            if (fast && m > 1)
-                std::fprintf(stderr, "fht-trackerd: umetrack: fast camera mode (a frame every %.1f ms): a steady hand gets "
-                             "a real frame every %d (about every %.0f ms), the motion model fills the rest "
-                             "(umetrack_fast_steady_ms)\n", frame_dt_ * 1000, m + 1, frame_dt_ * 1000 * (m + 1));
-            else if (fast_logged_ && !fast)
-                std::fprintf(stderr, "fht-trackerd: umetrack: normal camera rate again (a frame every %.1f ms)\n", frame_dt_ * 1000);
-            max_skips_ = m;
-            fast_logged_ = fast;
-        }
     }
     Clock::time_point last_hand_ = Clock::now();
     bool idle_logged_ = false, holding_logged_ = false;
@@ -2350,165 +2212,6 @@ private:
     int mem_size_ = kMem;
     bool has_existence_ = false, has_mv_ = false;
     MicroGestures mg_;
-    OrtSession emm_;
-    struct MotionTensors {
-        Tensor angles{"joint_angles", {2, 2, 20}, std::vector<float>(80)};
-        Tensor wrist{"wrist", {2, 2, 4, 4}, std::vector<float>(64)};
-        Tensor hidden{"hidden", {1, 2, 256}, std::vector<float>(512)};
-        Tensor next_angles{"angles", {}, {}}, translation{"translation", {}, {}}, rotation{"rotation", {}, {}},
-            next_hidden{"hidden_out", {}, {}};
-        std::vector<Tensor*> inputs{&angles, &wrist, &hidden};
-        std::vector<Tensor*> outputs{&next_angles, &translation, &rotation, &next_hidden};
-    } emm_tensors_;
-    bool emm_on_ = false, emm_bridge_ = true, emm_crops_ = true, emm_ahead_ = true, emm_fill_ = true, third_rate_ = false;
-
-    // Which predicted step (0-5 = 1-6 frames ahead) is closest to `ts`.
-    static int emm_step(const Track& t, int64_t ts) { return emm_step_from(t.emm_ts, t.emm_dt, ts); }
-    static int emm_step_from(int64_t run_ts, float dt, int64_t ts) {
-        float k = static_cast<float>(ts - run_ts) * 1e-9f / std::max(dt, 0.005f);
-        return std::clamp(static_cast<int>(std::lround(k)) - 1, 0, 5);
-    }
-
-    // A skipped frame's prediction: the last run's, or on a second skip in a row the run on the last real frame (two
-    // frames ahead, as measured), not the last run, which was fed a prediction itself.
-    void fill_pred(const Track& t, int64_t ts, std::array<float, kJoints>& a, Mat4& w) const {
-        const bool from_real = t.skip_run >= 2 && !t.emm_real && t.emm_real_old && t.emm_ts_old && ts > t.emm_ts_old;
-        int k = from_real ? emm_step_from(t.emm_ts_old, t.emm_dt, ts) : emm_step(t, ts);
-        std::copy_n((from_real ? t.emm_ja_old[k] : t.emm_ja[k]).begin(), 20, a.begin());
-        w = from_real ? t.emm_w_old[k] : t.emm_w[k];
-    }
-
-    // Before a second skip in a row: does the prediction for this frame keep the hand under the half-rate limits
-    // (speed and finger movement, per frame) since the last real frame?
-    bool emm_still(Track& t) {
-        if (!t.emm_real_old || !t.emm_ts_old || cur_ts_ <= t.emm_ts_old || !t.good_ts || cur_ts_ <= t.good_ts) return false;
-        std::array<float, kJoints> a{};
-        Mat4 w;
-        int saved = t.skip_run;
-        t.skip_run = 2;  // as fill_pred will see it
-        fill_pred(t, cur_ts_, a, w);
-        t.skip_run = saved;
-        std::array<Vec3, kMpJoints> p = to_mediapipe_order(skel_.skin(a, w), skel_.thumb_base(w));
-        float dt = static_cast<float>(cur_ts_ - t.good_ts) * 1e-9f;
-        if (dt > 0.2f || distance(p[0], t.mp[0]) / dt >= half_speed_) return false;
-        float frames = std::max(1.0f, dt / std::max(t.emm_dt, 0.005f));
-        for (int j = 1; j < kMpJoints; ++j)
-            if (distance(p[j] - p[0], t.mp[j] - t.mp[0]) / frames >= half_finger_ * finger_scale_) return false;
-        return true;
-    }
-
-    // The motion model's predicted hand at `ts` (world frame, MediaPipe order).
-    std::array<Vec3, kMpJoints> emm_mp(const Track& t, int64_t ts) const {
-        int k = emm_step(t, ts);
-        std::array<float, kJoints> a{};
-        std::copy_n(t.emm_ja[k].begin(), 20, a.begin());
-        return to_mediapipe_order(skel_.skin(a, t.emm_w[k]), skel_.thumb_base(t.emm_w[k]));
-    }
-
-    // Meta's External Motion Model: from each confident hand's last two frames (20 joint angles + wrist transform, mm)
-    // predict its next 6 frames; the GRU state carries over per hand and starts from zero for a new hand.
-    void run_emm() {
-        bool upd[2];
-        bool any = false;
-        for (int s = 0; s < 2; ++s) {
-            const Track& t = tracks_[s];
-            upd[s] = t.active && t.frames > 0 && cur_ts_ > 0 &&
-                     (t.strict_ts == cur_ts_ || (t.skip && emm_fill_ && t.emm_n >= 2));
-            any |= upd[s];
-        }
-        if (!any) return;
-        // This frame's input: the network's result, or on a skipped frame the prediction made for it last frame.
-        std::array<float, kJoints> cur_a[2]{};
-        Mat4 cur_w[2];
-        for (int s = 0; s < 2; ++s) {
-            Track& t = tracks_[s];
-            if (!upd[s]) continue;
-            if (t.strict_ts == cur_ts_) {
-                std::copy_n(t.angles.begin(), 20, cur_a[s].begin());
-                cur_w[s] = t.wrist;
-            } else {
-                fill_pred(t, cur_ts_, cur_a[s], cur_w[s]);
-                t.fill_mp = to_mediapipe_order(skel_.skin(cur_a[s], cur_w[s]), skel_.thumb_base(cur_w[s]));
-                t.fill_ok = true;
-            }
-        }
-        auto& [ja, wr, hd, a, tr, rot, h2, ins, outs] = emm_tensors_;
-        std::fill(ja.data.begin(), ja.data.end(), 0.0f);
-        std::fill(hd.data.begin(), hd.data.end(), 0.0f);
-        float* wrist_data = wr.data.data();
-        auto put_wrist = [wrist_data](int time, int s, const Mat4& m) {
-            float* w = wrist_data + (time * 2 + s) * 16;
-            for (int r = 0; r < 4; ++r)
-                for (int c = 0; c < 4; ++c) w[r * 4 + c] = static_cast<float>(m.m[r][c] * (c == 3 && r < 3 ? 1000.0 : 1.0));
-        };
-        for (int s = 0; s < 2; ++s) {
-            const Track& t = tracks_[s];
-            if (!upd[s]) {
-                for (int time = 0; time < 2; ++time) put_wrist(time, s, Mat4{});
-                continue;
-            }
-            for (int j = 0; j < 20; ++j) {
-                ja.data[(0 * 2 + s) * 20 + j] = t.emm_n > 0 ? t.emm_ja_prev[j] : cur_a[s][j];
-                ja.data[(1 * 2 + s) * 20 + j] = cur_a[s][j];
-            }
-            put_wrist(0, s, t.emm_n > 0 ? t.emm_w_prev : cur_w[s]);
-            put_wrist(1, s, cur_w[s]);
-            std::copy(t.emm_h.begin(), t.emm_h.end(), hd.data.begin() + s * 256);
-        }
-        std::string err;
-        auto t0 = Clock::now();
-        if (!emm_.run(ins, outs, err) || a.data.size() < 240 || tr.data.size() < 36 || rot.data.size() < 108 ||
-            h2.data.size() < 512) {
-            if (err != last_err_) std::fprintf(stderr, "fht-trackerd: umetrack: motion model: %s\n", err.c_str());
-            last_err_ = err;
-            return;
-        }
-        stats_.emm_ms += ms_since(t0);
-        ++stats_.emm_runs;
-        for (int s = 0; s < 2; ++s) {
-            if (!upd[s]) continue;
-            Track& t = tracks_[s];
-            auto finite = [](const float* p, int count) {
-                return std::all_of(p, p + count, [](float value) { return std::isfinite(value); });
-            };
-            bool valid = finite(h2.data.data() + s * 256, 256);
-            for (int k = 0; k < 6 && valid; ++k) {
-                const int i = k * 2 + s;
-                valid = finite(a.data.data() + i * 20, 20) && finite(tr.data.data() + i * 3, 3) &&
-                        finite(rot.data.data() + i * 9, 9);
-            }
-            if (!valid) {
-                t.emm_h.fill(0.0f);
-                t.emm_n = 0;
-                t.emm_ts = 0;
-                continue;
-            }
-            t.emm_ja_old = t.emm_ja;
-            t.emm_w_old = t.emm_w;
-            t.emm_ts_old = t.emm_ts;
-            t.emm_real_old = t.emm_real;
-            t.emm_real = !t.fill_ok;
-            for (int k = 0; k < 6; ++k) {
-                int i = k * 2 + s;
-                std::copy_n(a.data.begin() + i * 20, 20, t.emm_ja[k].begin());
-                Mat4 w;
-                for (int r = 0; r < 3; ++r) {
-                    for (int c = 0; c < 3; ++c) w.m[r][c] = rot.data[i * 9 + r * 3 + c];
-                    w.m[r][3] = tr.data[i * 3 + r] * 0.001;
-                }
-                t.emm_w[k] = w;
-            }
-            std::copy_n(h2.data.begin() + s * 256, 256, t.emm_h.begin());
-            if (t.emm_ts && cur_ts_ > t.emm_ts) {
-                float dt = static_cast<float>(cur_ts_ - t.emm_ts) * 1e-9f;
-                if (dt < 0.2f) t.emm_dt += 0.2f * (dt - t.emm_dt);
-            }
-            t.emm_ts = cur_ts_;
-            std::copy_n(cur_a[s].begin(), 20, t.emm_ja_prev.begin());
-            t.emm_w_prev = cur_w[s];
-            if (!t.fill_ok) t.emm_n = std::min(t.emm_n + 1, 5);
-        }
-    }
     int gesture_[2] = {0, 0};  // this frame's microgesture per side, for the output
     float existence_min_ = 0.5f;
     int mem_hw_ = 6;

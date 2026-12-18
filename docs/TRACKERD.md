@@ -68,19 +68,16 @@ Only one program can receive camtap frames: stop the daemon before running `fht_
   within about a pixel (`tests/test_models.cpp`). Without ncnn or those files they run in ONNX Runtime; the log's
   `mediapipe: palm detector and landmarks in ...` line says which.
 - **Output.** `wire::Packet` over UDP to `127.0.0.1:<pc_driver_port>` (the Frame's own driver) and to the PC, in its
-  compact form (`encode_packet`, 930 bytes: one network packet; the raw 1802-byte form was split in two and lost
-  whole if either half was). Drivers read both forms.
+  compact v5 form (1400 bytes). Both drivers require the same protocol version.
   Same packets as `fht_fakehand`. The PC is found by itself (`pc_host = auto`, the default): the PC's driver
   broadcasts a small hello (`wire::Hello`, "FHTP") to the head-pose port every 2 s, on every network the PC is on,
   and the tracker sends to that PC. With two setups on one network it stays with its PC while that one keeps
   announcing (5 s), and switches only to a PC it has a connection open to (Steam Link streams from it) when it has none
   to its current one. The PC's driver likewise stays with the Frame it's getting hands from, taking another one only
   after 3 s of quiet. `pc_host = off` or an address overrides it (for routers that block broadcasts).
-- **Which models** (`backend`): `auto` (default) picks Meta's models if `fwdpe_*` are installed, else UmeTrack, else
-  MediaPipe alone; `meta` and `umetrack` pick one (`resolve_backend` in `src/backends/backend_choice.cpp` sets the
-  model and hand finder that goes with it); `synthetic` is a test hand. Older configs (`backend = umetrack` with
-  `umetrack_model = meta_int8`) still mean Meta's models. If the chosen models don't start (missing or broken
-  files), the tracker logs why and falls back: Meta's -> UmeTrack's -> MediaPipe alone (`fallback_backend`).
+- **Tracking models** (`backend`). Auto selects Quest models when installed and public UmeTrack
+  otherwise. Use `meta` or `umetrack` to choose explicitly. If Quest models fail to start, the tracker
+  retries with public UmeTrack. MediaPipe provides hand discovery and presence checks.
   UmeTrack's skeleton is `umetrack_hand_model.json` (older installs: `hand_model.json`), so it can sit next to Meta's.
 - **Log** every 10 s: frames in (scene/dark), sets tracked per second, backend time, skipped sets, full/partial
   sets (a warning if most are partial: tracking is running on fewer cameras), each camera's brightness, latency
@@ -92,7 +89,6 @@ Only one program can receive camtap frames: stop the daemon before running `fht_
 |---|---|
 | `synthetic` | Waving test hands timed by the camera clock. Proves cameras → daemon → drivers on the device. |
 | `null` | No hands. For measuring the pipeline's own cost. |
-| `mediapipe` | MediaPipe palm + landmarks per camera, fused into 3D. Also finds hands for `umetrack`. |
 | `umetrack` | Meta's UmeTrack (ONNX, `int8` / `int8_fine` / `float`) follows hands found by MediaPipe, in room space. The default. |
 | `mercury` | Removed (its models didn't suit the Frame's cameras). |
 
@@ -117,7 +113,7 @@ The recording is device data: keep it in the git-ignored `captures/`.
 ## Meta's hand detector (DET_V81)
 
 If `det_v81_int8.onnx` is installed (PC: `third_party\umetrack\`, copied to the Frame by the installer), the
-MediaPipe backend runs it alongside the palm detector when it searches for new hands. The landmark model checks
+MediaPipe finder runs it alongside the palm detector when it searches for new hands. The landmark model checks
 every find either way. On a 60-set recording (matched within a quarter of the image):
 
 | Finder | Hands found | Extra (false) finds per image |
@@ -159,7 +155,8 @@ send clicks. In games (PC remapping, as Steam Link's own hand profile does it, p
 | Fingers curled | Grip | Grip |
 
 Steam Link's own hand mapping (SteamVR vrlink driver) binds only index pinch = trigger, curl = grip, little pinch =
-B/Y and pointing = thumbstick press. Little-finger pinch is sent but not bound here. Swipe directions and
+B/Y and pointing = thumbstick press. UmeFrame binds little-finger pinch to menu/view for Frame controller bindings
+and menu in The Lab. Swipe directions and
 `thumb_tap` are settings in handtracking.conf.
 
 Older games (legacy input): index (or thumb tap) = trigger, middle = menu (B), ring = A, swipes = thumbstick, pointing = thumbstick press.
@@ -185,16 +182,3 @@ the thumb's joint angles stay nearly still (`swipe_hold_still`, rad/s) for `swip
 pushed until the thumb moves again (`swipe_hold_move`), and the returning swipe is swallowed. On Minty's recording all
 held swipes held and no quick swipe did. Directions (from the same recording): swipe back = up, forward = down, to
 the knuckle = left, to the tip = right on the right hand; `swipe_inverted = 1` flips both axes.
-
-## Meta's motion model (EMM, experimental)
-
-`umetrack_emm = 1` (with Meta's tracking model and `emm_v1_q.onnx`): every confident frame, each hand's last two
-frames (20 joint angles, wrist transform in mm) go through Meta's External Motion Model (a GRU; its state carries
-over per hand), which predicts the next 6 frames. Used as Meta's tracker does:
-next frame's crops are placed on the predicted hand (`umetrack_emm_crops`), and a hand that briefly fails is bridged
-with the predicted frames instead of a constant-velocity guess (`umetrack_emm_bridge`, same 150 ms allowance). Offline:
-continues constant motion within ~1 mm one frame ahead (4-5 mm six ahead), also for mirrored (right-hand) wrists;
-fingers are continued at about half speed. ~0.1 ms per run on x86. The log line "motion model: ..." counts its uses.
-
-An upsampling mode (an extra packet half a frame ahead, ~60/s) was tried and removed on 2026-11-22: it stuttered more,
-and the driver's interpolation now gives even motion at 30/s.

@@ -1,5 +1,5 @@
-// Meta's hand pose smoothing (Quest hand tracking client, PoweredOneEuroFilterV3), rebuilt from our study of how it
-// behaves. Names and numbers only; no Meta code.
+// Meta's powered one-euro smoothing (Quest hand tracking client, PoweredOneEuroFilterV3), rebuilt from our study of
+// how it behaves; used for the pointer (aim) pose. Names and numbers only; no Meta code.
 //
 // A one-euro filter whose cutoff rises with speed along a power law instead of a straight line:
 //   speed  = |low-pass(displacement / dt, d_cutoff)|
@@ -12,78 +12,36 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <sstream>
-#include <string>
 
 #include "fht/math.h"
+#include "gestures/powered_one_euro_common.h"
 
 namespace fht {
 
-struct PoweredParams {
-    float min_cutoff_hz = 0.6f, d_cutoff_hz = 5.0f, beta = 7.5f, power = 3.5f, gain = 1.0f, speed_offset = 0.88f,
-          jitter_ratio = 3.0f;
+// ShellPointersUpsamplingV80, applied in room space at capture time.
+inline constexpr PoweredOneEuroParams<float> kPointerPosition{0.35f, 20, 3, 4, 1, 0.85f, 1};
+inline constexpr PoweredOneEuroParams<float> kPointerRotation{0.5f, 20, 0.77f, 50, 1, 1, 1};
 
-    // "min_cutoff, d_cutoff, beta, power, gain, speed_offset, jitter_ratio" (Meta's sysprop order). False if malformed.
-    bool parse(const std::string& s) {
-        std::stringstream ss(s);
-        float v[7];
-        for (int i = 0; i < 7; ++i) {
-            if (!(ss >> v[i])) return false;
-            if (ss.peek() == ',') ss.ignore();
-        }
-        *this = {v[0], v[1], v[2], v[3], v[4], v[5], v[6]};
-        return true;
-    }
-
-    float cutoff(float speed) const {
-        float c = min_cutoff_hz + beta * (std::pow(speed + speed_offset, power) - std::pow(speed_offset, power));
-        return std::max(c, 1e-3f);
-    }
-};
-
-// Meta's presets (Quest 3 build, generic "V204" set). Root position, root rotation, joint rotations; then velocity filters
-// (Hz), extrapolation offsets (ms) and max speeds (m/s, rad/s, rad/s) for each of the three.
-struct MetaHandFilterPreset {
-    PoweredParams root_pos, root_rot, joint_rot;
-    float velocity_hz[3], extrapolation_ms[3], max_speed[3];
-};
-
-inline MetaHandFilterPreset meta_hand_filter_preset(const std::string& name) {
-    if (name == "mr")  // HandsMR30hzUpsamplingV204
-        return {{0.6f, 6, 8, 3.5f, 1, 0.88f, 3}, {0.3f, 6, 0.5f, 2.25f, 0.95f, 0.5f, 3}, {0.3f, 6, 0.5f, 2.25f, 0.95f, 0.45f, 3},
-                {10, 20, 20}, {-42, -42, -42}, {3.5f, 8, 8}};
-    if (name == "fmm")  // HandsFMM60hzUpsamplingV204 (fast motion)
-        return {{0.55f, 3.5f, 5.33f, 3.5f, 1, 0.87f, 3}, {0.2f, 6, 0.4f, 2, 1, 0.5f, 3}, {0.25f, 6, 0.5f, 2, 0.95f, 0.45f, 3},
-                {3, 4, 8}, {-15, -15, -30}, {5, 8, 8}};
-    if (name == "pointer")  // ShellPointersUpsamplingV80: Meta's system laser pointer (heavier still-hand smoothing)
-        return {{0.35f, 20, 3, 4, 1, 0.85f, 1}, {0.5f, 20, 0.77f, 50, 1, 1, 1}, {0.3f, 20, 1.6f, 2, 1, 1, 1},
-                {1, 1, 1}, {-32, -55, -55}, {3.5f, 4.75f, 5.5f}};
-    // HandsVR30hzUpsamplingV204 (default)
-    return {{0.6f, 5, 7.5f, 3.5f, 1, 0.88f, 3}, {0.25f, 6, 0.5f, 2, 0.95f, 0.5f, 3}, {0.25f, 6, 0.5f, 2, 0.95f, 0.45f, 3},
-            {8, 8, 10}, {-15, -15, -30}, {3.5f, 8, 8}};
-}
-
-namespace powered_detail {
-inline float lowpass_alpha(float cutoff, float dt) { return dt / (dt + 1.0f / (2.0f * 3.14159265f * cutoff)); }
-inline float smoothing_alpha(const PoweredParams& p, float speed, float dt) {
-    return std::clamp(p.gain * lowpass_alpha(p.cutoff(speed), dt), 0.0f, 1.0f);
+namespace velocity_one_euro_detail {
+using one_euro_detail::lowpass_alpha;
+inline float smoothing_alpha(const PoweredOneEuroParams<float>& p, float speed, float dt) {
+    return std::clamp(p.gain * lowpass_alpha(std::max(p.cutoff(speed), 1e-3f), dt), 0.0f, 1.0f);
 }
 // Blend weight for the raw displacement vs the displacement from the filtered value (the jitter guard).
 inline float jitter_weight(float raw_speed, float dev_speed, float ratio) {
     if (dev_speed <= 1e-9f || ratio <= 0) return 1.0f;
     return std::min(1.0f, raw_speed / (ratio * dev_speed));
 }
-}  // namespace powered_detail
+}  // namespace velocity_one_euro_detail
 
-class PoweredOneEuroVec3 {
+// Smooth a position (meters); timestamps are absolute nanoseconds.
+class VelocityOneEuroVec3 {
 public:
-    explicit PoweredOneEuroVec3(PoweredParams p = {}) : p_(p) {}
-    void set_params(PoweredParams p) { p_ = p; }
+    explicit VelocityOneEuroVec3(PoweredOneEuroParams<float> p) : p_(p) {}
     void reset() { init_ = false; }
-    float speed() const { return speed_; }
 
     Vec3 filter(Vec3 x, int64_t t_ns) {
-        using namespace powered_detail;
+        using namespace velocity_one_euro_detail;
         if (!init_) {
             init_ = true;
             y_ = last_ = x;
@@ -106,22 +64,21 @@ public:
     }
 
 private:
-    PoweredParams p_;
+    PoweredOneEuroParams<float> p_;
     bool init_ = false;
     Vec3 y_{}, last_{}, v_{};
     float speed_ = 0;
     int64_t t_ = 0;
 };
 
-class PoweredOneEuroQuat {
+// Smooth a rotation, measuring its speed as rotation vectors.
+class VelocityOneEuroQuat {
 public:
-    explicit PoweredOneEuroQuat(PoweredParams p = {}) : p_(p) {}
-    void set_params(PoweredParams p) { p_ = p; }
+    explicit VelocityOneEuroQuat(PoweredOneEuroParams<float> p) : p_(p) {}
     void reset() { init_ = false; }
-    float speed() const { return speed_; }
 
     Quat filter(Quat x, int64_t t_ns) {
-        using namespace powered_detail;
+        using namespace velocity_one_euro_detail;
         if (!init_) {
             init_ = true;
             y_ = last_ = x;
@@ -173,7 +130,7 @@ public:
     }
 
 private:
-    PoweredParams p_;
+    PoweredOneEuroParams<float> p_;
     bool init_ = false;
     Quat y_{}, last_{};
     Vec3 v_{};
