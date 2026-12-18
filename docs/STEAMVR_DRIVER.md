@@ -100,9 +100,12 @@ interval and the headset's vsync-to-photons time. The clock estimate includes th
 one-way delivery time, so the PC can underestimate sample age by that amount. Neither driver
 delays playback to buffer network jitter.
 
-Both drivers use tracker velocities to reconstruct the display pose. They submit the display
-lead with zero linear and angular velocity so SteamVR does not predict the hand a second time.
-Applications reading controller velocity directly will receive zero.
+Both drivers use tracker velocities to reconstruct the display pose. They submit it with the display lead, so
+SteamVR only extrapolates the few milliseconds between that and the application's own prediction. The velocity
+sent with it is the shown device pose's own motion, smoothed with a 50 ms time constant (0.8 / 0.2 per frame at
+90 Hz, as Steam Link does with Quest 3's wrist velocity) and capped at 3.5 m/s and 8 rad/s: a raw velocity flips
+at once when a hand reverses, and SteamVR carried the hand past the turn. It starts over when the hand is lost and
+when the device pose switches between the hand and the laser.
 Without a current room-space measurement the driver can still show the received pose.
 
 Each machine reads `prediction_strength_pct` from its own `driver.txt` (0–100, default 50).
