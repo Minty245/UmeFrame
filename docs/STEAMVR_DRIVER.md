@@ -206,7 +206,9 @@ options override it (to run your own, set `hand_model = off` and `debug_skeleton
 taken). `hand_model_when = auto` (default) shows the hands while the dashboard is open or no game is running (no scene
 app), since games draw their own. Hands fade in and out over `hand_model_fade_ms` (150 ms; 0 = off, using SteamVR's
 overlay opacity), and a hand the driver holds (`lost_hand_hold_ms`) dims to `hand_model_hold_opacity` (0.35; 1 = off) over
-the hold, then fades out; games' own hands can't be faded. It draws on the GPU (Vulkan, 4x MSAA), one overlay per hand at the hand, turned to face you, with a picture
+the hold, then fades out; games' own hands can't be faded. While your hands touch or overlap (folded, palm to palm, fingers interlocked) both are drawn into
+one picture so they hide each other as real hands do, since SteamVR can't sort two separate pictures by depth
+(`hand_model_merge`, 1; 0 = always one picture per hand). A picture of two hands takes the brighter hand's opacity. It draws on the GPU (Vulkan, 4x MSAA), one overlay per hand at the hand, turned to face you, with a picture
 drawn for each eye (SteamVR allows 128 overlays in all, too few for a marker each):
 - `--show hand` (default): a hand model that bends with the fingers. `--look ghost` (default): Ultraleap's
   GenericHand (Apache-2.0, `third_party/ultraleap/`) as a glassy shell, faint inside and brighter towards its outline,

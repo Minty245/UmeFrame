@@ -264,6 +264,10 @@ hand_model_fade_ms = 150
 # With lost_hand_hold_ms on, a held hand dims to this opacity by the end of the hold (0-1; 1 = no dimming), then fades
 # out. Only the hand drawn here: games draw their own hands, and those stay as they are while held.
 hand_model_hold_opacity = 0.35
+# 1 = while your hands touch or overlap (folded, palm to palm, fingers interlocked), both are drawn into one picture
+# so they hide each other as real hands do; SteamVR can't sort two separate hand pictures by depth, so the nearer one
+# covers the other whole. 0 = always one picture per hand. Applies live.
+hand_model_merge = 1
 # How the hand follows yours. auto: hands rigged to Valve's hand skeleton (glove, The Lab's) follow the skeleton games
 # get, as games draw them (the mesh keeps its proportions; set the skeleton fit below to match the PC's driver.txt);
 # other hands are fitted to the tracked joints (stretched to your bones). skeleton | joints: one way for all.

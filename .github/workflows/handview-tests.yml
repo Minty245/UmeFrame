@@ -1,0 +1,62 @@
+# Checks the hand model view (tools/fht_handview.cpp): it builds, and the two-hand picture is chosen and drawn right
+# (hands that meet share one picture and hide each other by depth). The drawing runs on a software GPU (lavapipe).
+name: Hand view tests
+on:
+  push:
+    paths: ['tools/fht_handview.cpp', 'tools/hand_skin.h', 'tools/handview_shaders.h', 'tests/handview/**',
+            '.github/workflows/handview-tests.yml']
+  pull_request:
+    paths: ['tools/fht_handview.cpp', 'tools/hand_skin.h', 'tools/handview_shaders.h', 'tests/handview/**',
+            '.github/workflows/handview-tests.yml']
+  workflow_dispatch:
+jobs:
+  handview:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: sudo apt-get update && sudo apt-get install -y cmake g++ ninja-build mesa-vulkan-drivers libvulkan1
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DFHT_BUILD_STEAMVR_DRIVER=ON \
+            -DFHT_BUILD_SETTINGS=OFF -DFHT_BUILD_TESTS=OFF
+          cmake --build build --target fht_handview fht_core
+      - name: Two-hand merge check
+        run: |
+          g++ -std=c++17 -O1 -Wall -Wextra -Ibuild/openvr_client -Ibuild/vulkan_headers -I. -Isrc -Iinclude -Itools \
+            tests/handview/test_handview_merge.cpp tests/handview/openvr_stub.cpp build/libfht_core.a -ldl \
+            -o build/test_handview_merge
+          build/test_handview_merge
+      - name: Render check (software GPU)
+        run: |
+          python3 tests/handview/make_offline_handview.py tools/fht_handview.cpp build/hv_offline.cpp
+          cp build/hv_offline.cpp tools/hv_offline.cpp
+          g++ -std=c++17 -O1 -Ibuild/openvr_client -Ibuild/vulkan_headers -I. -Isrc -Iinclude -Itools \
+            tests/handview/test_handview_render.cpp tests/handview/openvr_stub.cpp build/libfht_core.a -ldl \
+            -o build/test_handview_render
+          mkdir -p render
+          VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1) build/test_handview_render render
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: handview-render-check, path: render/ }
+  frame-build:
+    # The Frame's build (aarch64; glibc 2.35 is older than the Frame's, so it runs there).
+    runs-on: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: sudo apt-get update && sudo apt-get install -y cmake g++ ninja-build file
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DFHT_BUILD_STEAMVR_DRIVER=ON \
+            -DFHT_BUILD_SETTINGS=OFF -DFHT_BUILD_TESTS=OFF
+          cmake --build build --target fht_handview
+      - name: Package
+        run: |
+          mkdir -p dist && cp build/fht_handview dist/
+          git rev-parse --short HEAD > dist/REV
+          (cd dist && sha256sum fht_handview > fht_handview.sha256)
+          file dist/fht_handview
+          ldd dist/fht_handview
+      - uses: actions/upload-artifact@v4
+        with: { name: fht_handview-frame, path: dist/ }

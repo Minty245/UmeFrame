@@ -2119,6 +2119,7 @@ private:
         cfg_.get_double("hand_ghost_edge", 0.85);
         cfg_.get_int("hand_model_fade_ms", 150);
         cfg_.get_double("hand_model_hold_opacity", 0.35);
+        cfg_.get_bool("hand_model_merge", true);
         return on_frame_ && m != "off";
     }
 
