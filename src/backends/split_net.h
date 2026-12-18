@@ -16,8 +16,8 @@ namespace fht {
 // The backbone in ncnn. Safe to run from several threads.
 class Backbone {
 public:
-    enum class Precision { Fp32, Fp16, Int8 };
-    // "ncnn_int8" -> Int8, "ncnn_fp16" -> Fp16, "ncnn_fp32" -> Fp32; false for anything else.
+    enum class Precision { Fp32, Fp16, Int8, CdspHmx };
+    // "ncnn_int8" -> Int8, "ncnn_fp16" -> Fp16, "ncnn_fp32" -> Fp32, "cdsp_hmx" -> CdspHmx; false for anything else.
     static bool precision_of(const std::string& mode, Precision& p);
     Backbone();
     ~Backbone();
