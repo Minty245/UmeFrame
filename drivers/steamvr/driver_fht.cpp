@@ -16,11 +16,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -42,6 +40,7 @@
 #include "fht/debug_view.h"
 #include "output/controller_handover.h"
 #include "output/display_timing.h"
+#include "output/display_velocity.h"
 #include "output/hand_reconstructor.h"
 #include "output/room_view_gate.h"
 #include "output/short_hand_hold.h"
@@ -453,6 +452,7 @@ public:
             if (ms >= 80) log("%s hand hold %.0f ms, %s", serial(), ms, tracked ? "recovered" : "released");
         }
         holding_ = hold;
+        if (!tracked || !display_pose) display_velocity_.reset();
         {
             // Dropout watch: log each gap over 200 ms with why the hand wasn't shown.
             const bool visible = tracked || hold;
@@ -537,8 +537,23 @@ public:
             p.vecPosition[2] = dev.position.z;
             p.qRotation = to_vr(dev.orientation);
             if (display_pose) {
-                // The pose already targets display time. Leave both velocities zero so SteamVR
-                // cannot extrapolate a changing reconstruction segment across a reversal.
+                // The pose already targets display time, so SteamVR only extrapolates the few ms between that and
+                // the app's own prediction. It still needs a velocity (games and reprojection use it), so send the
+                // shown pose's own motion, smoothed (DisplayVelocity): the segment's velocity flips at a reversal
+                // and SteamVR carried the hand past the turn. Hand vs laser device poses jump: start over.
+                if (hand_dev != last_vel_hand_dev_) display_velocity_.reset();
+                last_vel_hand_dev_ = hand_dev;
+                const auto vel = display_velocity_.update(
+                    {dev.position.x, dev.position.y, dev.position.z},
+                    upsampler::normalized(upsampler::Quatd{dev.orientation.w, dev.orientation.x, dev.orientation.y,
+                                                           dev.orientation.z}),
+                    timing.target_ns());
+                p.vecVelocity[0] = vel.v.x;
+                p.vecVelocity[1] = vel.v.y;
+                p.vecVelocity[2] = vel.v.z;
+                p.vecAngularVelocity[0] = vel.w.x;
+                p.vecAngularVelocity[1] = vel.w.y;
+                p.vecAngularVelocity[2] = vel.w.z;
                 p.poseTimeOffset = timing.lead_seconds;
                 ++stats_.queries;
                 stats_.age_ms += (timing.sender_now_ns - sample_ns_) * 1e-6;
@@ -803,6 +818,8 @@ private:
     bool scale_to_hand_ = true;
     ThumbAxis thumb_axis_;
     upsampler::HandReconstructor reconstructor_;
+    DisplayVelocity display_velocity_;
+    bool last_vel_hand_dev_ = false;
     wire::Hand sampled_hand_{};
     int64_t sample_ns_ = 0;
     MotionStats stats_;

@@ -24,6 +24,7 @@
 #include "daemon/head_feed.h"
 #include "daemon/media_topology.h"
 #include "output/controller_handover.h"
+#include "output/display_velocity.h"
 #include "output/hand_processor.h"
 #include "output/packet.h"
 #include "output/steamvr_skeleton.h"
@@ -1971,6 +1972,64 @@ static void test_camtap_stride() {
     CHECK(camtap::luma_stride(b) == 1056);
 }
 
+static void test_display_velocity() {
+    using upsampler::Quatd;
+    using upsampler::Vec3d;
+    const int64_t frame = 11'111'111;  // 90 Hz
+    // Steady motion: converges to the true velocity.
+    {
+        DisplayVelocity d;
+        DisplayVelocity::Result r;
+        for (int i = 0; i < 60; ++i) r = d.update({1.0 * i * frame * 1e-9, 0, 0}, {}, i * frame);
+        CHECK_NEAR(r.v.x, 1.0, 1e-6);
+        CHECK_NEAR(upsampler::norm(r.w), 0.0, 1e-9);
+    }
+    // Steady rotation about y at 2 rad/s.
+    {
+        DisplayVelocity d;
+        DisplayVelocity::Result r;
+        for (int i = 0; i < 60; ++i) r = d.update({}, upsampler::exp_rotation({0, 2.0 * i * frame * 1e-9, 0}), i * frame);
+        CHECK_NEAR(r.w.y, 2.0, 1e-3);  // rotvec's small-angle shortcut (Meta's) is ~2e-5 off
+    }
+    // A one-frame 5 mm glitch at rest is damped to about a fifth (0.8 / 0.2 per frame at 90 Hz).
+    {
+        DisplayVelocity d;
+        for (int i = 0; i < 30; ++i) d.update({}, {}, i * frame);
+        const auto r = d.update({0.005, 0, 0}, {}, 30 * frame);
+        const double raw = 0.005 / (frame * 1e-9);
+        CHECK(r.v.x > 0.15 * raw && r.v.x < 0.25 * raw);
+    }
+    // A reversal: the sent velocity turns over smoothly instead of flipping in one frame.
+    {
+        DisplayVelocity d;
+        DisplayVelocity::Result r;
+        double x = 0;
+        int i = 0;
+        for (; i < 30; ++i, x += 1.0 * frame * 1e-9) r = d.update({x, 0, 0}, {}, i * frame);
+        CHECK_NEAR(r.v.x, 1.0, 1e-3);
+        x -= 2.0 * frame * 1e-9;
+        r = d.update({x, 0, 0}, {}, i++ * frame);  // first frame moving back at 1 m/s
+        CHECK(r.v.x > 0.5);                         // still mostly forward: no overshoot spike backward
+        for (int k = 0; k < 30; ++k, ++i) {
+            x -= 1.0 * frame * 1e-9;
+            r = d.update({x, 0, 0}, {}, i * frame);
+        }
+        CHECK_NEAR(r.v.x, -1.0, 1e-2);
+    }
+    // Speed caps, gaps and resets.
+    {
+        DisplayVelocity d;
+        d.update({}, {}, 0);
+        auto r = d.update({1.0, 0, 0}, {}, frame);  // 90 m/s: capped
+        CHECK_NEAR(r.v.x, DisplayVelocity::kMaxSpeed, 1e-9);
+        r = d.update({2.0, 0, 0}, {}, frame + 200'000'000);  // 200 ms gap: starts over
+        CHECK_NEAR(r.v.x, 0.0, 1e-12);
+        d.reset();
+        r = d.update({5.0, 0, 0}, {}, frame + 210'000'000);  // after reset: no velocity from the jump
+        CHECK_NEAR(r.v.x, 0.0, 1e-12);
+    }
+}
+
 int main() {
     test_local_ipv4();
     test_conf_file();
@@ -1983,6 +2042,7 @@ int main() {
     test_aim();
     test_dashboard();
     test_one_euro();
+    test_display_velocity();
     test_synthetic_hand();
     test_skeleton();
     test_packet();
