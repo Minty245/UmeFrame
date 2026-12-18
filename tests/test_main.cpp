@@ -26,6 +26,7 @@
 #include "output/controller_handover.h"
 #include "output/display_velocity.h"
 #include "output/hand_processor.h"
+#include "output/sender_clock.h"
 #include "output/packet.h"
 #include "output/steamvr_skeleton.h"
 #include "../tools/hand_skin.h"
@@ -886,6 +887,29 @@ static void test_processor_pose_only_keeps_pinch() {
     frame(180, 1, false);
     for (int ms = 210; ms <= 420; ms += 30) f = frame(ms, 1, true);
     CHECK((f.buttons & wire::kIndexPinch) == 0);  // held past 200 ms of pose-only frames: released
+}
+
+static void test_sender_clock() {
+    // Delivery of 5-8 ms with a clock difference of 1 s; now and then a quicker (3 ms) or very late (80 ms) packet.
+    SenderClock c;
+    const int64_t diff = 1'000'000'000;
+    int64_t t = 0;
+    for (int i = 0; i < 300; ++i) {
+        t += 11'000'000;
+        c.observe(t, t + diff + (5 + i % 4) * 1'000'000LL);
+    }
+    CHECK(std::fabs(c.offset_ms() - 1005.0) < 1.0);  // settled near the quickest delivery
+    const double before = c.offset_ms();
+    t += 11'000'000;
+    c.observe(t, t + diff + 3'000'000);  // a quicker packet: eased in, not taken at once
+    CHECK(before - c.offset_ms() <= 0.1 + 1e-9);
+    const double settled = c.offset_ms();
+    t += 11'000'000;
+    c.observe(t, t + diff + 80'000'000);  // a late packet doesn't move it
+    CHECK(c.offset_ms() == settled);
+    t += 11'000'000;
+    CHECK(c.observe(t, t + 2 * diff));  // a jump of over 500 ms starts over
+    CHECK(std::fabs(c.offset_ms() - 2000.0) < 1e-6);
 }
 
 static void test_processor_hybrid_pinch() {
@@ -2061,6 +2085,7 @@ int main() {
     test_skeleton_anchor();
     test_thumb_knuckle_and_twist_fit();
     test_processor_pose_only_keeps_pinch();
+    test_sender_clock();
     test_processor_hybrid_pinch();
     test_processor_hybrid_without_model();
     test_frame_sets();
