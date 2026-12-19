@@ -93,16 +93,14 @@ handover_settle_ms = 500
 # With no hand data for no_data_release_ms (hand tracking off, the tracker stopped, the Frame asleep), the controllers
 # get both sides, so games pick them up instead of hands that aren't there.
 no_data_release_ms = 3000
-# Frame, streaming to a PC. Steam Link builds each PC controller once, from whatever holds that hand on the Frame
-# when it looks, and can't use our hands. frame (default, "Hands" on the settings page): the Frame's hands work
-# everywhere, its own windows (UmeFrame) included, but a controller turned on after streaming starts won't reach the
-# PC: turn controllers on first. controllers: our hands stay out of a hand on the Frame until the PC has that
-# controller, so controllers turned on at any time work on the PC; hands still work in games and the PC's dashboard,
-# but the Frame's own windows need a controller while streaming.
+# Frame, streaming to a PC. frame (default, "Hands" on the settings page): the Frame's hands work everywhere, its own
+# windows (UmeFrame) included, and a controller picked up at any time takes over on the PC too (the first time in a
+# stream takes about 2 seconds). controllers: our hands stay out of a hand on the Frame until the PC has that
+# controller; hands still work in games and the PC's dashboard, but the Frame's own windows need a controller until then.
 streaming_hands = frame
-# With frame, the hands still stay out for the first stream_start_ms of a stream (until the PC has that controller),
-# so controllers that are on when you start streaming reach the PC even if your hands are tracked then.
-stream_start_ms = 5000
+# With frame, keep the hands out for the first stream_start_ms of a stream too (until the PC has that controller).
+# 0 (default) = off; controllers reach the PC without it.
+stream_start_ms = 0
 
 # PC only: also check controllers connected to the PC itself. Off by default: over Steam Link the PC's controllers
 # are Steam Link's copies, which freeze when you put the controller down and look "held" forever.

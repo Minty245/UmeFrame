@@ -303,15 +303,15 @@ struct Page::Impl {
                 rows.push_back(room);
                 rows.push_back(toggle("passthrough_pinch", "Passthrough gesture", "Hold an open-palm pinch with both hands.",
                                       flag(File::Tracker, "passthrough_pinch", true)));
-                // streaming_hands (driver.txt): Steam Link builds each PC controller once, from what holds that hand
-                // on the Frame, so the Frame's hands and late controllers can't both work while streaming.
+                // streaming_hands (driver.txt): whether the Frame's hands take their roles while streaming before the
+                // PC has that side's controller (controller_handover.h).
                 std::string sh = lower(value(File::Driver, "streaming_hands", "frame"));
                 Row st = choice("streaming_hands", "While streaming from a PC, prioritize",
                                 sh == "controllers" ? "This option may help some games recognize your controllers consistently. "
                                                       "But, you may not be able to interact with the dashboard using your hands. "
                                                       "Hand tracking always works on the PC side."
-                                                    : "This is the default behavior. Turn your controllers on before starting "
-                                                      "SteamVR streaming. Hand tracking always works for both Frame and the PC.",
+                                                    : "This is the default behavior. You can pick up your controllers at any time. "
+                                                      "Hand tracking always works for both Frame and the PC.",
                                 sh == "controllers" ? "controllers" : "frame", {{"frame", "Hands"}, {"controllers", "Controllers"}});
                 rows.push_back(st);
                 // aim_hand_blend: 0.2 (default) = Meta's ray from the shoulder through the hand, 1 = along the hand.
