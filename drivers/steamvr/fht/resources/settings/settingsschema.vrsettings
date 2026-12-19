@@ -791,7 +791,7 @@
       },
       {
         "control": "label",
-        "label": "This is the default behavior.\nTurn your controllers on before starting SteamVR streaming.\nHand tracking always works for both Frame and the PC.",
+        "label": "This is the default behavior.\nYou can pick up your controllers at any time.\nHand tracking always works for both Frame and the PC.",
         "requires": {
           "/settings/driver_fht/frame_settings": true,
           "/settings/driver_fht/selected_tab": 2,
