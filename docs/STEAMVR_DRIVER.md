@@ -183,12 +183,15 @@ The rules and the Steam Link handling live in `src/output/controller_handover.h`
 - **The Frame decides.** Its driver checks each controller against the tracked palm and relays the result through
   the tracker in the hand packets (`kControllerHeld`). The PC follows that report only: its controllers are Steam
   Link's copies, which freeze when put down (`pc_detect_controllers = 1` checks PC-connected controllers too).
-- **Steam Link makes one PC device per hand role**, from whatever holds the role when it first looks (at stream
-  start, or when a role first gets a holder), and never replaces it. It refuses our hands ("Unsupported controller
-  type fht_hand"), so a controller reaches the PC only if it's on and in hand when the stream starts. Stepping our
-  hands aside to work around this cost seconds of hand input, so it's accepted as a Steam Link limit. Steam Link also
-  doesn't look again later: with our hands switched off mid-stream (`enabled = 0`), a controller turned on after the
-  stream started still never reached the PC (Minty, 2026-11-24). Only Valve can change this.
+- **Steam Link makes one PC device per hand role**, from whatever holds the role on the Frame. The Frame's client
+  sends the holder's details again on every role change, but the PC driver tries to build each side only once. It
+  refuses our hands ("Unsupported controller type fht_hand") and, unlike its other failures, that refusal used up the
+  side's one try, so a controller picked up later never reached the PC until SteamVR restarted.
+- **So our hands have no manufacturer name on the Frame.** The PC driver skips a device without a serial number,
+  manufacturer name or controller type before trying, which leaves the side free. Hands can hold the roles from the
+  start, and a controller picked up at any time reaches the PC (about 2 s the first time, about 0.1 s after that).
+  Seen with Steam Link 2.19.7 (2026-12-19); if controllers stop arriving after a Steam Link update, look for
+  "Unsupported controller type" in the PC's vrserver.txt.
 
 ## Hand model and debug skeleton view (2026-11-25, on by default 2026-11-26)
 

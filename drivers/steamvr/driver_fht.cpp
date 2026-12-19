@@ -247,7 +247,8 @@ class HandDevice : public vr::ITrackedDeviceServerDriver {
     };
 
 public:
-    HandDevice(Side side, std::string profile) : side_(side), profile_(std::move(profile)) {}
+    HandDevice(Side side, std::string profile, bool on_frame)
+        : side_(side), profile_(std::move(profile)), on_frame_(on_frame) {}
 
     const char* serial() const { return side_ == Side::Left ? "FHT-HAND-L" : "FHT-HAND-R"; }
 
@@ -257,7 +258,12 @@ public:
         auto c = props->TrackedDeviceToPropertyContainer(id);
         bool left = side_ == Side::Left;
         props->SetStringProperty(c, vr::Prop_TrackingSystemName_String, "fht");
-        props->SetStringProperty(c, vr::Prop_ManufacturerName_String, "UmeFrame");
+        // On the Frame: no manufacturer name, on purpose. Steam Link's PC driver tries to build a controller from
+        // whatever holds each hand role, and refuses ours ("Unsupported controller type"). After that refusal it
+        // never tries that side again, so a controller picked up later never reached the PC. Before trying, it checks
+        // that the serial number, manufacturer name and controller type are set, and skips the device without using
+        // up the side's one try if one is missing. So our hands can hold the roles and controllers still get through.
+        if (!on_frame_) props->SetStringProperty(c, vr::Prop_ManufacturerName_String, "UmeFrame");
         props->SetStringProperty(c, vr::Prop_ModelNumber_String, left ? "FHT Hand (Left)" : "FHT Hand (Right)");
         props->SetStringProperty(c, vr::Prop_SerialNumber_String, serial());
         // input_profile: "plain" = fht_hand with our own bindings (dashboard, The Lab); "remapped" = the same plus
@@ -1235,6 +1241,7 @@ private:
     std::chrono::steady_clock::time_point last_skel_log_{};
     Side side_;
     std::string profile_;  // "plain" or "remapped" (see Activate)
+    bool on_frame_;        // on the Frame itself (see Activate: the manufacturer name)
     uint32_t id_ = vr::k_unTrackedDeviceIndexInvalid;
     vr::DriverPose_t pose_{};
     debugview::HandPacket debug_packet_{};
@@ -1460,7 +1467,7 @@ public:
             profile = default_profile;
         }
         for (int s = 0; s < 2; ++s) {
-            hands_[s] = std::make_unique<HandDevice>(s ? Side::Right : Side::Left, profile);
+            hands_[s] = std::make_unique<HandDevice>(s ? Side::Right : Side::Left, profile, on_frame_);
             vr::ITrackedDeviceServerDriver* dev = hands_[s].get();
 #ifdef FHT_ABI_SHIM
             shims_[s] = {kShimVtbl, hands_[s].get()};
@@ -1731,17 +1738,14 @@ public:
                 yield[s] = yield[s] || relayed;
             }
         }
-        // Frame, streaming to a PC: Steam Link builds each PC controller once, from whatever holds that hand's role
-        // on the Frame when it looks, and refuses our hands; the side is then dead on the PC for the session (a
-        // tester's controllers, 2026-11-30 and 12-01). streaming_hands = frame (default since 2026-12-02): the
-        // Frame's hands take roles as usual (the Frame's windows by hand), and a controller turned on after the
-        // stream started won't reach the PC. streaming_hands = controllers: our hand stays out of a role until the
-        // PC has that side's controller. Hands still work in games and the PC's dashboard (the PC's own hands); only
-        // the Frame's own windows (UmeFrame) need a controller meanwhile.
-        // streaming_hands = frame also keeps the hands out for the first stream_start_ms of a stream (unless the PC
-        // already has that controller): controllers that are on then reach the PC even if the hands were tracked,
-        // and the hands come back as soon as the PC has them. Without it, a tracked hand at stream start meant that
-        // side's controller never reached the PC, though it had been on all along (Minty, 2026-12-03).
+        // Frame, streaming to a PC: Steam Link builds each PC controller from whatever holds that hand's role on the
+        // Frame. It skips our hands (no manufacturer name, see HandDevice::Activate), so with streaming_hands = frame
+        // (default) they take roles as usual and a controller picked up at any time still reaches the PC.
+        // streaming_hands = controllers: our hand stays out of a role until the PC has that side's controller. Hands
+        // still work in games and the PC's dashboard (the PC's own hands); only the Frame's own windows (UmeFrame)
+        // need a controller meanwhile.
+        // stream_start_ms (off by default) keeps the hands out for the first part of a stream with
+        // streaming_hands = frame too, unless the PC already has that controller.
         bool streaming = on_frame_ && fresh && (pkt.flags & wire::kPcStreaming) != 0;
         if (on_frame_ && fresh) {
             if (streaming && !stream_on_) stream_since_ = now;
@@ -1767,7 +1771,7 @@ public:
                         "controller that's on reaches the PC", side, stream_start_ms_, side);
                 else if (state == 3)
                     log("streaming: the %s hand takes its role on the Frame (streaming_hands = frame); a %s controller "
-                        "turned on later won't reach the PC this session", side, side);
+                        "picked up later takes over, on the PC too", side, side);
                 stream_state_[s] = state;
             }
         }
@@ -1915,7 +1919,7 @@ private:
         no_data_release_ms_ = std::max(500, cfg_.get_int("no_data_release_ms", 3000));
         streaming_controllers_first_ = cfg_.get_string("streaming_hands", "frame") == "controllers";
         handover_settle_ms_ = std::max(0, cfg_.get_int("handover_settle_ms", 500));
-        stream_start_ms_ = std::max(0, cfg_.get_int("stream_start_ms", 5000));
+        stream_start_ms_ = std::max(0, cfg_.get_int("stream_start_ms", 0));
         head_at_capture_ = cfg_.get_bool("head_pose_at_capture", true);
         use_room_space_ = cfg_.get_bool("use_room_space_hands", true);
         pc_detect_controllers_ = cfg_.get_bool("pc_detect_controllers", false);
@@ -2335,7 +2339,7 @@ private:
     bool no_data_ = false, streaming_controllers_first_ = true;
     bool dashboard_event_open_ = false, st_known_ = false, st_dash_ = false;
     int stream_state_[2] = {0, 0};
-    int no_data_release_ms_ = 3000, handover_settle_ms_ = 500, stream_start_ms_ = 5000;
+    int no_data_release_ms_ = 3000, handover_settle_ms_ = 500, stream_start_ms_ = 0;
     bool stream_on_ = false;
     std::chrono::steady_clock::time_point stream_since_{};
     std::chrono::steady_clock::time_point last_fresh_{}, last_yield_[2]{};
