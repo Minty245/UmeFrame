@@ -241,6 +241,29 @@ static void test_aim() {
     CHECK(dot(rotate(look_rotation(f, {0, 1, 0}), {0, 0, -1}), f) > 0.9999f);
 }
 
+// The laser pose's twist about the ray: never the headset's.
+static void test_aim_roll() {
+    const float deg = 3.14159265f / 180.0f;
+    auto room_aim = [&](Side side, float head_roll_deg) {
+        AimRay a{AimSettings{}};
+        const float r = head_roll_deg * deg / 2;
+        Pose head{{0, 1.6f, 0}, {std::cos(r), 0, 0, std::sin(r)}};
+        HandState h = flat_hand(side, {side == Side::Right ? 0.2f : -0.2f, 1.3f, -0.4f}, 1000000000);
+        for (auto& j : h.joints) j.pose.position = transform(inverse(head), j.pose.position);
+        a.set_room_head(true, head);
+        Pose p = a.update(h, Pose{{0, 0, 0}, {1, 0, 0, 0}});
+        return head.orientation * p.orientation;
+    };
+    auto up_angle = [&](Quat a, Quat b) {
+        return std::acos(std::clamp(dot(rotate(a, {0, 1, 0}), rotate(b, {0, 1, 0})), -1.0f, 1.0f)) / deg;
+    };
+    for (Side side : {Side::Right, Side::Left}) {  // tilting the head with the hand still: no twist
+        float d = up_angle(room_aim(side, 0), room_aim(side, 25));
+        std::printf("aim: head tilted 25 deg twists the laser pose %.2f deg\n", d);
+        CHECK(d < 3.0f);
+    }
+}
+
 static void test_dashboard() {
     DashboardSettings s;
     s.hand = 0;  // left
@@ -2361,6 +2384,7 @@ int main() {
     test_pinch();
     test_meta_pinch();
     test_aim();
+    test_aim_roll();
     test_dashboard();
     test_one_euro();
     test_hand_reconstructor();

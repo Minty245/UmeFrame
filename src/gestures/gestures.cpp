@@ -211,7 +211,10 @@ Pose AimRay::update(const HandState& hand, const Pose& head) {
 
     origin = origin_f_.filter(origin, hand.timestamp_ns);
     dir = normalize(dir_f_.filter(dir, hand.timestamp_ns));
-    return {origin, look_rotation(dir, {0, 1, 0})};
+    Vec3 up{0, 1, 0};
+    const Quat to_room = room_valid_ ? (room_head_ * inverse(head)).orientation : Quat{};
+    up = rotate(conjugate(to_room), up);
+    return {origin, look_rotation(dir, up)};
 }
 
 // ================================================================ Dashboard
