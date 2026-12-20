@@ -16,6 +16,8 @@
 #include "backends/backend.h"
 #include "backends/mediapipe/hand_fusion.h"
 #include "backends/umetrack/ume_geometry.h"
+#include "backends/umetrack/skeleton_vote.h"
+#include "backends/mediapipe/crop_equalize.h"
 #include "common/camera_model.h"
 #include "common/frame_calibration.h"
 #include "common/json.h"
@@ -2019,6 +2021,98 @@ static void test_camtap_stride() {
     CHECK(camtap::luma_stride(b) == 1056);
 }
 
+// umetrack_skeleton_max: the distance between MediaPipe's joints and the tracker's, and the vote over the last checks.
+static void test_skeleton_vote() {
+    float a[42], b[42];
+    for (int j = 0; j < 21; ++j) { a[2 * j] = 100.0f + 5 * j; a[2 * j + 1] = 200.0f + 3 * j; b[2 * j] = a[2 * j] + 3; b[2 * j + 1] = a[2 * j + 1] + 4; }
+    CHECK(std::fabs(skeleton_distance(a, b, 21, 50) - 0.1f) < 1e-5f);  // every joint 5 px off, hand 50 px: 0.1
+    for (int j = 0; j < 10; ++j) b[2 * j] += 500;                      // 10 of 21 joints far off: the median doesn't care
+    CHECK(std::fabs(skeleton_distance(a, b, 21, 50) - 0.1f) < 1e-5f);
+    b[2 * 10] += 500;                                                  // 11 of 21: it does
+    CHECK(skeleton_distance(a, b, 21, 50) > 5);
+    CHECK(skeleton_distance(a, b, 21, 0) > 1e6f && skeleton_distance(a, b, 0, 50) > 1e6f && skeleton_distance(a, b, 33, 50) > 1e6f);
+
+    SkeletonVote v;  // 6 of the last 8
+    for (int i = 0; i < 5; ++i) CHECK(!v.push(true, 8, 6));
+    CHECK(v.push(true, 8, 6));                                // the sixth disagreeing check in a row: 0.8 s at 7.5 checks/s
+    v.reset();
+    for (int i = 0; i < 100; ++i) CHECK(!v.push(i % 2 == 0, 8, 6));  // a hand in a hard pose, every other check off: kept
+    v.reset();
+    for (int i = 0; i < 100; ++i) CHECK(!v.push(i % 8 < 5, 8, 6));   // five off, three fine, again and again: kept
+    v.reset();
+    bool dropped = false;
+    for (int i = 0; i < 8; ++i) dropped |= v.push(i != 2 && i != 5, 8, 6);  // an object with two lucky checks: dropped
+    CHECK(dropped && v.disagreeing() == 6 && v.count == 8);
+    v.reset(4);                                               // a find where an object was just dropped
+    CHECK(v.disagreeing() == 4 && !v.push(true, 8, 6) && v.push(true, 8, 6));  // gone at its second disagreeing check
+    v.reset(4);
+    for (int i = 0; i < 8; ++i) CHECK(!v.push(false, 8, 6));  // a real hand there: its checks agree, the doubt ages out
+    CHECK(v.disagreeing() == 0);
+    v.reset(40);
+    CHECK(v.count == 32 && v.disagreeing() == 32);
+    v.reset();
+    for (int i = 0; i < 31; ++i) CHECK(!v.push(true, 32, 32));
+    CHECK(v.push(true, 32, 32) && !v.push(false, 32, 32));
+}
+
+// umetrack_check_equalize: local contrast equalisation of the presence check's crop.
+static void test_crop_equalize() {
+    using mediapipe::equalize_gray;
+    const int n = 224;
+    std::vector<uint8_t> flat(n * n, 77), g(n * n), g0;
+    equalize_gray(flat.data(), n);
+    uint8_t f0 = flat[0];
+    bool same = true;
+    for (uint8_t v : flat) same &= v == f0;
+    CHECK(same);  // a flat picture stays flat (no noise blown up into structure)
+    // A dim, low-contrast texture (50-70) next to a bright striped patch: the blob's contrast must grow, the order of
+    // grey levels inside a tile must stay, and nothing may depend on the bright patch's exact level.
+    auto scene = [&](int bright) {
+        for (int y = 0; y < n; ++y)
+            for (int x = 0; x < n; ++x) {
+                int v = 50 + (x * 3 + y * 5) % 21;
+                if (x > 150) v = (y / 6) % 2 ? bright : 40;
+                g[y * n + x] = static_cast<uint8_t>(v);
+            }
+    };
+    auto spread = [&](const std::vector<uint8_t>& im) {
+        int lo = 255, hi = 0;
+        for (int y = 60; y < 110; ++y)
+            for (int x = 20; x < 100; ++x) { lo = std::min<int>(lo, im[y * n + x]); hi = std::max<int>(hi, im[y * n + x]); }
+        return hi - lo;
+    };
+    scene(250);
+    g0 = g;
+    CHECK(spread(g0) == 20);
+    equalize_gray(g.data(), n);
+    CHECK(spread(g) >= 40);  // at least twice the contrast on the dim part
+    bool order = true;
+    for (int y = 60; y < 110; ++y)
+        for (int x = 21; x < 100; ++x) {
+            int d0 = g0[y * n + x] - g0[y * n + x - 1], d1 = g[y * n + x] - g[y * n + x - 1];
+            order &= d0 > 0 ? d1 >= 0 : d0 < 0 ? d1 <= 0 : true;
+        }
+    CHECK(order);
+    std::vector<uint8_t> a = g;
+    scene(200);
+    equalize_gray(g.data(), n);
+    int diff = 0;
+    for (int y = 60; y < 110; ++y)
+        for (int x = 20; x < 60; ++x) diff = std::max(diff, std::abs(a[y * n + x] - g[y * n + x]));
+    CHECK(diff == 0);  // far from the patch: the same whether it's saturated or not
+    std::vector<uint8_t> odd(10 * 10, 5);
+    equalize_gray(odd.data(), 10);  // not a multiple of the grid: left alone
+    CHECK(odd[0] == 5 && odd[99] == 5);
+    std::vector<float> t(n * n * 3);
+    for (int i = 0; i < n * n; ++i) t[3 * i] = t[3 * i + 1] = t[3 * i + 2] = g0[i] / 255.0f;
+    mediapipe::equalize_tensor(t.data(), n);
+    scene(250);
+    equalize_gray(g.data(), n);
+    bool tensor_ok = true;
+    for (int i = 0; i < n * n; ++i) tensor_ok &= std::fabs(t[3 * i] * 255.0f - g[i]) < 0.01f && t[3 * i] == t[3 * i + 2];
+    CHECK(tensor_ok);
+}
+
 int main() {
     test_local_ipv4();
     test_conf_file();
@@ -2071,6 +2165,8 @@ int main() {
     test_hand_model_glb();
     test_hand_rig();
     test_camtap_stride();
+    test_skeleton_vote();
+    test_crop_equalize();
     if (g_failed) {
         std::printf("%d check(s) failed\n", g_failed);
         return 1;

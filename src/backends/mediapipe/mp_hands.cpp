@@ -1,5 +1,7 @@
 #include "backends/mediapipe/mp_hands.h"
 
+#include "backends/mediapipe/crop_equalize.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -137,7 +139,7 @@ std::vector<Palm> HandModels::detect_palms(const Image& img, int quarter_turns, 
     return keep;
 }
 
-HandLandmarks HandModels::landmarks(const Image& img, const HandRect& r, int slot) {
+HandLandmarks HandModels::landmarks(const Image& img, const HandRect& r, int slot, bool equalize) {
     slot = slot ? 1 : 0;
     slot_ms[slot] = 0;
     Tensor& lm_in = lm_in_[slot];
@@ -147,6 +149,7 @@ HandLandmarks HandModels::landmarks(const Image& img, const HandRect& r, int slo
     float c = std::cos(r.rotation), s = std::sin(r.rotation), k = r.size / kLmSize, half = kLmSize / 2.0f;
     float M[6] = {c * k, -s * k, r.cx - (c * half - s * half) * k, s * k, c * k, r.cy - (s * half + c * half) * k};
     warp_to_tensor(img, M, kLmSize, lm_in.data.data());
+    if (equalize) equalize_tensor(lm_in.data.data(), kLmSize);
     std::vector<Tensor*> outs = {&lm_out[0], &lm_out[1], &lm_out[2], &lm_out[3]};
     std::string err;
     if (!(ncnn_ ? landmarker_ncnn_.run(lm_in, outs, err) : landmarker_.run({&lm_in}, outs, err)) ||
