@@ -66,7 +66,8 @@ public:
     };
     std::vector<Palm> detect_palms(const Image& img, int quarter_turns, float min_score, const Region* region = nullptr);
     // Landmarks inside a hand crop. Two slots (0, 1) may run at the same time from different threads.
-    HandLandmarks landmarks(const Image& img, const HandRect& r, int slot = 0);
+    // `equalize`: spread the crop's contrast locally first (crop_equalize.h; for the presence check on a low-contrast hand).
+    HandLandmarks landmarks(const Image& img, const HandRect& r, int slot = 0, bool equalize = false);
 
     float last_detect_ms = 0;
     float slot_ms[2] = {0, 0};

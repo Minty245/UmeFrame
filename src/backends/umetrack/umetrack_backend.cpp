@@ -33,6 +33,7 @@
 #include "backends/mediapipe/mp_hands.h"
 #include "backends/ort_session.h"
 #include "backends/split_net.h"
+#include "backends/umetrack/skeleton_vote.h"
 #include "backends/umetrack/microgestures.h"
 #include "backends/umetrack/ume_geometry.h"
 #include "common/cpu_place.h"
@@ -94,6 +95,8 @@ struct Track {
     int last_check_frame = -1000;
     float last_presence = 1;
     int64_t presence_ts = 0;  // timestamp of a real independent landmark check
+    SkeletonVote skeleton;                     // do MediaPipe's joints agree with ours? (the last checks)
+    int probation = 0;                         // found where an object was just dropped: hidden until this many checks agree
     std::array<Vec3, kMpJoints> mp{};          // last output, MediaPipe order, head frame
     std::array<Vec3, kLandmarks> landmarks_ume{};  // last output, UmeTrack order
     float sigma = 0;                           // network's mean landmark uncertainty
@@ -235,6 +238,16 @@ public:
         misses_to_drop_ = std::max(1, cfg.get_int("umetrack_misses_to_drop", 3));
         confident_sigma_ = static_cast<float>(cfg.get_double("umetrack_confident_unc", 0.011));
         confident_factor_ = std::max(1, cfg.get_int("umetrack_confident_miss_factor", 10));
+        // The check's crop with its contrast spread out locally, tried when the plain crop says "no hand" (0 = off).
+        check_equalize_ = cfg.get_bool("umetrack_check_equalize", true);
+        // A hand MediaPipe sees, but with its joints further than this from ours (in hand sizes) in
+        // umetrack_skeleton_votes of the last umetrack_skeleton_window checks, is an object: dropped (0 = off).
+        skeleton_max_ = static_cast<float>(cfg.get_double("umetrack_skeleton_max", 0.35));
+        skeleton_window_ = std::clamp(cfg.get_int("umetrack_skeleton_window", 8), 1, 32);
+        skeleton_votes_ = std::clamp(cfg.get_int("umetrack_skeleton_votes", 6), 1, skeleton_window_);
+        // A new find at a spot (10 cm, room space) where such an object was dropped in the last N seconds stays
+        // hidden until two checks agree, and is dropped again at its second disagreeing check (0 = off).
+        not_a_hand_s_ = cfg.get_double("umetrack_not_a_hand_s", 30);
         crop_lead_ = static_cast<float>(cfg.get_double("umetrack_crop_lead", 1.0));
         doubt_sigma_ = static_cast<float>(cfg.get_double("umetrack_doubt_unc", 0.017));
         doubt_frames_ = std::max(1, cfg.get_int("umetrack_doubt_frames", 3));
@@ -816,6 +829,10 @@ public:
                 t.guess = false;
                 ++stats_.guesses_kept;
             }
+            if (t.probation > 0) {  // found where an object was just dropped: not shown until MediaPipe agrees it's a hand
+                ++stats_.probation_hidden;
+                continue;
+            }
             const bool missing = t.lost_views || t.doubt > 0;
             const auto strict_age = cur_ts_ - t.strict_ts;
             const bool bridge = missing && t.strict_ts && can_predict_missing_hand(t.good_frames, strict_age, bridge_ms_);
@@ -950,6 +967,9 @@ private:
             uint64_t gen;
             std::array<Vec3, kMpJoints> mp;
             float presence = -1;
+            int skeleton = -1;  // 1: MediaPipe sees a hand but not where/how we do; 0: it agrees; -1: not judged
+            float skeleton_err = -1;
+            int runs = 0, equalized = 0;  // model runs this check took; 1 if the equalised crop is what passed
         };
         std::vector<Check> checks;
         // Hand shape: MediaPipe's landmarks on the two cameras that see the hand best, triangulated (meters, world).
@@ -1008,6 +1028,22 @@ private:
             }
             t.last_presence = c.presence;
             t.presence_ts = job->in.frames.empty() ? 0 : job->in.frames.front().timestamp_ns;
+            stats_.check_runs += c.runs;
+            stats_.equalized += c.equalized;
+            if (c.presence >= 0 && skeleton_max_ > 0) {
+                bool disagree = c.skeleton == 1;
+                if (disagree) ++stats_.skeleton_disagree;
+                if (t.skeleton.push(disagree, skeleton_window_, skeleton_votes_)) {
+                    ++stats_.skeleton_drops;
+                    std::fprintf(stderr, "fht-trackerd: umetrack: the %s hand is not a hand (MediaPipe sees another shape there: %d of the last %d checks, last %.2f hand sizes apart, limit %.2f)%s\n",
+                                 c.side ? "right" : "left", t.skeleton.disagreeing(), t.skeleton.count, c.skeleton_err, skeleton_max_,
+                                 t.probation ? ", again at the same spot" : "");
+                    not_a_hand(center_of(t.mp));
+                    drop(c.side, "not a hand (another shape than MediaPipe sees)", false);
+                    continue;
+                }
+                if (t.probation > 0 && c.skeleton == 0 && --t.probation == 0) ++stats_.probation_passed;
+            }
             if (c.presence >= 0 && c.presence < min_presence_) {
                 // MediaPipe's check is weak on some poses (palm towards you, fist, edge-on). When UmeTrack itself
                 // is confident about the hand, ask for more misses in a row before believing it's gone.
@@ -1333,7 +1369,7 @@ private:
                 auto t0 = Clock::now();
                 std::vector<SourceCamera> wc;
                 world_cams(j->world_from_head, wc);
-                for (auto& c : j->checks) c.presence = check_presence(c.mp, img, wc);
+                for (auto& c : j->checks) check_presence(c, img, wc);
                 for (auto& m : j->measures) m.ok = measure_shape(m.mp, img, wc, m.pts);
                 j->check_ms = ms_since(t0);
             }
@@ -1355,6 +1391,26 @@ private:
         t.guess = guess_seeds_;
         t.mp = mp;
         last_ns_[side] = 0;
+        if (room_ && not_a_hand_s_ > 0 && skeleton_max_ > 0) {
+            auto now = Clock::now();
+            not_hands_.erase(std::remove_if(not_hands_.begin(), not_hands_.end(), [&](const Spot& sp) { return now >= sp.until; }),
+                             not_hands_.end());
+            for (const Spot& sp : not_hands_)
+                if (distance(center_of(mp), sp.pos) < 0.10f) {
+                    t.probation = 2;
+                    t.skeleton.reset(std::max(0, skeleton_votes_ - 2));
+                    ++stats_.probation;
+                    break;
+                }
+        }
+    }
+
+    // An object the skeleton vote dropped was here (room space only: a spot relative to the head means nothing once
+    // the head turns).
+    void not_a_hand(const Vec3& where) {
+        if (!room_ || not_a_hand_s_ <= 0) return;
+        if (not_hands_.size() >= 16) not_hands_.erase(not_hands_.begin());
+        not_hands_.push_back({where, Clock::now() + std::chrono::milliseconds(static_cast<int>(not_a_hand_s_ * 1000))});
     }
 
     static Vec3 center_of(const std::array<Vec3, kMpJoints>& m) {
@@ -1468,9 +1524,10 @@ private:
         }
     }
 
-    void drop(int side, const char* why) {
+    // `real`: it was a hand (remember where it was lost, to welcome it back there).
+    void drop(int side, const char* why, bool real = true) {
         if (!tracks_[side].active) return;
-        bool confirmed = !tracks_[side].guess && tracks_[side].frames > 0;
+        bool confirmed = real && !tracks_[side].guess && tracks_[side].frames > 0;
         if (confirmed) remember_confirmed(side);
         tracks_[side].active = false;
         if (confirmed) last_search_ = {};
@@ -1913,11 +1970,14 @@ private:
         open_crop_ = skel_.skin({}, Mat4{});
     }
 
-    // MediaPipe landmark model on the camera that sees the hand best: presence 0-1, or -1 if it couldn't run.
-    // MediaPipe landmark model on the camera that sees the hand best, then (if it says "no hand") the second best:
-    // highest presence 0-1, or -1 if it couldn't run.
-    float check_presence(const std::array<Vec3, kMpJoints>& joints, const std::vector<const CameraFrame*>& img,
-                         const std::vector<SourceCamera>& cams) {
+    // MediaPipe's landmark model on the camera that sees the hand best, then (if it says "no hand") on the same crop with
+    // its contrast equalised (umetrack_check_equalize), then likewise on the second best camera: c.presence is the
+    // highest score 0-1, or -1 if it couldn't run.
+    // c.skeleton (umetrack_skeleton_max): when a run says "hand", its joints are compared with ours (skeleton_vote.h).
+    // 0 if any run that sees a hand agrees; else the runs not done yet (other camera, equalised) get a say, and it's 1
+    // only if none that sees a hand agrees. Those extra runs happen on a few percent of a real hand's checks.
+    void check_presence(BgJob::Check& c, const std::vector<const CameraFrame*>& img, const std::vector<SourceCamera>& cams) {
+        const auto& joints = c.mp;
         std::vector<std::pair<int, int>> ranked;  // (visible joints, camera)
         for (size_t k = 0; k < cams.size(); ++k) {
             if (!img[k]) continue;
@@ -1925,24 +1985,52 @@ private:
             if (v >= 10) ranked.push_back({v, static_cast<int>(k)});
         }
         std::sort(ranked.begin(), ranked.end(), [](auto a, auto b) { return a.first > b.first; });
-        float best = -1;
-        for (size_t r = 0; r < ranked.size() && r < 2; ++r) {
-            int k = ranked[r].second;
-            mediapipe::HandLandmarks proj;
-            Mat4 cam_from_head = cams[k].head_from_camera.inverse();
+        if (ranked.size() > 2) ranked.resize(2);
+        const int variants = check_equalize_ ? 2 : 1;
+        bool done[2][2] = {{false, false}, {false, false}};
+        mediapipe::HandLandmarks proj[2];
+        mediapipe::HandRect rect[2];
+        bool agree = false;
+        float best = -1, best_err = -1;
+        // One model run: camera r of `ranked`, plain (v = 0) or equalised (v = 1). Returns its presence, -1 if it failed.
+        auto run = [&](size_t r, int v) {
+            done[r][v] = true;
+            const CameraFrame* f = img[ranked[r].second];
+            mediapipe::Image im{f->data, f->width, f->height, f->stride};
+            mediapipe::HandLandmarks lm = checker_.landmarks(im, rect[r], 0, v == 1);
+            ++c.runs;
+            if (!lm.valid) return -1.0f;
+            if (lm.presence >= min_presence_ && skeleton_max_ > 0) {
+                float err = skeleton_distance(lm.px.data(), proj[r].px.data(), kMpJoints, rect[r].size * 0.5f);
+                if (best_err < 0 || err < best_err) best_err = err;
+                agree |= err <= skeleton_max_;
+            }
+            if (lm.presence > best) {
+                best = lm.presence;
+                c.equalized = v == 1 && lm.presence >= min_presence_ ? 1 : 0;
+            }
+            return lm.presence;
+        };
+        for (size_t r = 0; r < ranked.size(); ++r) {
+            const SourceCamera& cam = cams[ranked[r].second];
+            Mat4 cam_from_head = cam.head_from_camera.inverse();
             for (int j = 0; j < kMpJoints; ++j) {
                 double u = -1, v = -1;
-                cams[k].kb4.project(cam_from_head.apply(joints[j]), u, v);
-                proj.px[2 * j] = static_cast<float>(u);
-                proj.px[2 * j + 1] = static_cast<float>(v);
+                cam.kb4.project(cam_from_head.apply(joints[j]), u, v);
+                proj[r].px[2 * j] = static_cast<float>(u);
+                proj[r].px[2 * j + 1] = static_cast<float>(v);
             }
-            const CameraFrame* f = img[k];
-            mediapipe::Image im{f->data, f->width, f->height, f->stride};
-            mediapipe::HandLandmarks lm = checker_.landmarks(im, mediapipe::rect_from_landmarks(proj));
-            if (lm.valid) best = std::max(best, lm.presence);
-            if (best >= min_presence_) break;
+            rect[r] = mediapipe::rect_from_landmarks(proj[r]);
         }
-        return best;
+        for (size_t r = 0; r < ranked.size() && best < min_presence_; ++r)
+            for (int v = 0; v < variants && best < min_presence_; ++v) run(r, v);
+        c.presence = best;
+        if (skeleton_max_ <= 0 || best < min_presence_) return;  // not seen as a hand: the miss count's business
+        for (size_t r = 0; r < ranked.size() && !agree; ++r)
+            for (int v = 0; v < variants && !agree; ++v)
+                if (!done[r][v]) run(r, v);
+        c.skeleton = agree ? 0 : 1;
+        c.skeleton_err = best_err;
     }
 
     void debug_dump() {
@@ -2127,6 +2215,13 @@ private:
                       (stats_.near_controller ? ", " + std::to_string(stats_.near_controller) + " finds next to a held controller skipped" : "") +
                       (stats_.strayed ? ", " + std::to_string(stats_.strayed) + " strayed hands moved back to where MediaPipe sees them" : "") +
                       (stats_.rest_skipped ? ", " + std::to_string(stats_.rest_skipped) + " finds at a recent non-hand spot skipped" : "") +
+                      (stats_.equalized ? ", " + std::to_string(stats_.equalized) + " checks passed with the contrast equalised" : "") +
+                      (stats_.skeleton_disagree || stats_.skeleton_drops
+                           ? ", skeleton check: " + std::to_string(stats_.skeleton_disagree) + " disagreed, " + std::to_string(stats_.skeleton_drops) + " dropped as not a hand"
+                           : "") +
+                      (stats_.probation ? ", " + std::to_string(stats_.probation) + " finds where an object was just dropped held back (" +
+                                              std::to_string(stats_.probation_passed) + " then shown)"
+                                        : "") +
                       (stats_.half_skipped || stats_.low_skipped || stats_.mid_skipped
                            ? ", network skipped on " +
                                  std::to_string(100 * (stats_.half_skipped + stats_.low_skipped + stats_.mid_skipped) /
@@ -2217,6 +2312,7 @@ private:
         int frames = 0, checks = 0, searches = 0, seeds = 0, drops = 0, relabels = 0, refound = 0, bridged = 0, hidden = 0,
             out_of_reach = 0, dupes = 0, hidden_dropped = 0, half_skipped = 0, low_skipped = 0, hand_frames = 0, near_controller = 0, strayed = 0,
             rest_skipped = 0, net_frames = 0, cam_changes = 0;
+        int check_runs = 0, equalized = 0, skeleton_disagree = 0, skeleton_drops = 0, probation = 0, probation_passed = 0, probation_hidden = 0;
     } stats_;
 
     HandSkeleton skel_, generic_;
@@ -2516,6 +2612,11 @@ private:
     int confident_check_factor_ = 2;
     int64_t cur_ts_ = 0;
     int confident_factor_ = 10;
+    bool check_equalize_ = true;
+    float skeleton_max_ = 0.35f;
+    int skeleton_window_ = 8, skeleton_votes_ = 6;
+    double not_a_hand_s_ = 30;
+    std::vector<Spot> not_hands_;  // where the skeleton vote dropped an object (room space)
     std::string debug_dir_, last_err_, last_drop_;
     bool still_test_ = false;
     Vec3 seen_pos_[2]{};
