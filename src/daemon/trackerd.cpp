@@ -43,10 +43,12 @@
 #include "daemon/auto_camera_rate.h"
 #include "daemon/playtime_profile.h"
 #include "daemon/camtap_source.h"
+#include "daemon/click_sound_player.h"
 #include "daemon/frame_sets.h"
 #include "daemon/det_recorder.h"
 #include "daemon/head_feed.h"
 #include "daemon/media_topology.h"
+#include "output/click_sound.h"
 #include "output/hand_processor.h"
 #include "output/packet.h"
 #include "output/room_view_gate.h"
@@ -379,12 +381,16 @@ int main(int argc, char** argv) {
     Pacing pace_send, pace_capture;
     CpuWatch cpu_watch;   // under pace_m: core and clock of each tracking frame
     BatteryWatch battery;
+    ClickSoundPlayer click_player([](const char* m) { log("%s", m); });
     std::thread worker([&] {
         // Tracking on the fast cores (tracker_cpus); the model's threads, made when the backend starts, stay with it.
         log("tracking runs on %s", place_tracking_thread(cfg.get_string("tracker_cpus", "auto")).c_str());
         HandProcessor proc[2] = {HandProcessor(Side::Left), HandProcessor(Side::Right)};
         proc[0].configure(cfg);
         proc[1].configure(cfg);
+        ClickSoundSettings click_s = ClickSoundSettings::from(cfg);
+        ClickSoundTrigger click_trig[2];
+        click_player.configure(click_s.enabled, click_s.volume);
         // Both hands' open-palm pinches (the dashboard's pinch) together: passthrough. Sent on the right hand's packet for a moment; the Frame's
         // driver presses the hand's passthrough input (mapped to SteamVR's ToggleRoomView).
         TwoHandPinch passthrough(TwoHandPinchSettings::from(cfg));
@@ -446,6 +452,13 @@ int main(int argc, char** argv) {
                 proc[0].configure(proc_cfg);
                 proc[1].configure(proc_cfg);
                 passthrough.set_settings(TwoHandPinchSettings::from(proc_cfg));
+                {
+                    ClickSoundSettings c = ClickSoundSettings::from(proc_cfg);
+                    if (c.enabled != click_s.enabled)
+                        log(c.enabled ? "click sounds on (volume %.2f)" : "click sounds off", c.volume);
+                    click_s = c;
+                    click_player.configure(c.enabled, c.volume);
+                }
                 int64_t ho = static_cast<int64_t>(proc_cfg.get_double("head_time_offset_ms", 0) * 1e6);
                 if (ho != head_off_ns) {
                     head_off_ns = ho;
@@ -784,6 +797,13 @@ int main(int argc, char** argv) {
                 for (int k = 0; k < 2; ++k)
                     if (pc_ctl & (1 << k)) p.hands[k].flags |= wire::kPcHasController;
             }
+            if (click_s.enabled)
+                for (int k = 0; k < 2; ++k) {
+                    const wire::Hand& h = p.hands[k];
+                    bool pinch = h.tracked && click_s.hands[k] && !(h.flags & wire::kControllerHeld) &&
+                                 (h.buttons & wire::kIndexPinch);
+                    click_player.play(click_trig[k].update(pinch, ts, click_s));
+                }
             poll_room_view(false);
             if (room_view) p.flags |= wire::kRoomView;
             const uint8_t measured_sides = (o.hands[0].predicted ? 0 : 1) | (o.hands[1].predicted ? 0 : 2);

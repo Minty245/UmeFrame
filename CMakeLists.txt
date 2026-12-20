@@ -237,8 +237,9 @@ if(UNIX AND NOT APPLE)
     src/daemon/camtap_source.cpp
     src/daemon/room_view.cpp
     src/daemon/media_topology.cpp
+    src/daemon/click_sound_player.cpp
     src/backends/backend_factory.cpp)
-  target_link_libraries(fht-trackerd PRIVATE fht_core fht_daemon_core pthread)
+  target_link_libraries(fht-trackerd PRIVATE fht_core fht_daemon_core pthread ${CMAKE_DL_LIBS})
   find_package(PkgConfig QUIET)
   if(PkgConfig_FOUND)
     pkg_check_modules(FHT_SYSTEMD QUIET IMPORTED_TARGET libsystemd)

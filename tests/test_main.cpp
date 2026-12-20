@@ -32,6 +32,7 @@
 #include "output/sender_clock.h"
 #include "output/packet.h"
 #include "output/steamvr_skeleton.h"
+#include "output/click_sound.h"
 #include "../tools/hand_skin.h"
 #include "../tools/settings/conf_file.h"
 
@@ -832,6 +833,42 @@ static void test_aim_pin() {
     pin.update(aim_deg(0), false, 0);
     pin.update(aim_deg(1), true, 30 * ms);
     CHECK(!pin.pinned());
+}
+
+static void test_click_sound() {
+    Config c;
+    ClickSoundSettings d = ClickSoundSettings::from(c);
+    CHECK(!d.enabled && d.hands[0] && d.hands[1]);
+    c.parse("click_sound = 1\nclick_sound_volume = 3\nclick_sound_hands = left\nclick_sound_hold_ms = 300\n");
+    ClickSoundSettings s = ClickSoundSettings::from(c);
+    CHECK(s.enabled && s.volume == 1.0f && s.hands[0] && !s.hands[1]);
+    const int64_t ms = 1000000;
+    ClickSoundTrigger t;
+    CHECK(t.update(false, 0, s) == ClickSound::None);
+    CHECK(t.update(true, 33 * ms, s) == ClickSound::Click);   // press: click
+    CHECK(t.update(true, 200 * ms, s) == ClickSound::None);
+    CHECK(t.update(true, 334 * ms, s) == ClickSound::Hold);   // held 300 ms: hold, once
+    CHECK(t.update(true, 900 * ms, s) == ClickSound::None);
+    CHECK(t.update(false, 933 * ms, s) == ClickSound::None);  // release: silent
+    CHECK(t.update(true, 966 * ms, s) == ClickSound::Click);  // 33 ms after release, but 933 ms since the last click
+    CHECK(t.update(false, 990 * ms, s) == ClickSound::None);
+    CHECK(t.update(true, 1010 * ms, s) == ClickSound::None);  // flicker within 60 ms of the last click: silent
+    CHECK(t.update(true, 1400 * ms, s) == ClickSound::Hold);
+    s.hold_ms = 0;
+    ClickSoundTrigger t2;
+    CHECK(t2.update(true, 0, s) == ClickSound::Click);
+    CHECK(t2.update(true, 5000 * ms, s) == ClickSound::None);  // hold sound off
+    auto a = click_sound_samples(ClickSound::Click, 48000, 1.0f), b = click_sound_samples(ClickSound::Hold, 48000, 1.0f);
+    CHECK(a.size() == 1200 && b.size() == 3360);
+    int pa = 0;
+    for (int16_t v : a) pa = std::max(pa, std::abs(int(v)));
+    CHECK(pa > 10000 && pa < 32767);
+    CHECK(std::abs(int(a.back())) < 2000 && std::abs(int(b.back())) < 2000);  // fades out, no pop
+    auto q = click_sound_samples(ClickSound::Click, 48000, 0.25f);
+    int pq = 0;
+    for (int16_t v : q) pq = std::max(pq, std::abs(int(v)));
+    CHECK(std::abs(pq * 4 - pa) < pa / 20);
+    CHECK(click_sound_samples(ClickSound::Click, 48000, 0).empty());
 }
 
 static void test_processor_tap_vs_swipe() {
@@ -2374,6 +2411,7 @@ int main() {
     test_processor_gestures();
     test_processor_tap_vs_swipe();
     test_aim_pin();
+    test_click_sound();
     test_palm_roll();
     test_finger_frames_curl();
     test_palm_shape_keeps_spread();
