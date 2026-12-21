@@ -16,6 +16,7 @@ struct Body {
     Quatd rotation{};
     std::array<Quatd, kJointCount> locals{};
     std::array<Vec3d, kJointCount> offsets{};
+    Quatd aim{};
 };
 
 struct Sample {

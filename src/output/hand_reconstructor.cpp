@@ -118,6 +118,7 @@ Body HandReconstructor::evaluate(int64_t t_ns) const {
     auto lerp = [u](Vec3d a, Vec3d b) { return a + (b - a) * u; };
     result.position = lerp(prev_end_.position, end_.position);
     result.rotation = normalized(slerp(prev_end_.rotation, end_.rotation, u));
+    result.aim = normalized(slerp(prev_end_.aim, end_.aim, u));
     for (int k = 0; k < kJointCount; ++k) {
         result.locals[k] = normalized(slerp(prev_end_.locals[k], end_.locals[k], u));
         result.offsets[k] = lerp(prev_end_.offsets[k], end_.offsets[k]);
@@ -153,7 +154,7 @@ std::optional<Body> HandReconstructor::query(int64_t t_ns) {
 
 Pose HandReconstructor::aim_at_query(const Pose& aim, const Body& result) const {
     if (!sample_ || segment_duration() <= kMinSegment) return aim;
-    return {aim.position + to_float(result.position - sample_->pose.position), aim.orientation};
+    return {aim.position + to_float(result.position - sample_->pose.position), to_float(result.aim)};
 }
 
 Body HandReconstructor::to_local(Pose root, const HandState& world) {

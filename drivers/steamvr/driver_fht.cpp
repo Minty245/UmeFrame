@@ -397,6 +397,7 @@ public:
         sample.preset = (hand.flags & wire::kUpsamplerPresetMask) >> wire::kUpsamplerPresetShift;
         sample.restart = (hand.flags & wire::kUpsamplerRestart) != 0;
         sample.pose = upsampler::HandReconstructor::to_local(to_pose(motion.root), to_hand_state(hand));
+        sample.pose.aim = upsampler::normalized({hand.aim.qw, hand.aim.qx, hand.aim.qy, hand.aim.qz});
         auto vector = [](const auto& v) -> upsampler::Vec3d { return {v[0], v[1], v[2]}; };
         sample.v = vector(motion.velocity);
         sample.w = vector(motion.angular_velocity);

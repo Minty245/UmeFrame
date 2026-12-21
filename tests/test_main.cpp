@@ -2059,6 +2059,7 @@ static void test_hand_reconstructor() {
         Body b;
         b.position = {speed * t * 1e-9, 0, 0};
         b.rotation = exp_rotation({0, spin * t * 1e-9, 0});
+        b.aim = exp_rotation({spin * t * 1e-9, 0, 0});
         return b;
     };
     auto sample_at = [&](int64_t t) {
@@ -2101,12 +2102,36 @@ static void test_hand_reconstructor() {
         CHECK_NEAR(last.body.position.x, speed * (last.t * 1e-9 - lag), 0.0005);
         const Quatd want = exp_rotation({0, spin * (last.t * 1e-9 - lag), 0});
         CHECK(norm(rotvec(conj(want) * last.body.rotation)) < 0.002);
+        // The laser turns on display frames too, blended between samples without prediction (base behind).
+        const Quatd want_aim = exp_rotation({spin * (last.t * 1e-9 - base), 0, 0});
+        CHECK(norm(rotvec(conj(want_aim) * last.body.aim)) < 0.002);
         // Smooth on a display faster than the samples: every displayed frame moves by the same step (no 90/120 Hz
         // judder, which shows up as alternating short and long steps).
         for (size_t i = shown.size() - 24; i < shown.size(); ++i) {
             const double step = shown[i].body.position.x - shown[i - 1].body.position.x;
             CHECK_NEAR(step, speed * display * 1e-9, 0.0001);
+            const double turn = norm(rotvec(conj(shown[i - 1].body.aim) * shown[i].body.aim));
+            CHECK_NEAR(turn, spin * display * 1e-9, 0.0002);
         }
+    }
+
+    // A still laser with tracking noise (0.5 degrees either way each sample) shakes no more than it's measured to.
+    {
+        HandReconstructor r;
+        r.set_prediction_strength(0.5);
+        const double deg = kPi / 180;
+        double worst = 0;
+        for (int i = 0; i < 300; ++i) {
+            Sample s;
+            s.t_ns = i * frame;
+            s.pose.aim = exp_rotation({(i % 2 ? 0.5 : -0.5) * deg, 0, 0});
+            CHECK(r.on_sample(s));
+            for (int64_t q = s.t_ns + arrive; q < s.t_ns + arrive + frame; q += display) {
+                auto b = r.query(q + ahead);
+                if (i > 30) worst = std::max(worst, norm(rotvec(b->aim)) / deg);
+            }
+        }
+        CHECK(worst <= 0.5 + 1e-6);
     }
 
     // A still hand stays exactly where it is, joints included, whatever the prediction strength.
