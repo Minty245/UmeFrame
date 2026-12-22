@@ -196,6 +196,14 @@ Vec3 AimRay::shoulder_position(Side side, const Pose& head, const AimSettings& s
     return head.position + right * off.x + Vec3{0, off.y, 0} + fwd * (-off.z);
 }
 
+// v turned by the shortest rotation that takes `from` to `to` (unit vectors).
+static Vec3 carry(Vec3 from, Vec3 to, Vec3 v) {
+    const float c = dot(from, to);
+    if (c < -0.9999f) return v;  // opposite: no single shortest way round
+    const Vec3 axis = cross(from, to);
+    return v + cross(axis, v) + cross(axis, cross(axis, v)) * (1.0f / (1.0f + c));
+}
+
 Pose AimRay::update(const HandState& hand, const Pose& head) {
     if (!hand.tracked) {
         reset();
@@ -211,7 +219,22 @@ Pose AimRay::update(const HandState& hand, const Pose& head) {
 
     origin = origin_f_.filter(origin, hand.timestamp_ns);
     dir = normalize(dir_f_.filter(dir, hand.timestamp_ns));
-    return {origin, look_rotation(dir, {0, 1, 0})};
+    Vec3 up{0, 1, 0};
+    if (room_valid_) {
+        up = rotate(conjugate((room_head_ * inverse(head)).orientation), up);
+        // Pointing near straight up or down (the floor, or the ceiling from bed), the room's up says nothing about
+        // the twist and tracking noise would spin the pose: ease over to the headset's up, carried from where the head
+        // faces to where the ray points. From 30 degrees off vertical it's all room, within 15 all headset.
+        const float off_vertical = length(cross(dir, up));
+        const float k = clamp01((off_vertical - 0.259f) / (0.5f - 0.259f));
+        if (k < 1) {
+            const Vec3 facing = rotate(head.orientation, {0, 0, -1});
+            const Vec3 carried = carry(facing, dir, rotate(head.orientation, {0, 1, 0}));
+            const Vec3 level = normalize(up - dir * dot(up, dir), carried);
+            up = normalize(lerp(carried, level, k * k * (3 - 2 * k)), carried);
+        }
+    }
+    return {origin, look_rotation(dir, up)};
 }
 
 // ================================================================ Dashboard
