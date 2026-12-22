@@ -2134,6 +2134,31 @@ static void test_hand_reconstructor() {
         CHECK(worst <= 0.5 + 1e-6);
     }
 
+    // A click pins the laser back to where it pointed before the pinch: that has to show with the click, not blend in
+    // over the next frame. The frames after it blend as usual.
+    {
+        const double deg = kPi / 180;
+        for (const bool click : {false, true}) {
+            HandReconstructor r;
+            Body b;
+            double shown = 0;
+            for (int i = 0; i < 12; ++i) {
+                Sample s;
+                s.t_ns = i * frame;
+                s.pose.aim = exp_rotation({(i < 10 ? 2.0 : i == 10 ? 0.0 : 1.0) * deg, 0, 0});
+                s.snap_aim = click && i == 10;
+                CHECK(r.on_sample(s));
+                for (int64_t q = s.t_ns + arrive; q < s.t_ns + arrive + frame; q += display) {
+                    b = *r.query(q + ahead);
+                    shown = norm(rotvec(b.aim)) / deg;
+                    if (i == 10 && click) CHECK(shown < 1e-6);
+                    if (i == 10 && !click && q == s.t_ns + arrive) CHECK(shown > 0.5);
+                    if (i == 11 && q == s.t_ns + arrive) CHECK(shown < 0.9);
+                }
+            }
+        }
+    }
+
     // A still hand stays exactly where it is, joints included, whatever the prediction strength.
     {
         HandReconstructor r;

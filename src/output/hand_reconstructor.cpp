@@ -46,6 +46,7 @@ bool HandReconstructor::on_sample(const Sample& sample) {
     end_ = sample.pose;
     if (first) prev_base_ = base_;
     else build_endpoint();
+    if (sample.snap_aim) prev_end_.aim = end_.aim;
     return true;
 }
 
