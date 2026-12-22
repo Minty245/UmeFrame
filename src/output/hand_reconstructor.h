@@ -16,12 +16,14 @@ struct Body {
     Quatd rotation{};
     std::array<Quatd, kJointCount> locals{};
     std::array<Vec3d, kJointCount> offsets{};
+    Quatd aim{};
 };
 
 struct Sample {
     int64_t t_ns = 0;
     uint8_t preset = 0;
     bool restart = false;
+    bool snap_aim = false;  // show this sample's aim at once instead of blending to it (a click just pinned the laser)
     Body pose;
     Vec3d v{}, w{};
     std::array<Vec3d, kJointCount> joint_rates{};

@@ -397,6 +397,9 @@ public:
         sample.preset = (hand.flags & wire::kUpsamplerPresetMask) >> wire::kUpsamplerPresetShift;
         sample.restart = (hand.flags & wire::kUpsamplerRestart) != 0;
         sample.pose = upsampler::HandReconstructor::to_local(to_pose(motion.root), to_hand_state(hand));
+        sample.pose.aim = upsampler::normalized({hand.aim.qw, hand.aim.qx, hand.aim.qy, hand.aim.qz});
+        // A starting click puts the laser back where it pointed before the pinch: it has to be there when the click is.
+        sample.snap_aim = (hand.buttons & ~sampled_hand_.buttons & wire::kIndexPinch) != 0;
         auto vector = [](const auto& v) -> upsampler::Vec3d { return {v[0], v[1], v[2]}; };
         sample.v = vector(motion.velocity);
         sample.w = vector(motion.angular_velocity);
