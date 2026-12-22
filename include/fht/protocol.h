@@ -40,7 +40,7 @@ enum Gestures : uint8_t {
     kSwipeDown = 1 << 2,
     kSwipeLeft = 1 << 3,
     kSwipeRight = 1 << 4,
-    kIndexPoint = 1 << 5,  // pointing: index straight, the other fingers curled (Steam Link's index_point)
+    // 1 << 5 was the pointing pose (up to 1.2.0)
     kRecenterHeld = 1 << 6,  // the dashboard gesture's pinch still held: SteamVR's quick recenter (1 s long press)
 };
 

@@ -129,6 +129,7 @@ Steam Link still need the PC installer.
 |---|---|
 | Point, pinch thumb and index | Click with the laser |
 | Pinky pinch | Right click (dashboard) / menu (games) |
+| Middle pinch, move up or down | Scroll the dashboard. Let go while moving to flick; any pinch stops it |
 | Open palm towards you, pinch and let go | Open or close the SteamVR dashboard |
 | Open palm towards you, pinch and keep holding | Recenter (like holding the Steam button: let go once the indicator is ready) |
 | Both open palms towards you, pinch both, hold still a moment | Toggle passthrough |

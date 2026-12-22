@@ -13,13 +13,14 @@ The driver adds two controllers, `FHT-HAND-L` and `FHT-HAND-R` (controller type 
 |---|---|
 | `/input/skeleton/left|right` | 26 OpenXR joints → 31 SteamVR bones, `VRSkeletalTracking_Full`. SteamVR maps this to `XR_EXT_hand_tracking` |
 | `/input/index_pinch` … `/input/pinky_pinch` (value, click) | Thumb-to-fingertip pinches |
+| `/input/middle_pinch_scroll` (y, touch) | Middle pinch, then move the laser up or down; only while the dashboard is open |
 | `/input/grip` (value, click) | Fist (middle, ring, little curl) |
 | `/input/system/click` | Dashboard gesture (palm to the eyes + pinch) |
 | `/pose/raw` | The device pose: where an Index controller held in the hand would be (`device_pose`, `index_pose_offset` / `index_pose_turn`) |
 | `/pose/tip` | The laser: Meta's pointer ray (`game_laser`), or the device pose |
 | `/pose/grip`, `/pose/openxr_grip`, `/pose/openxr_aim` | OpenXR's grip (`/pose/grip` is what SteamVR's generated OpenXR bindings use) (from the palm joint, fitted in Beat Saber and checked in Cubism: 40 mm to the palm side, 7 mm to the thumb side, 50 mm towards the fingers, turned 55 degrees so the handle runs across the palm; `grip_offset` / `grip_turn` nudge it live) and aim (as `/pose/tip`). For games that see a controller whose model isn't simulated (Frame controllers): SteamVR otherwise takes the grip from the controller model, and ours has none |
 
-Dashboard bindings: index pinch = click (and switches the laser to that hand), pinky pinch = right click, system =
+Dashboard bindings: index pinch = click (and switches the laser to that hand), pinky pinch = right click, middle pinch + move = scroll, system =
 `ToggleDashboard`. The render model defaults to an invisible one (`render_model` in `driver.txt`, swapped live).
 
 The device pose is sent as Steam Link sends Quest 3's hands: the wrist bone as the pose SteamVR moves

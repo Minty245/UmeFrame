@@ -233,12 +233,6 @@
           "inputs": {
             "position": {
               "output": "/actions/dualanalog/in/leftvalue"
-            },
-            "click": {
-              "output": "/actions/dualanalog/in/leftclick"
-            },
-            "touch": {
-              "output": "/actions/dualanalog/in/lefttouch"
             }
           }
         },
@@ -248,12 +242,6 @@
           "inputs": {
             "position": {
               "output": "/actions/dualanalog/in/rightvalue"
-            },
-            "click": {
-              "output": "/actions/dualanalog/in/rightclick"
-            },
-            "touch": {
-              "output": "/actions/dualanalog/in/righttouch"
             }
           }
         }

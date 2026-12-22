@@ -151,7 +151,6 @@ send clicks. In games (PC remapping, as Steam Link's own hand profile does it, p
 | Ring pinch | A | A / X |
 | Middle pinch | B | B / Y |
 | Swipes (microgestures) | Thumbstick flick | Thumbstick flick |
-| Pointing (index out, others curled) | Thumbstick press + touch | Thumbstick press + touch |
 | Fingers curled | Grip | Grip |
 
 Steam Link's own hand mapping (SteamVR vrlink driver) binds only index pinch = trigger, curl = grip, little pinch =
@@ -159,7 +158,7 @@ B/Y and pointing = thumbstick press. UmeFrame binds little-finger pinch to menu/
 and menu in The Lab. Swipe directions and
 `thumb_tap` are settings in handtracking.conf.
 
-Older games (legacy input): index (or thumb tap) = trigger, middle = menu (B), ring = A, swipes = thumbstick, pointing = thumbstick press.
+Older games (legacy input): index (or thumb tap) = trigger, middle = menu (B), ring = A, swipes = thumbstick.
 
 ## Microgestures (Meta's MGV32, being tested)
 

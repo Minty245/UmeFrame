@@ -49,8 +49,6 @@ void HandProcessor::configure(const Config& c) {
     tap_after_pinch_ms_ = c.get_int("thumb_tap_after_pinch_ms", tap_after_pinch_ms_);
     tap_after_swipe_ms_ = c.get_int("thumb_tap_after_swipe_ms", tap_after_swipe_ms_);
     dashboard_gap_ms_ = c.get_int("dashboard_gap_ms", dashboard_gap_ms_);
-    point_index_on_ = static_cast<float>(c.get_double("point_index_straightness", point_index_on_));
-    point_curl_on_ = static_cast<float>(c.get_double("point_others_curled", point_curl_on_));
     value_follows_click_ = c.get_bool("pinch_value_follows_click", value_follows_click_);
     value_max_unclicked_ = static_cast<float>(c.get_double("pinch_value_max_unclicked", value_max_unclicked_));
 }
@@ -72,7 +70,7 @@ HandFrame HandProcessor::process(const HandState& in, const Pose& head) {
         if (in.timestamp_ns < system_until_) f.buttons |= wire::kSystem;
         for (int i = 0; i < 8; ++i)
             if (in.timestamp_ns < gesture_until_[i]) f.gestures |= static_cast<uint8_t>(1 << i);
-        f.gestures |= last_controls_.gestures & (wire::kIndexPoint | wire::kRecenterHeld);
+        f.gestures |= last_controls_.gestures & wire::kRecenterHeld;
         const bool click = (f.buttons & wire::kIndexPinch) != 0 && !dashboard_.armed();
         Pose to_room = room_valid_ ? room_head_ * inverse(head) : Pose{};
         f.aim = inverse(to_room) * pin_.update(to_room * f.aim, click, in.timestamp_ns);
@@ -91,7 +89,7 @@ HandFrame HandProcessor::process(const HandState& in, const Pose& head) {
         palm_pinch_ = false;
         if (!in.tracked) aim_.reset();
         pin_.reset();
-        prev_buttons_ = prev_gestures_ = 0;
+        prev_buttons_ = 0;
         // A palm turned towards you is often hidden for a moment as unsure (UmeTrack's own model especially); keep
         // the dashboard gesture through short gaps so the hold doesn't start over with a now-closed hand.
         // The held dashboard pinch too (with an instant dashboard_hold_ms it's often already held when the gap comes):
@@ -102,7 +100,6 @@ HandFrame HandProcessor::process(const HandState& in, const Pose& head) {
         }
         system_until_ = 0;
         for (auto& u : gesture_until_) u = 0;
-        pointing_ = false;
         tap_click_until_ = 0;
         hybrid_on_[0] = hybrid_on_[1] = false;
         ml_start_until_[0] = ml_start_until_[1] = 0;
@@ -259,37 +256,19 @@ HandFrame HandProcessor::process(const HandState& in, const Pose& head) {
         Pose out = pin_.update(to_room * f.aim, click, in.timestamp_ns);
         f.aim = inverse(to_room) * out;
     }
-    // Pointing (as Steam Link's index_point): index straight, middle/ring/little curled, not pinching.
-    {
-        auto straight = [&](Joint prox, Joint tip) {
-            Joint inter = static_cast<Joint>(static_cast<int>(prox) + 1), dist = static_cast<Joint>(static_cast<int>(prox) + 2);
-            float bones = distance(f.hand.pos(prox), f.hand.pos(inter)) + distance(f.hand.pos(inter), f.hand.pos(dist)) +
-                          distance(f.hand.pos(dist), f.hand.pos(tip));
-            return bones > 1e-5f ? distance(f.hand.pos(prox), f.hand.pos(tip)) / bones : 0.0f;
-        };
-        float idx = straight(Joint::IndexProximal, Joint::IndexTip);
-        bool pinching = (f.buttons & wire::kIndexPinch) != 0;
-        if (!pointing_)
-            pointing_ = !pinching && idx >= point_index_on_ && f.grip >= point_curl_on_;
-        else
-            pointing_ = !pinching && idx >= point_index_on_ - 0.05f && f.grip >= point_curl_on_ - 0.1f;
-        if (pointing_) f.gestures |= wire::kIndexPoint;
-    }
     if (palm_held_) f.gestures |= wire::kRecenterHeld;
     {
         // What started or stopped this frame, for the log (which input clicked what).
-        uint8_t up = f.buttons & ~prev_buttons_, gup = f.gestures & ~prev_gestures_, gdown = prev_gestures_ & ~f.gestures;
+        uint8_t up = f.buttons & ~prev_buttons_;
         if (up & wire::kIndexPinch) notes.push_back(rule_click ? "click (pinch rule)" : "click (thumb tap)");
         if (up & wire::kDashboardArmed) notes.push_back("dashboard gesture armed (palm towards you)");
         if ((prev_buttons_ & wire::kDashboardArmed) && !(f.buttons & wire::kDashboardArmed))
             notes.push_back("dashboard gesture disarmed");
         if (up & wire::kMiddlePinch) notes.push_back("middle pinch");
+        if (prev_buttons_ & ~f.buttons & wire::kMiddlePinch) notes.push_back("middle pinch let go");
         if (up & wire::kRingPinch) notes.push_back("ring pinch");
         if (up & wire::kPinkyPinch) notes.push_back("little pinch (right click in the dashboard)");
-        if (gup & wire::kIndexPoint) notes.push_back("pointing on (thumbstick pressed)");
-        if (gdown & wire::kIndexPoint) notes.push_back("pointing off");
         prev_buttons_ = f.buttons;
-        prev_gestures_ = f.gestures;
     }
     ++stats.frames;
     stats.armed_frames += dashboard_.armed();

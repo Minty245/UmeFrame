@@ -293,30 +293,26 @@ public:
             in->CreateScalarComponent(c, (base + "/value").c_str(), &pinch_value_[i], vr::VRScalarType_Absolute,
                                       vr::VRScalarUnits_NormalizedOneSided);
             in->CreateBooleanComponent(c, (base + "/click").c_str(), &pinch_click_[i]);
-            const std::string scroll = base + "_scroll";
-            in->CreateScalarComponent(c, (scroll + "/x").c_str(), &pinch_scroll_x_[i],
-                                      vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedTwoSided);
-            in->CreateScalarComponent(c, (scroll + "/y").c_str(), &pinch_scroll_y_[i],
-                                      vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedTwoSided);
-            in->CreateBooleanComponent(c, (scroll + "/touch").c_str(), &pinch_scroll_touch_[i]);
         }
+        in->CreateScalarComponent(c, "/input/middle_pinch_scroll/x", &pinch_scroll_x_, vr::VRScalarType_Absolute,
+                                  vr::VRScalarUnits_NormalizedTwoSided);
+        in->CreateScalarComponent(c, "/input/middle_pinch_scroll/y", &pinch_scroll_y_, vr::VRScalarType_Absolute,
+                                  vr::VRScalarUnits_NormalizedTwoSided);
+        in->CreateBooleanComponent(c, "/input/middle_pinch_scroll/touch", &pinch_scroll_touch_);
         in->CreateScalarComponent(c, "/input/grip/value", &grip_value_, vr::VRScalarType_Absolute,
                                   vr::VRScalarUnits_NormalizedOneSided);
         in->CreateBooleanComponent(c, "/input/grip/click", &grip_click_);
         in->CreateBooleanComponent(c, "/input/system/click", &system_click_);
         in->CreateBooleanComponent(c, "/input/recenter/click", &recenter_click_);
         in->CreateBooleanComponent(c, "/input/passthrough/click", &passthrough_click_);
-        // Meta's microgestures: thumb tap (also sent as the index pinch by default); swipes = thumbstick flicks.
-        // The stick's click and touch are pointing (index out, others curled), as Steam Link's index_point.
-        in->CreateBooleanComponent(c, "/input/thumb_tap/click", &tap_click_);
+        // Meta's thumb swipes = thumbstick flicks. (A thumb tap clicks as the index pinch.) The stick's click and touch
+        // are never pressed: they're there because games' thumbstick bindings, remapped to it, expect them.
         in->CreateBooleanComponent(c, "/input/ui_primary/click", &ui_primary_);
         in->CreateBooleanComponent(c, "/input/ui_secondary/click", &ui_secondary_);
         in->CreateScalarComponent(c, "/input/ui_scroll/x", &ui_x_, vr::VRScalarType_Absolute,
                                   vr::VRScalarUnits_NormalizedTwoSided);
         in->CreateScalarComponent(c, "/input/ui_scroll/y", &ui_y_, vr::VRScalarType_Absolute,
                                   vr::VRScalarUnits_NormalizedTwoSided);
-        in->CreateBooleanComponent(c, "/input/ui_scroll/click", &ui_click_);
-        in->CreateBooleanComponent(c, "/input/ui_scroll/touch", &ui_touch_);
         in->CreateScalarComponent(c, "/input/swipe/x", &swipe_x_, vr::VRScalarType_Absolute,
                                   vr::VRScalarUnits_NormalizedTwoSided);
         in->CreateScalarComponent(c, "/input/swipe/y", &swipe_y_, vr::VRScalarType_Absolute,
@@ -499,6 +495,9 @@ public:
                 for (auto& j : hs.joints) j.pose = head * j.pose;
                 aim = head * aim;
             }
+            // While a pinch scroll lasts (its glide too), the laser stays on the window being scrolled.
+            const Pose live_aim = aim;
+            aim = laser_hold_.update(live_aim, pinch_scroll_.active(), steady_ns(t));
             // Apply thumb correction to the displayed pose, including held frames.
             thumb_frames_from_bend(hs, thumb_axis_);
             // The device pose: where an Index controller held in this hand would be (games built for Index place their
@@ -612,9 +611,10 @@ public:
             send_bool(system_click_, sys);
             const auto ui = dashboard_input(*w, ui_flags_, side_ == Side::Left ? 0 : 1);
             // Use the capture-time ray. Display prediction changes between draws of the same sample.
-            update_pinch_scroll(*w, marked ? to_pose(w->aim) : aim, stamp.capture_ns, steady_ns(t), room_view);
-            send_bool(ui_primary_, ui & kUiPrimary);
-            send_bool(ui_secondary_, ui & kUiSecondary);
+            update_pinch_scroll(*w, marked ? to_pose(w->aim) : live_aim, stamp.capture_ns, steady_ns(t), room_view);
+            // A pinch that stopped a gliding page doesn't click as well.
+            send_bool(ui_primary_, (ui & kUiPrimary) && !pinch_scroll_.stopping());
+            send_bool(ui_secondary_, (ui & kUiSecondary) && !pinch_scroll_.stopping());
             update_gestures(room_view ? (ui & kUiGestures) : w->gestures, room_view);
             send_bool(recenter_click_, system_button_ && (w->gestures & wire::kRecenterHeld) != 0);
             if (sys != last_system_) log("%s system button %s", serial(), sys ? "DOWN" : "up");
@@ -672,6 +672,7 @@ public:
             send_bool(ui_primary_, false);
             send_bool(ui_secondary_, false);
             reset_pinch_scroll();
+            if (!hold) laser_hold_.reset();
             pt_active_ = false;
             if (!hold && debug_view_ && debug_was_valid_) send_debug(false, {}, {}, {});
             update_gestures(0);
@@ -777,7 +778,6 @@ public:
         grip_offset_mm_ = offset_mm;
         grip_turn_deg_ = turn_deg;
     }
-    void set_point_click(bool on) { point_click_ = on; }
     void set_dashboard(bool open) { dashboard_ = open; }
     // From fht_handview (SteamVR's own answer): known = heard from it lately.
     void set_ui_flags(uint32_t flags) { ui_flags_ = flags; }
@@ -833,7 +833,6 @@ private:
     bool last_system_ = false, system_button_ = true;
     vr::VRInputComponentHandle_t tip_ = vr::k_ulInvalidInputComponentHandle;  // /pose/tip: the laser
     bool game_laser_aim_ = true;  // game_laser: in a game /pose/tip = Meta's pointer ray (else the device pose)
-    bool point_click_ = false;    // pointing_click: pointing also presses the thumbstick (else only touches it)
     bool tip_ok_ = false;
     vr::VRInputComponentHandle_t grip_ = vr::k_ulInvalidInputComponentHandle, xr_grip_ = vr::k_ulInvalidInputComponentHandle,
                                  xr_aim_ = vr::k_ulInvalidInputComponentHandle;
@@ -858,15 +857,21 @@ private:
     std::chrono::steady_clock::time_point gap_start_{};
     const char* gap_why_ = "";
     vr::VRInputComponentHandle_t pinch_value_[4]{}, pinch_click_[4]{};
-    vr::VRInputComponentHandle_t pinch_scroll_x_[4]{}, pinch_scroll_y_[4]{}, pinch_scroll_touch_[4]{};
-    PinchScrollMotion pinch_scroll_[4];
+    vr::VRInputComponentHandle_t pinch_scroll_x_{}, pinch_scroll_y_{}, pinch_scroll_touch_{};
+    PinchScroll pinch_scroll_;
+    LaserHold laser_hold_;
     MetaPinch room_pinch_[4];
+    int64_t scroll_last_ns_ = 0;
     int64_t scroll_ns_ = 0;
     bool scroll_room_ = false;
+    struct {
+        int64_t start_ns = 0;
+        float last_y = 0, path = 0, peak = 0;
+    } drag_;  // the current scroll drag, for the log
     vr::VRInputComponentHandle_t grip_value_{}, grip_click_{}, system_click_{}, recenter_click_{}, passthrough_click_{}, skeleton_{};
     uint32_t ui_flags_ = 0;
-    vr::VRInputComponentHandle_t ui_primary_{}, ui_secondary_{}, ui_x_{}, ui_y_{}, ui_click_{}, ui_touch_{};
-    vr::VRInputComponentHandle_t tap_click_{}, swipe_x_{}, swipe_y_{}, swipe_click_{}, swipe_touch_{};
+    vr::VRInputComponentHandle_t ui_primary_{}, ui_secondary_{}, ui_x_{}, ui_y_{};
+    vr::VRInputComponentHandle_t swipe_x_{}, swipe_y_{}, swipe_click_{}, swipe_touch_{};
     uint8_t last_gestures_ = 0;
     // Inputs go to SteamVR only when they change (SteamVR keeps the last value). Steam Link on the Frame logs a
     // line for every input update of a device type it can't forward ("Unsupported Prop_ControllerType_String"):
@@ -900,12 +905,18 @@ private:
     void reset_pinch_scroll() {
         if (!scroll_ns_) return;
         scroll_ns_ = 0;
-        for (int i = 0; i < 4; ++i) {
-            pinch_scroll_[i].reset();
-            room_pinch_[i].reset();
-            send_scalar(pinch_scroll_y_[i], 0);
-            send_bool(pinch_scroll_touch_[i], false);
-        }
+        if (drag_.start_ns) log_drag("the hand was lost or the dashboard closed");
+        pinch_scroll_.reset();
+        for (auto& p : room_pinch_) p.reset();
+        send_scalar(pinch_scroll_y_, 0);
+        send_bool(pinch_scroll_touch_, false);
+    }
+
+    // One line per scroll drag: how long the pinch held, how far the laser moved and how hard the stick was pushed.
+    void log_drag(const char* why) {
+        log("%s pinch scroll: held %.2f s, laser moved %.0f cm (at 1 m), stick up to %.2f, ended: %s", serial(),
+            (scroll_last_ns_ - drag_.start_ns) * 1e-9, drag_.path * 100, drag_.peak, why);
+        drag_ = {};
     }
 
     void update_pinch_scroll(const wire::Hand& hand, const Pose& aim, int64_t capture_ns, int64_t now_ns, bool room) {
@@ -930,13 +941,17 @@ private:
             for (int i = 0; i < 4; ++i)
                 if (room_pinch_[i].update(measured, tips[i]).click) buttons |= 1 << i;
         }
-        using Sample = PinchScrollMotion::Sample;
         const float y = transform(aim, {0, 0, -1}).y;
-        for (int i = 0; i < 4; ++i) {
-            const auto sample = !fresh ? Sample::Unavailable : (buttons & (1 << i)) ? Sample::Closed : Sample::Open;
-            const auto result = pinch_scroll_[i].update(sample, y, capture_ns, now_ns);
-            send_scalar(pinch_scroll_y_[i], result.axis, 0.004f);
-            send_bool(pinch_scroll_touch_[i], result.active);
+        const auto scroll = pinch_scroll_.update(buttons & 0x0f, fresh, y, capture_ns, now_ns);
+        send_scalar(pinch_scroll_y_, scroll.axis, 0.004f);
+        send_bool(pinch_scroll_touch_, scroll.active);
+        if (pinch_scroll_.dragging()) {
+            if (!drag_.start_ns) drag_ = {now_ns, y, 0, 0};
+            if (fresh) drag_.path += std::fabs(y - drag_.last_y), drag_.last_y = y;
+            drag_.peak = std::max(drag_.peak, std::fabs(scroll.axis));
+            scroll_last_ns_ = now_ns;
+        } else if (drag_.start_ns) {
+            log_drag(pinch_scroll_.coasting() ? "let go moving (glides)" : fresh ? "let go" : "no new hand frames");
         }
     }
 
@@ -955,21 +970,13 @@ private:
             x *= v;
             y *= v;
         }
-        send_bool(tap_click_, !room && (g & wire::kThumbTap) != 0);
         send_scalar(swipe_x_, room ? 0 : x);
         send_scalar(swipe_y_, room ? 0 : y);
         send_scalar(ui_x_, x);
         send_scalar(ui_y_, y);
-        bool point = (g & wire::kIndexPoint) != 0;
-        // Pointing presses the thumbstick only with pointing_click = 1 (Steam Link's way). Off by default: a stick
-        // press while pointing set off other apps' stick-click shortcuts (Framecorder's clip, users 2026-12-08).
-        send_bool(swipe_click_, !room && point && point_click_);
-        send_bool(swipe_touch_, !room && point);
-        send_bool(ui_click_, point && point_click_);
-        send_bool(ui_touch_, point);
-        uint8_t fresh = g & ~last_gestures_ & ~(wire::kIndexPoint | wire::kRecenterHeld);
+        uint8_t fresh = g & ~last_gestures_ & (dir | wire::kThumbTap);
         if (fresh)
-            log("%s microgesture:%s%s%s%s%s", serial(), (fresh & wire::kThumbTap) ? " tap (a)" : "",
+            log("%s microgesture:%s%s%s%s%s", serial(), (fresh & wire::kThumbTap) ? " tap (click)" : "",
                 (fresh & wire::kSwipeUp) ? " stick up" : "", (fresh & wire::kSwipeDown) ? " stick down" : "",
                 (fresh & wire::kSwipeLeft) ? " stick left" : "", (fresh & wire::kSwipeRight) ? " stick right" : "");
         last_gestures_ = g;
@@ -1587,7 +1594,6 @@ private:
             hands_[s]->set_render_model(cfg_.get_string(std::string("render_model_") + (s ? "right" : "left"), model));
             std::string dp = cfg_.get_string("device_pose", "auto");
             hands_[s]->set_game_laser(cfg_.get_string("game_laser", "pointer") != "hand");
-            hands_[s]->set_point_click(cfg_.get_int("pointing_click", 0) != 0);
             auto v3 = [&](const char* key) {
                 Vec3 v{0, 0, 0};
                 std::sscanf(cfg_.get_string(key, "0 0 0").c_str(), "%f %f %f", &v.x, &v.y, &v.z);

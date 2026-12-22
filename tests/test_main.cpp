@@ -31,6 +31,7 @@
 #include "output/hand_processor.h"
 #include "output/sender_clock.h"
 #include "output/packet.h"
+#include "output/pinch_scroll_motion.h"
 #include "output/steamvr_skeleton.h"
 #include "../tools/hand_skin.h"
 #include "../tools/settings/conf_file.h"
@@ -297,6 +298,142 @@ static void test_aim_steep() {
         std::printf("aim: ray %+.0f deg, head %+.0f deg: 0.8 deg of noise twists the laser up to %.1f deg\n", pitch, head_pitch, w);
         CHECK(w < 4.0f);
     }
+}
+
+static void test_pinch_scroll() {
+    const int64_t frame = 33'333'333, display = 8'333'333;
+    struct Run {
+        PinchScroll scroll;
+        PinchScrollMotion::Output out{};
+        int64_t now = 1'000'000'000;
+        float y = 0;
+    };
+    // One tracking frame, shown on four display frames.
+    auto step = [&](Run& r, uint8_t pinches, float dy) {
+        r.y += dy;
+        const int64_t capture = r.now;
+        for (int i = 0; i < 4; ++i) {
+            r.out = r.scroll.update(pinches, i == 0, r.y, capture, r.now);
+            r.now = capture + (i + 1) * display;
+        }
+        r.now = capture + frame;
+    };
+    constexpr uint8_t kIndex = 1, kMiddle = 2, kPinky = 8;
+    auto flick = [&](Run& r, float dy) {
+        step(r, 0, 0);
+        for (int i = 0; i < 5; ++i) step(r, kMiddle, dy);
+    };
+    // Dragging up and down scrolls opposite ways; no pinch, or another finger's, never scrolls.
+    for (float dir : {1.0f, -1.0f}) {
+        Run r;
+        for (int i = 0; i < 5; ++i) step(r, 0, dir * 0.02f);
+        CHECK(!r.out.active && r.out.axis == 0);
+        for (int i = 0; i < 5; ++i) step(r, kIndex | kPinky, dir * 0.02f);
+        CHECK(!r.out.active && r.out.axis == 0);
+        flick(r, dir * 0.02f);
+        CHECK(r.out.active && r.out.axis * dir < -0.3f);
+    }
+    // An unhurried drag (0.3 m/s at 1 m) pushes the stick well over.
+    {
+        Run r;
+        flick(r, 0.01f);
+        CHECK(r.out.axis < -0.55f && r.out.axis > -0.75f);
+    }
+    // Held still, or let go of slowly: nothing scrolls on.
+    {
+        Run r;
+        flick(r, 0);
+        CHECK(r.out.active && r.out.axis == 0);
+        step(r, 0, 0);
+        CHECK(!r.out.active);
+    }
+    // A flick glides, slowing down, and ends by itself.
+    {
+        Run r;
+        flick(r, 0.04f);
+        step(r, 0, 0);
+        float last = r.out.axis;
+        CHECK(r.out.active && last < -0.3f);
+        int frames = 1;
+        for (; r.out.active && frames < 100; ++frames) {
+            step(r, 0, 0);
+            CHECK(r.out.axis >= last);
+            last = r.out.axis;
+        }
+        CHECK(frames > 10 && frames * frame < 800'000'000);  // the laser waits for it
+        CHECK(r.out.axis == 0);
+    }
+    // Any new pinch stops the glide in the same frame: the page doesn't move under a click.
+    for (uint8_t pinch : {kIndex, kPinky, kMiddle}) {
+        Run r;
+        flick(r, 0.04f);
+        step(r, 0, 0);
+        CHECK(r.out.axis < 0);
+        r.out = r.scroll.update(pinch, true, r.y, r.now, r.now);
+        CHECK(r.out.axis == 0);
+        CHECK(r.out.active == (pinch == kMiddle));
+        // That pinch only stops the page; the next one clicks. (A middle pinch grabs it again.)
+        CHECK(r.scroll.stopping() == (pinch != kMiddle));
+        step(r, pinch, 0);
+        CHECK(r.scroll.stopping() == (pinch != kMiddle));
+        step(r, 0, 0);
+        CHECK(!r.scroll.stopping());
+        step(r, kIndex, 0);
+        CHECK(!r.scroll.stopping());
+    }
+    // A second pinch while dragging doesn't interrupt the drag, and one already held doesn't stop the glide.
+    {
+        Run r;
+        flick(r, 0.04f);
+        step(r, kMiddle | kPinky, 0.04f);
+        CHECK(r.out.axis < -0.3f);
+        step(r, kPinky, 0.04f);
+        CHECK(r.out.active && r.out.axis < 0);
+    }
+    // Losing the hand stops a drag, and reset() stops a glide.
+    {
+        Run r;
+        flick(r, 0.04f);
+        r.out = r.scroll.update(0, false, r.y, r.now, r.now + 100'000'000);
+        CHECK(!r.out.active);
+        Run g;
+        flick(g, 0.04f);
+        step(g, 0, 0);
+        g.scroll.reset();
+        g.out = g.scroll.update(0, false, g.y, g.now, g.now);
+        CHECK(!g.out.active && g.out.axis == 0);
+    }
+}
+
+static void test_laser_hold() {
+    LaserHold h;
+    const int64_t ms = 1'000'000;
+    auto live = [](float deg) {
+        const float r = deg * 3.14159265f / 360;
+        return Pose{{0, deg * 0.01f, 0}, {std::cos(r), std::sin(r), 0, 0}};
+    };
+    auto pitch = [](const Pose& p) { return 2 * std::atan2(p.orientation.x, p.orientation.w) * 180 / 3.14159265f; };
+    CHECK_NEAR(pitch(h.update(live(5), false, 0)), 5, 0.01);
+    // Held through the whole scroll, however far the hand goes.
+    for (int i = 0; i < 100; ++i) {
+        const Pose p = h.update(live(10 + i * 0.5f), true, i * 10 * ms);
+        CHECK_NEAR(pitch(p), 10, 0.01);
+        CHECK_NEAR(p.position.y, 0.10f, 1e-5);
+    }
+    // Then back to the hand smoothly, within 80 ms.
+    float last = 10;
+    for (int i = 0; i <= 20; ++i) {
+        const float a = pitch(h.update(live(60), false, (1000 + i * 10) * ms));
+        CHECK(a >= last - 0.01f && a - last < 12);
+        last = a;
+    }
+    CHECK_NEAR(last, 60, 0.01);
+    // Scrolling again while it eases back holds it where it's shown, with no jump.
+    h.update(live(0), true, 2000 * ms);
+    h.update(live(40), false, 2010 * ms);
+    const float mid = pitch(h.update(live(40), false, 2050 * ms));
+    CHECK(mid > 5 && mid < 35);
+    CHECK_NEAR(pitch(h.update(live(40), true, 2060 * ms)), mid, 0.01);
 }
 
 static void test_dashboard() {
@@ -2489,6 +2626,8 @@ int main() {
     test_aim();
     test_aim_roll();
     test_aim_steep();
+    test_pinch_scroll();
+    test_laser_hold();
     test_dashboard();
     test_one_euro();
     test_hand_reconstructor();

@@ -133,15 +133,6 @@
       "type": "pose",
       "binding_image_point": [34, 18]
     },
-    "/input/thumb_tap": {
-      "type": "button",
-      "click": true,
-      "binding_image_point": [
-        14,
-        42
-      ],
-      "order": 6
-    },
       "/input/ui_primary": {
         "type": "button",
         "click": true,
@@ -162,37 +153,17 @@
       },
       "/input/ui_scroll": {
         "type": "joystick",
-        "click": true,
-        "touch": true,
         "binding_image_point": [
           32,
           59
         ],
         "order": 11
       },
-    "/input/index_pinch_scroll": {
-      "type": "joystick",
-      "touch": true,
-      "binding_image_point": [34, 40],
-      "order": 12
-    },
     "/input/middle_pinch_scroll": {
       "type": "joystick",
       "touch": true,
       "binding_image_point": [46, 40],
       "order": 13
-    },
-    "/input/ring_pinch_scroll": {
-      "type": "joystick",
-      "touch": true,
-      "binding_image_point": [57, 40],
-      "order": 14
-    },
-    "/input/pinky_pinch_scroll": {
-      "type": "joystick",
-      "touch": true,
-      "binding_image_point": [68, 40],
-      "order": 15
     },
     "/input/passthrough": {
       "type": "button",

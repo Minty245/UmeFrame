@@ -8,7 +8,7 @@ namespace fht {
 
 // One byte per hand in the packet's reserved bits. Old receivers still see released game controls.
 constexpr uint8_t kUiPrimary = 0x40, kUiSecondary = 0x80;
-constexpr uint8_t kUiGestures = wire::kSwipeLeft | wire::kSwipeRight | wire::kSwipeUp | wire::kSwipeDown | wire::kIndexPoint;
+constexpr uint8_t kUiGestures = wire::kSwipeLeft | wire::kSwipeRight | wire::kSwipeUp | wire::kSwipeDown;
 inline uint8_t dashboard_input(const wire::Hand& h, uint32_t flags, int side) {
     if (!h.tracked) return 0;
     if (flags & wire::kRoomView) return static_cast<uint8_t>(flags >> (8 + 8 * side));
