@@ -1047,6 +1047,24 @@ static void test_processor_hybrid_pinch() {
     CHECK(f.pinch[0] > 0.99f);
     f = frame(150, 0, 0);  // apart: ends by the rule
     CHECK((f.buttons & wire::kIndexPinch) == 0);
+
+    // The middle pinch: clicks at its start (8), stays down while held, and its end (9) alone never clicks.
+    auto middle = [&](int ms, bool closed, int gesture) {
+        HandState h = make_synthetic_hand(Side::Right, at, {0, 0}, ms * 1'000'000LL);
+        if (closed)
+            for (int k = 0; k < 2; ++k)
+                h.joints[static_cast<int>(Joint::MiddleTip) - k].pose.position = h.joints[static_cast<int>(Joint::ThumbTip) - k].pose.position;
+        h.gesture = gesture;
+        h.gesture_model = true;
+        return (proc.process(h, head).buttons & wire::kMiddlePinch) != 0;
+    };
+    CHECK(!middle(1000, false, 0));
+    CHECK(!middle(1030, true, 0));
+    CHECK(!middle(1060, true, 9));
+    CHECK(!middle(1090, false, 0));
+    CHECK(middle(2000, true, 8));
+    for (int ms = 2030; ms < 4000; ms += 30) CHECK(middle(ms, true, 0));
+    CHECK(!middle(4000, false, 9));
 }
 
 static void test_processor_dashboard() {

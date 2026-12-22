@@ -126,7 +126,9 @@ HandFrame HandProcessor::process(const HandState& in, const Pose& head) {
         if (hybrid_pinch_ && in.gesture_model) {
             // Meta's hybrid mode: an index (middle) pinch only starts once the microgesture model also says
             // PinchStart (MiddlePinchStart), so a thumb swipe along the finger doesn't click; it ends by the rule.
-            const int start_gesture[2] = {6, 9};
+            // Places in the model's output list. Meta's own number for MiddlePinchStart is 9, but the list skips 8:
+            // 9 here is its end (middle pinches only clicked as they let go, up to 1.2.0).
+            const int start_gesture[2] = {6, 8};
             for (int i = 0; i < 2; ++i) {
                 if (in.gesture == start_gesture[i]) ml_start_until_[i] = in.timestamp_ns + int64_t(hybrid_window_ms_) * 1000000;
                 bool was = hybrid_on_[i];

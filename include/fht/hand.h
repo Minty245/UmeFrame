@@ -32,7 +32,7 @@ struct HandState {
     bool tracked = false;      // false = no hand this frame (or confidence too low)
     float confidence = 0.0f;   // 0-1, from the backend
     int64_t timestamp_ns = 0;  // camera exposure time, CLOCK_MONOTONIC
-    int gesture = 0;           // a microgesture that happened this frame (Meta's MicrogestureType 1-9), 0 = none
+    int gesture = 0;           // a microgesture that happened this frame (place in the model's output list, see MicroGestures::name), 0 = none
     bool gesture_model = false;  // Meta's microgesture model is running for this hand (gesture can be PinchStart)
     bool pose_only = false;  // a marginal measurement may move the skeleton, never actuate a control
     std::array<JointPose, kJointCount> joints{};  // in the HMD (head) frame unless stated otherwise
