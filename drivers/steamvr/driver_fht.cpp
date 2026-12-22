@@ -38,6 +38,7 @@
 #include "common/pacing.h"
 #include "common/udp.h"
 #include "fht/debug_view.h"
+#include "gestures/gestures.h"
 #include "output/controller_handover.h"
 #include "output/display_timing.h"
 #include "output/display_velocity.h"
@@ -45,6 +46,7 @@
 #include "output/room_view_gate.h"
 #include "output/short_hand_hold.h"
 #include "output/packet.h"
+#include "output/pinch_scroll_motion.h"
 #include "output/sender_clock.h"
 #include "output/steamvr_skeleton.h"
 
@@ -291,6 +293,12 @@ public:
             in->CreateScalarComponent(c, (base + "/value").c_str(), &pinch_value_[i], vr::VRScalarType_Absolute,
                                       vr::VRScalarUnits_NormalizedOneSided);
             in->CreateBooleanComponent(c, (base + "/click").c_str(), &pinch_click_[i]);
+            const std::string scroll = base + "_scroll";
+            in->CreateScalarComponent(c, (scroll + "/x").c_str(), &pinch_scroll_x_[i],
+                                      vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedTwoSided);
+            in->CreateScalarComponent(c, (scroll + "/y").c_str(), &pinch_scroll_y_[i],
+                                      vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedTwoSided);
+            in->CreateBooleanComponent(c, (scroll + "/touch").c_str(), &pinch_scroll_touch_[i]);
         }
         in->CreateScalarComponent(c, "/input/grip/value", &grip_value_, vr::VRScalarType_Absolute,
                                   vr::VRScalarUnits_NormalizedOneSided);
@@ -603,6 +611,8 @@ public:
             bool sys = system_button_ && (w->buttons & wire::kSystem) != 0;
             send_bool(system_click_, sys);
             const auto ui = dashboard_input(*w, ui_flags_, side_ == Side::Left ? 0 : 1);
+            // Use the capture-time ray. Display prediction changes between draws of the same sample.
+            update_pinch_scroll(*w, marked ? to_pose(w->aim) : aim, stamp.capture_ns, steady_ns(t), room_view);
             send_bool(ui_primary_, ui & kUiPrimary);
             send_bool(ui_secondary_, ui & kUiSecondary);
             update_gestures(room_view ? (ui & kUiGestures) : w->gestures, room_view);
@@ -661,6 +671,7 @@ public:
             send_bool(passthrough_click_, false);
             send_bool(ui_primary_, false);
             send_bool(ui_secondary_, false);
+            reset_pinch_scroll();
             pt_active_ = false;
             if (!hold && debug_view_ && debug_was_valid_) send_debug(false, {}, {}, {});
             update_gestures(0);
@@ -847,6 +858,11 @@ private:
     std::chrono::steady_clock::time_point gap_start_{};
     const char* gap_why_ = "";
     vr::VRInputComponentHandle_t pinch_value_[4]{}, pinch_click_[4]{};
+    vr::VRInputComponentHandle_t pinch_scroll_x_[4]{}, pinch_scroll_y_[4]{}, pinch_scroll_touch_[4]{};
+    PinchScrollMotion pinch_scroll_[4];
+    MetaPinch room_pinch_[4];
+    int64_t scroll_ns_ = 0;
+    bool scroll_room_ = false;
     vr::VRInputComponentHandle_t grip_value_{}, grip_click_{}, system_click_{}, recenter_click_{}, passthrough_click_{}, skeleton_{};
     uint32_t ui_flags_ = 0;
     vr::VRInputComponentHandle_t ui_primary_{}, ui_secondary_{}, ui_x_{}, ui_y_{}, ui_click_{}, ui_touch_{};
@@ -859,9 +875,9 @@ private:
     std::unordered_map<vr::VRInputComponentHandle_t, float> sent_;
     // Analog values (pinch strengths, grip) wobble a little every frame: skip steps under 2%, but always send
     // 0 and 1 so a full press or release is never held back.
-    void send_scalar(vr::VRInputComponentHandle_t h, float v) {
+    void send_scalar(vr::VRInputComponentHandle_t h, float v, float epsilon = 0.02f) {
         auto it = sent_.find(h);
-        if (it != sent_.end() && (it->second == v || (std::fabs(v - it->second) < 0.02f && v > 0.0f && v < 1.0f)))
+        if (it != sent_.end() && (it->second == v || (std::fabs(v - it->second) < epsilon && v > 0.0f && v < 1.0f)))
             return;
         sent_[h] = v;
         vr::VRDriverInput()->UpdateScalarComponent(h, v, 0);
@@ -881,6 +897,49 @@ public:
         swipe_accel_start_ = std::clamp(start, 0.0f, 1.0f);
     }
 private:
+    void reset_pinch_scroll() {
+        if (!scroll_ns_) return;
+        scroll_ns_ = 0;
+        for (int i = 0; i < 4; ++i) {
+            pinch_scroll_[i].reset();
+            room_pinch_[i].reset();
+            send_scalar(pinch_scroll_y_[i], 0);
+            send_bool(pinch_scroll_touch_[i], false);
+        }
+    }
+
+    void update_pinch_scroll(const wire::Hand& hand, const Pose& aim, int64_t capture_ns, int64_t now_ns, bool room) {
+        const bool dashboard = shown_known_ ? shown_dash_ : dashboard_;
+        if (!dashboard || (hand.buttons & (wire::kDashboardArmed | wire::kPassthrough)) ||
+            (hand.gestures & wire::kRecenterHeld)) {
+            reset_pinch_scroll();
+            return;
+        }
+        if (room != scroll_room_ || capture_ns < scroll_ns_) reset_pinch_scroll();
+        scroll_room_ = room;
+        const bool fresh = !(hand.flags & wire::kHeldSample) && capture_ns > scroll_ns_;
+        if (fresh) scroll_ns_ = capture_ns;
+        if (!scroll_ns_) return;
+
+        // Room View releases game buttons. Recover only the dashboard pinch from the tracked joints.
+        uint8_t buttons = hand.buttons;
+        if (room && fresh) {
+            constexpr Joint tips[] = {Joint::IndexTip, Joint::MiddleTip, Joint::RingTip, Joint::LittleTip};
+            const auto measured = to_hand_state(hand);
+            buttons = 0;
+            for (int i = 0; i < 4; ++i)
+                if (room_pinch_[i].update(measured, tips[i]).click) buttons |= 1 << i;
+        }
+        using Sample = PinchScrollMotion::Sample;
+        const float y = transform(aim, {0, 0, -1}).y;
+        for (int i = 0; i < 4; ++i) {
+            const auto sample = !fresh ? Sample::Unavailable : (buttons & (1 << i)) ? Sample::Closed : Sample::Open;
+            const auto result = pinch_scroll_[i].update(sample, y, capture_ns, now_ns);
+            send_scalar(pinch_scroll_y_[i], result.axis, 0.004f);
+            send_bool(pinch_scroll_touch_[i], result.active);
+        }
+    }
+
     void update_gestures(uint8_t g, bool room = false) {
         float x = (g & wire::kSwipeRight) ? 1.0f : (g & wire::kSwipeLeft) ? -1.0f : 0.0f;
         float y = (g & wire::kSwipeUp) ? 1.0f : (g & wire::kSwipeDown) ? -1.0f : 0.0f;
