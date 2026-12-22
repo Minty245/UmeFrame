@@ -264,6 +264,41 @@ static void test_aim_roll() {
     }
 }
 
+// Pointing near straight up or down: tracking noise must not spin the laser pose.
+static void test_aim_steep() {
+    const float deg = 3.14159265f / 180.0f;
+    // Turns the whole arm (hand and shoulder line) to `pitch` above the horizontal; the head looks `head_pitch` up.
+    auto worst_twist = [&](float pitch, float head_pitch) {
+        AimSettings s = AimSettings::from(Config{});  // as the tracker runs it: no smoothing to hide the noise
+        s.hand_blend = 1;  // the ray is the back of the hand's direction, so the test sets it exactly
+        AimRay a{s};
+        const Pose head{{0, 1.6f, 0}, {std::cos(head_pitch * deg / 2), std::sin(head_pitch * deg / 2), 0, 0}};
+        Quat last{};
+        float worst = 0;
+        for (int i = 0; i < 200; ++i) {
+            // Up to 0.4 degrees of noise around the ray, in every direction.
+            const float n = 0.4f * deg, ph = i * 2.4f;
+            Vec3 f{n * std::cos(ph), std::sin(pitch * deg + n * std::sin(ph)), -std::cos(pitch * deg + n * std::sin(ph))};
+            f = normalize(f);
+            HandState h = flat_hand(Side::Right, {0.2f, 1.3f, -0.4f}, 1000000000 + i * 33333333LL);
+            const Vec3 wrist = h.pos(Joint::Wrist);
+            h.joints[static_cast<int>(Joint::IndexProximal)].pose.position = wrist + f * 0.09f;
+            for (auto& j : h.joints) j.pose.position = transform(inverse(head), j.pose.position);
+            a.set_room_head(true, head);
+            const Quat q = head.orientation * a.update(h, Pose{}).orientation;
+            CHECK(dot(rotate(q, {0, 0, -1}), f) > 0.9999f);
+            if (i) worst = std::max(worst, std::acos(std::clamp(dot(rotate(last, {1, 0, 0}), rotate(q, {1, 0, 0})), -1.0f, 1.0f)) / deg);
+            last = q;
+        }
+        return worst;
+    };
+    for (auto [pitch, head_pitch] : {std::pair{0.f, 0.f}, {-60.f, -20.f}, {-75.f, -30.f}, {-85.f, -45.f}, {-90.f, 0.f}, {90.f, 80.f}, {88.f, 90.f}}) {
+        const float w = worst_twist(pitch, head_pitch);
+        std::printf("aim: ray %+.0f deg, head %+.0f deg: 0.8 deg of noise twists the laser up to %.1f deg\n", pitch, head_pitch, w);
+        CHECK(w < 4.0f);
+    }
+}
+
 static void test_dashboard() {
     DashboardSettings s;
     s.hand = 0;  // left
@@ -2385,6 +2420,7 @@ int main() {
     test_meta_pinch();
     test_aim();
     test_aim_roll();
+    test_aim_steep();
     test_dashboard();
     test_one_euro();
     test_hand_reconstructor();
