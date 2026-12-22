@@ -322,6 +322,19 @@ struct Page::Impl {
                                cur, {{"0.2", "Shoulders"}, {"1", "Hands"}});
                 if (cur.empty()) l.note = "handtracking.conf has aim_hand_blend = " + ab;
                 rows.push_back(l);
+                bool cs = flag(File::Tracker, "click_sound", false);
+                rows.push_back(toggle("click_sound", "Click sounds", "A tick when a pinch clicks, a softer tone once it's held",
+                                      cs));
+                if (cs) {
+                    std::string v = value(File::Tracker, "click_sound_volume", "0.5");
+                    double vv = std::atof(v.c_str());
+                    std::string cv_cur = std::fabs(vv - 0.25) < 0.01 ? "0.25" : std::fabs(vv - 0.5) < 0.01 ? "0.5"
+                                       : std::fabs(vv - 1.0) < 0.01 ? "1" : "";
+                    Row cv = choice("click_sound_volume", "Click volume", "How loud the click sounds are", cv_cur,
+                                    {{"0.25", "Quiet"}, {"0.5", "Medium"}, {"1", "Loud"}});
+                    if (cv_cur.empty()) cv.note = "handtracking.conf has click_sound_volume = " + v;
+                    rows.push_back(cv);
+                }
             }
             if (!rows.empty()) rows.back().last = true;
         }
@@ -402,7 +415,7 @@ struct Page::Impl {
         }
         static const std::map<std::string, bool> kDefaults = {
             {"debug_skeleton", false}, {"palm_pinch_recenter", true},
-            {"passthrough_pinch", true}, {"suppress_game_input_in_room_view", false}};
+            {"passthrough_pinch", true}, {"suppress_game_input_in_room_view", false}, {"click_sound", false}};
         auto it = kDefaults.find(key);
         if (it == kDefaults.end()) return;
         set(key, flag(file_of(key), key, it->second) ? "0" : "1");
