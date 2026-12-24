@@ -23,10 +23,10 @@ bool MetaDetector::load(const std::string& path, int threads, const std::string&
         auto bb = std::make_shared<Backbone>();
         // Two threads: the two searched cameras side by side (the empty slots cost nothing, split_net.h).
         if (!Backbone::precision_of(backbone, p))
-            how += " (umetrack_backbone = " + backbone + " isn't onnx, ncnn_fp16 or ncnn_int8)";
+            how += " (umetrack_backbone = " + backbone + " isn't onnx, ncnn_fp16, ncnn_int8 or cdsp_hmx)";
         else if (bb->load(base + (p == Backbone::Precision::Int8 ? "_backbone_int8" : "_backbone"), p, 2, e) &&
                  net_.load_split(bb, base + "_head.onnx", threads, e))
-            how = "ncnn (" + backbone + ") + ONNX Runtime";
+            how = (p == Backbone::Precision::CdspHmx ? "CDSP HMX (" : "ncnn (") + backbone + ") + ONNX Runtime";
         else
             how += " (" + e + ")";
     }

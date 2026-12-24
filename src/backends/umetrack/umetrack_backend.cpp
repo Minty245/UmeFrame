@@ -281,14 +281,14 @@ public:
             auto bb = std::make_shared<Backbone>();
             bool ok = false;
             if (!Backbone::precision_of(backbone_mode_, p))
-                e = "not onnx, ncnn_fp16 or ncnn_int8";
+                e = "not onnx, ncnn_fp16, ncnn_int8 or cdsp_hmx";
             else
                 ok = bb->load(prefix + (p == Backbone::Precision::Int8 ? "backbone_int8" : "backbone"), p, threads, e) &&
                      net_[0].load_split(bb, prefix + "1view_head.onnx", threads, e) &&
                      net_[1].load_split(bb, prefix + "2view_head.onnx", threads, e);
             if (ok) {
-                std::fprintf(stderr, "fht-trackerd: umetrack: image backbone in ncnn (%s), the rest in ONNX Runtime\n",
-                             backbone_mode_.c_str());
+                std::fprintf(stderr, "fht-trackerd: umetrack: image backbone in %s (%s), the rest in ONNX Runtime\n",
+                             p == Backbone::Precision::CdspHmx ? "CDSP HMX" : "ncnn", backbone_mode_.c_str());
             } else {
                 std::fprintf(stderr, "fht-trackerd: umetrack: umetrack_backbone = %s: %s; the whole network runs in ONNX Runtime\n",
                              backbone_mode_.c_str(), e.c_str());

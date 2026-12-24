@@ -6,6 +6,8 @@
 #include <future>
 #include <mutex>
 
+#include "backends/cdsp_hmx_backbone.h"
+
 #ifdef FHT_WITH_NCNN
 #include <ncnn/net.h>
 #endif
@@ -16,24 +18,35 @@ bool Backbone::precision_of(const std::string& mode, Precision& p) {
     if (mode == "ncnn_int8") p = Precision::Int8;
     else if (mode == "ncnn_fp16") p = Precision::Fp16;
     else if (mode == "ncnn_fp32") p = Precision::Fp32;
+    else if (mode == "cdsp_hmx") p = Precision::CdspHmx;
     else return false;
     return true;
 }
 
-#ifdef FHT_WITH_NCNN
 struct Backbone::Impl {
+    std::unique_ptr<CdspHmxBackbone> cdsp;
+#ifdef FHT_WITH_NCNN
     ncnn::Net net;
     int threads = 1;
     int in = 0, out = 0;  // blob indices
     std::mutex black_m;
     ncnn::Mat black;      // features of an all-black crop of black_h x black_w, once worked out
     int black_h = 0, black_w = 0;
+#endif
 };
 
 Backbone::Backbone() : impl_(std::make_unique<Impl>()) {}
 Backbone::~Backbone() = default;
 
 bool Backbone::load(const std::string& files, Precision precision, int threads, std::string& error) {
+    if (precision == Precision::CdspHmx) {
+        auto c = std::make_unique<CdspHmxBackbone>();
+        if (!c->load(files, error)) return false;
+        impl_->cdsp = std::move(c);
+        return true;
+    }
+#ifdef FHT_WITH_NCNN
+    impl_->cdsp.reset();
     ncnn::Option& o = impl_->net.opt;
     o.num_threads = 1;  // each crop on one thread; crops run side by side (run())
     o.lightmode = true;
@@ -57,9 +70,17 @@ bool Backbone::load(const std::string& files, Precision precision, int threads, 
     impl_->out = outs[0];
     impl_->threads = std::max(1, threads);
     return true;
+#else
+    (void)files;
+    (void)threads;
+    error = "this build has no ncnn (frame_install.sh builds it: installer/build_ncnn.sh)";
+    return false;
+#endif
 }
 
 bool Backbone::run(const float* crops, int n, int h, int w, Tensor& features, std::string& error, const bool* active) {
+    if (impl_->cdsp) return impl_->cdsp->run(crops, n, h, w, features, error);
+#ifdef FHT_WITH_NCNN
     const size_t px = static_cast<size_t>(h) * w;
     std::vector<ncnn::Mat> out(static_cast<size_t>(n));
     auto infer = [&](const float* crop, ncnn::Mat& result) {
@@ -117,20 +138,17 @@ bool Backbone::run(const float* crops, int n, int h, int w, Tensor& features, st
             dst += oh * ow;
         }
     return true;
-}
 #else
-struct Backbone::Impl {};
-Backbone::Backbone() = default;
-Backbone::~Backbone() = default;
-bool Backbone::load(const std::string&, Precision, int, std::string& error) {
-    error = "this build has no ncnn (frame_install.sh builds it: installer/build_ncnn.sh)";
-    return false;
-}
-bool Backbone::run(const float*, int, int, int, Tensor&, std::string& error, const bool*) {
+    (void)crops;
+    (void)n;
+    (void)h;
+    (void)w;
+    (void)features;
+    (void)active;
     error = "no ncnn";
     return false;
-}
 #endif
+}
 
 bool SplitNet::load_split(std::shared_ptr<Backbone> backbone, const std::string& head_path, int threads,
                           std::string& error) {
