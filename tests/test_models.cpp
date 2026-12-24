@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "backends/mediapipe/mp_hands.h"
+#include "backends/split_net.h"
 
 using namespace fht::mediapipe;
 
@@ -78,7 +79,20 @@ static void compare(bool lite) {
     CHECK(std::fabs(la.right_score - lb.right_score) < 0.03f);
 }
 
+static void test_backbone_cdsp_precision() {
+    fht::Backbone::Precision p = fht::Backbone::Precision::Int8;
+    CHECK(fht::Backbone::precision_of("cdsp_hmx", p));
+    CHECK(p == fht::Backbone::Precision::CdspHmx);
+    CHECK(fht::Backbone::precision_of("ncnn_fp16", p) && p == fht::Backbone::Precision::Fp16);
+    CHECK(!fht::Backbone::precision_of("unknown_mode", p));
+    fht::Backbone bb;
+    std::string err;
+    CHECK(!bb.load("/nonexistent/umetrack_backbone", fht::Backbone::Precision::CdspHmx, 2, err));
+    CHECK(!err.empty());
+}
+
 int main() {
+    test_backbone_cdsp_precision();
 #ifdef FHT_WITH_NCNN
     compare(true);
     compare(false);

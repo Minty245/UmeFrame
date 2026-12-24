@@ -1,7 +1,9 @@
 #include "backends/split_net.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <future>
 #include <mutex>
@@ -23,8 +25,19 @@ bool Backbone::precision_of(const std::string& mode, Precision& p) {
     return true;
 }
 
+#ifdef FHT_WITH_NCNN
+namespace {
+constexpr int kCdspMaxConsecutiveFailures = 3;
+}  // namespace
+#endif
+
 struct Backbone::Impl {
     std::unique_ptr<CdspHmxBackbone> cdsp;
+    std::atomic<bool> cdsp_active{false};
+    std::atomic<int> cdsp_failures{0};
+    std::string cdsp_files;
+    int cdsp_fallback_threads = 1;
+    std::mutex cdsp_fb_m;
 #ifdef FHT_WITH_NCNN
     ncnn::Net net;
     int threads = 1;
@@ -32,6 +45,38 @@ struct Backbone::Impl {
     std::mutex black_m;
     ncnn::Mat black;      // features of an all-black crop of black_h x black_w, once worked out
     int black_h = 0, black_w = 0;
+
+    bool load_ncnn(const std::string& files, Precision precision, int nthreads, std::string& error) {
+        net.clear();
+        {
+            std::lock_guard<std::mutex> lk(black_m);
+            black.release();
+            black_h = black_w = 0;
+        }
+        ncnn::Option& o = net.opt;
+        o.num_threads = 1;  // each crop on one thread; crops run side by side (run())
+        o.lightmode = true;
+        o.use_vulkan_compute = false;
+        bool half = precision != Precision::Fp32;  // int8 too: what isn't int8 runs in fp16 (ncnn's default)
+        o.use_fp16_packed = o.use_fp16_storage = o.use_fp16_arithmetic = half;
+        o.use_bf16_storage = false;
+        o.use_int8_inference = precision == Precision::Int8;
+        if (net.load_param((files + ".ncnn.param").c_str()) != 0 ||
+            net.load_model((files + ".ncnn.bin").c_str()) != 0) {
+            error = files + ".ncnn.param/.bin didn't load";
+            return false;
+        }
+        const std::vector<int>& ins = net.input_indexes();
+        const std::vector<int>& outs = net.output_indexes();
+        if (ins.size() != 1 || outs.size() != 1) {
+            error = files + ".ncnn.param: expected one input and one output";
+            return false;
+        }
+        in = ins[0];
+        out = outs[0];
+        threads = std::max(1, nthreads);
+        return true;
+    }
 #endif
 };
 
@@ -43,33 +88,16 @@ bool Backbone::load(const std::string& files, Precision precision, int threads, 
         auto c = std::make_unique<CdspHmxBackbone>();
         if (!c->load(files, error)) return false;
         impl_->cdsp = std::move(c);
+        impl_->cdsp_files = files;
+        impl_->cdsp_fallback_threads = std::max(1, threads);
+        impl_->cdsp_failures.store(0, std::memory_order_relaxed);
+        impl_->cdsp_active.store(true, std::memory_order_release);
         return true;
     }
 #ifdef FHT_WITH_NCNN
+    impl_->cdsp_active.store(false, std::memory_order_release);
     impl_->cdsp.reset();
-    ncnn::Option& o = impl_->net.opt;
-    o.num_threads = 1;  // each crop on one thread; crops run side by side (run())
-    o.lightmode = true;
-    o.use_vulkan_compute = false;
-    bool half = precision != Precision::Fp32;  // int8 too: what isn't int8 runs in fp16 (ncnn's default)
-    o.use_fp16_packed = o.use_fp16_storage = o.use_fp16_arithmetic = half;
-    o.use_bf16_storage = false;
-    o.use_int8_inference = precision == Precision::Int8;
-    if (impl_->net.load_param((files + ".ncnn.param").c_str()) != 0 ||
-        impl_->net.load_model((files + ".ncnn.bin").c_str()) != 0) {
-        error = files + ".ncnn.param/.bin didn't load";
-        return false;
-    }
-    const std::vector<int>& ins = impl_->net.input_indexes();
-    const std::vector<int>& outs = impl_->net.output_indexes();
-    if (ins.size() != 1 || outs.size() != 1) {
-        error = files + ".ncnn.param: expected one input and one output";
-        return false;
-    }
-    impl_->in = ins[0];
-    impl_->out = outs[0];
-    impl_->threads = std::max(1, threads);
-    return true;
+    return impl_->load_ncnn(files, precision, threads, error);
 #else
     (void)files;
     (void)threads;
@@ -79,7 +107,42 @@ bool Backbone::load(const std::string& files, Precision precision, int threads, 
 }
 
 bool Backbone::run(const float* crops, int n, int h, int w, Tensor& features, std::string& error, const bool* active) {
-    if (impl_->cdsp) return impl_->cdsp->run(crops, n, h, w, features, error);
+    if (impl_->cdsp_active.load(std::memory_order_acquire)) {
+        if (impl_->cdsp->run(crops, n, h, w, features, error, active)) {
+            impl_->cdsp_failures.store(0, std::memory_order_relaxed);
+            return true;
+        }
+#ifdef FHT_WITH_NCNN
+        bool switched = false;
+        {
+            std::lock_guard<std::mutex> lk(impl_->cdsp_fb_m);
+            if (!impl_->cdsp_active.load(std::memory_order_relaxed)) {
+                switched = true;  // another thread already fell back to CPU
+            } else {
+                const int fails = impl_->cdsp_failures.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (fails >= kCdspMaxConsecutiveFailures) {
+                    std::string fb_err;
+                    if (impl_->load_ncnn(impl_->cdsp_files, Precision::Fp16, impl_->cdsp_fallback_threads, fb_err)) {
+                        std::fprintf(stderr,
+                                     "fht-trackerd: cdsp_hmx: %d consecutive failures (%s); falling back to CPU ncnn_fp16\n",
+                                     fails, error.c_str());
+                        impl_->cdsp_active.store(false, std::memory_order_release);
+                        switched = true;
+                    } else {
+                        std::fprintf(stderr,
+                                     "fht-trackerd: cdsp_hmx: %d consecutive failures (%s); CPU ncnn_fp16 fallback failed (%s)\n",
+                                     fails, error.c_str(), fb_err.c_str());
+                    }
+                }
+            }
+        }
+        if (!switched) return false;
+        error.clear();
+        // Fall through to run this frame on CPU ncnn_fp16.
+#else
+        return false;
+#endif
+    }
 #ifdef FHT_WITH_NCNN
     const size_t px = static_cast<size_t>(h) * w;
     std::vector<ncnn::Mat> out(static_cast<size_t>(n));

@@ -427,10 +427,11 @@ struct CdspHmxBackbone::Impl {
     uint32_t uploaded_gen = 0;
     int built_h = 0, built_w = 0;
     int out_c = 0, out_h = 0, out_w = 0;
-    // Cached all-black crop output (same optimization as ncnn Backbone)
+    // Cached inactive / all-black crop output (same optimization as ncnn Backbone)
     std::mutex black_m;
     std::vector<float> black_feat;
     int black_h = 0, black_w = 0;
+    int black_oc = 0, black_oh = 0, black_ow = 0;
 
     // Compile graph & upload packed FP16 weights for input size (h, w). Called under dev.mutex().
     bool build_and_upload_locked(int in_h, int in_w, std::string& error) {
@@ -716,26 +717,44 @@ bool CdspHmxBackbone::load(const std::string& files, std::string& error) {
     return true;
 }
 
-bool CdspHmxBackbone::run(const float* crops, int n, int h, int w, Tensor& features, std::string& error) {
+bool CdspHmxBackbone::run(const float* crops, int n, int h, int w, Tensor& features, std::string& error,
+                          const bool* active) {
     if (n <= 0 || h <= 0 || w <= 0) {
         error = "cdsp_hmx: invalid input shape";
         return false;
     }
     const size_t px = static_cast<size_t>(h) * w;
 
-    // Identify non-black crops vs all-black crops (exact same optimization as ncnn Backbone)
+    // Identify active vs inactive slots: when `active` is supplied (e.g. MetaDetector's 4-slot input),
+    // skip inactive slots directly without scanning every pixel; otherwise fall back to all-zero detection.
     std::vector<int> todo;
-    bool black_needed = false;
-    bool have_black = false;
+    todo.reserve(static_cast<size_t>(n));
+    std::vector<float> local_black;
+    int black_oc = 0, black_oh = 0, black_ow = 0;
+    int black_todo_idx = -1;
     {
         std::lock_guard<std::mutex> lk(impl_->black_m);
-        have_black = !impl_->black_feat.empty() && impl_->black_h == h && impl_->black_w == w;
+        const bool have_black = !impl_->black_feat.empty() && impl_->black_h == h && impl_->black_w == w;
         for (int k = 0; k < n; ++k) {
-            const float* c = crops + k * px;
-            if (std::all_of(c, c + px, [](float v) { return v == 0.0f; })) {
-                if (have_black) continue;
-                if (!black_needed) {
-                    black_needed = true;
+            bool inactive = false;
+            if (active) {
+                inactive = !active[k];
+            } else {
+                const float* c = crops + static_cast<size_t>(k) * px;
+                inactive = std::all_of(c, c + px, [](float v) { return v == 0.0f; });
+            }
+            if (inactive) {
+                if (have_black) {
+                    if (local_black.empty()) {
+                        local_black = impl_->black_feat;
+                        black_oc = impl_->black_oc;
+                        black_oh = impl_->black_oh;
+                        black_ow = impl_->black_ow;
+                    }
+                    continue;
+                }
+                if (black_todo_idx < 0) {
+                    black_todo_idx = static_cast<int>(todo.size());
                     todo.push_back(k);
                 }
                 continue;
@@ -845,37 +864,38 @@ bool CdspHmxBackbone::run(const float* crops, int n, int h, int w, Tensor& featu
             }
         }
     } else {
-        oc = impl_->out_c;
-        oh = impl_->out_h;
-        ow = impl_->out_w;
+        oc = black_oc;
+        oh = black_oh;
+        ow = black_ow;
     }
 
     const size_t out_per = static_cast<size_t>(oc) * oh * ow;
-    if (black_needed) {
-        for (size_t j = 0; j < todo.size(); ++j) {
-            const float* c = crops + static_cast<size_t>(todo[j]) * px;
-            if (!std::all_of(c, c + px, [](float v) { return v == 0.0f; })) continue;
-            std::lock_guard<std::mutex> lk(impl_->black_m);
-            impl_->black_feat.assign(out_f32.begin() + j * out_per, out_f32.begin() + (j + 1) * out_per);
-            impl_->black_h = h;
-            impl_->black_w = w;
-            break;
-        }
+    if (black_todo_idx >= 0) {
+        const size_t j = static_cast<size_t>(black_todo_idx);
+        local_black.assign(out_f32.begin() + j * out_per, out_f32.begin() + (j + 1) * out_per);
+        std::lock_guard<std::mutex> lk(impl_->black_m);
+        impl_->black_feat = local_black;
+        impl_->black_h = h;
+        impl_->black_w = w;
+        impl_->black_oc = oc;
+        impl_->black_oh = oh;
+        impl_->black_ow = ow;
     }
 
     features.shape = {n, oc, oh, ow};
     features.data.resize(static_cast<size_t>(n) * out_per);
-    std::unordered_map<int, size_t> todo_pos;
-    for (size_t j = 0; j < todo.size(); ++j) todo_pos[todo[j]] = j;
+    std::vector<int> slot_to_todo(static_cast<size_t>(n), -1);
+    for (size_t j = 0; j < todo.size(); ++j) {
+        slot_to_todo[static_cast<size_t>(todo[j])] = static_cast<int>(j);
+    }
 
     for (int k = 0; k < n; ++k) {
         float* dst = features.data.data() + static_cast<size_t>(k) * out_per;
-        auto it = todo_pos.find(k);
-        if (it != todo_pos.end()) {
-            std::memcpy(dst, out_f32.data() + it->second * out_per, out_per * sizeof(float));
+        const int idx = slot_to_todo[static_cast<size_t>(k)];
+        if (idx >= 0) {
+            std::memcpy(dst, out_f32.data() + static_cast<size_t>(idx) * out_per, out_per * sizeof(float));
         } else {
-            std::lock_guard<std::mutex> lk(impl_->black_m);
-            std::memcpy(dst, impl_->black_feat.data(), out_per * sizeof(float));
+            std::memcpy(dst, local_black.data(), out_per * sizeof(float));
         }
     }
     return true;
@@ -890,7 +910,7 @@ bool CdspHmxBackbone::load(const std::string&, std::string& error) {
     error = "cdsp_hmx is only available on Steam Frame (Linux aarch64)";
     return false;
 }
-bool CdspHmxBackbone::run(const float*, int, int, int, Tensor&, std::string& error) {
+bool CdspHmxBackbone::run(const float*, int, int, int, Tensor&, std::string& error, const bool*) {
     error = "cdsp_hmx not supported on this platform";
     return false;
 }

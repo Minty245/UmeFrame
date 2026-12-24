@@ -286,6 +286,22 @@ public:
                 ok = bb->load(prefix + (p == Backbone::Precision::Int8 ? "backbone_int8" : "backbone"), p, threads, e) &&
                      net_[0].load_split(bb, prefix + "1view_head.onnx", threads, e) &&
                      net_[1].load_split(bb, prefix + "2view_head.onnx", threads, e);
+            if (!ok && p == Backbone::Precision::CdspHmx) {
+                std::string fb_e;
+                auto fb_bb = std::make_shared<Backbone>();
+                if (fb_bb->load(prefix + "backbone", Backbone::Precision::Fp16, threads, fb_e) &&
+                    net_[0].load_split(fb_bb, prefix + "1view_head.onnx", threads, fb_e) &&
+                    net_[1].load_split(fb_bb, prefix + "2view_head.onnx", threads, fb_e)) {
+                    std::fprintf(stderr,
+                                 "fht-trackerd: umetrack: cdsp_hmx unavailable (%s); falling back to ncnn_fp16\n",
+                                 e.c_str());
+                    backbone_mode_ = "ncnn_fp16";
+                    p = Backbone::Precision::Fp16;
+                    ok = true;
+                } else {
+                    e += "; ncnn_fp16 fallback failed: " + fb_e;
+                }
+            }
             if (ok) {
                 std::fprintf(stderr, "fht-trackerd: umetrack: image backbone in %s (%s), the rest in ONNX Runtime\n",
                              p == Backbone::Precision::CdspHmx ? "CDSP HMX" : "ncnn", backbone_mode_.c_str());

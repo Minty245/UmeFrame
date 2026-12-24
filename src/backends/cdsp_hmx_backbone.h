@@ -20,7 +20,10 @@ public:
     bool load(const std::string& files, std::string& error);
 
     // Run `n` grayscale crops of size h x w (FP32) on CDSP HMX -> features {n, out_c, out_h, out_w} (FP32).
-    bool run(const float* crops, int n, int h, int w, Tensor& features, std::string& error);
+    // If supplied, `active` has one entry per crop and marks unused slots (e.g. empty detector views) whose
+    // features are computed once and cached, matching the CPU ncnn path.
+    bool run(const float* crops, int n, int h, int w, Tensor& features, std::string& error,
+             const bool* active = nullptr);
 
 private:
     struct Impl;
