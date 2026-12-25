@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <iterator>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -36,6 +37,48 @@ struct Track {
     HandLandmarks lm;
 };
 
+// Search by zones (mediapipe_search_zones). The whole image shrinks a hand resting on a keyboard or a
+// HOTAS, or far away, below what the palm detector finds; square zones of it keep it big enough. Each search looks at
+// one zone of the camera's image at one quarter turn, walking a fixed order per camera.
+//   1: every third search is the whole image (turned a quarter more each time, as upstream), the others walk
+//      kZones*_v1 (learned on the hands a whole-image search missed in one recording).
+//   2: walk kZones*_v2 only (learned on every hand of two 2-minute Frame recordings: keyboard, mouse, HOTAS, near,
+//      far, fast; learned on one recording, the first 8 steps found 78-85% of the other's hands, against 61-74%
+//      for order 1).
+// Zones: 0 whole image, 1-9 half-size tiles (3x3, row-major), 10-13 quadrants of 0.6 (TL, BL, TR, BR), 14-22
+// third-size tiles (3x3).
+struct ZoneStep {
+    int region, turns;
+};
+constexpr ZoneStep kZonesSlamLeft_v1[] = {{1, 1}, {20, 3}, {18, 2}, {7, 3}, {14, 2}, {20, 0},
+                                          {5, 1}, {3, 3},  {2, 3},  {14, 0}, {19, 1}, {1, 3}};
+constexpr ZoneStep kZonesSlamRight_v1[] = {{19, 3}, {22, 0}, {5, 2}, {6, 0}, {17, 2}, {12, 1},
+                                           {18, 2}, {22, 1}, {5, 0}, {6, 2}, {18, 0}, {16, 3}};
+constexpr ZoneStep kZonesSlamLeft_v2[] = {{7, 0}, {5, 0}, {20, 0}, {18, 3}, {8, 3}, {1, 3}, {11, 1}, {7, 2}, {14, 2}, {3, 1}, {4, 3}, {18, 0}, {21, 0}, {7, 1}, {15, 3}, {17, 2}, {20, 2}, {0, 1}};
+constexpr ZoneStep kZonesSlamRight_v2[] = {{18, 1}, {6, 2}, {8, 0}, {22, 1}, {9, 1}, {5, 0}, {19, 2}, {3, 3}, {18, 0}, {15, 3}, {10, 1}, {6, 0}, {5, 2}, {22, 3}, {8, 3}, {2, 0}, {15, 0}, {10, 0}, {0, 0}};
+
+// Test only (checking order 2 on a recording it wasn't learned on): 3 = learned on recording 1, 4 = on recording 2.
+constexpr ZoneStep kZonesSlamLeft_r1[] = {{7, 0}, {5, 0}, {20, 0}, {18, 3}, {8, 3}, {1, 3}, {7, 1}, {14, 2}, {18, 0}, {4, 3}, {20, 3}, {11, 1}, {21, 0}, {0, 1}, {3, 1}, {2, 3}, {5, 2}, {8, 0}};
+constexpr ZoneStep kZonesSlamRight_r1[] = {{18, 1}, {6, 0}, {8, 0}, {22, 1}, {12, 3}, {19, 3}, {5, 0}, {2, 0}, {9, 2}, {10, 0}, {3, 0}, {18, 0}, {22, 3}, {8, 2}, {6, 2}, {15, 3}, {10, 1}, {17, 2}};
+constexpr ZoneStep kZonesSlamLeft_r2[] = {{7, 0}, {5, 1}, {18, 3}, {11, 1}, {7, 2}, {20, 0}, {8, 3}, {1, 2}, {3, 1}, {14, 2}, {17, 2}, {15, 1}, {21, 0}, {4, 2}, {10, 2}, {7, 1}, {3, 3}, {6, 1}};
+constexpr ZoneStep kZonesSlamRight_r2[] = {{18, 0}, {8, 0}, {9, 1}, {6, 2}, {22, 1}, {19, 2}, {2, 0}, {15, 3}, {18, 1}, {9, 3}, {5, 2}, {15, 0}, {8, 3}, {12, 0}, {11, 2}, {22, 2}, {19, 1}, {21, 1}};
+
+bool zone_region(int id, float W, float H, HandModels::Region& r) {
+    const float L = std::max(W, H);
+    if (id == 0) {
+        r.cx = W / 2, r.cy = H / 2, r.side = L;
+    } else if (id >= 1 && id <= 9) {
+        r.cx = ((id - 1) % 3 + 1) * W / 4, r.cy = ((id - 1) / 3 + 1) * H / 4, r.side = L / 2;
+    } else if (id >= 10 && id <= 13) {
+        r.cx = (id <= 11 ? 0.3f : 0.7f) * W, r.cy = ((id - 10) % 2 ? 0.7f : 0.3f) * H, r.side = 0.6f * L;
+    } else if (id >= 14 && id <= 22) {
+        r.cx = ((id - 14) % 3 + 0.5f) * W / 3, r.cy = ((id - 14) / 3 + 0.5f) * H / 3, r.side = L / 3;
+    } else {
+        return false;
+    }
+    return true;
+}
+
 struct Cam {
     int index = -1;  // rig index
     std::string name;
@@ -47,6 +90,7 @@ struct Cam {
     Track tracks[2];
     int turn = 0;
     SearchCadence cadence;
+    int search_step = 0;  // mediapipe_search_zones
     // stats since the last log line
     double detect_ms = 0, landmark_ms = 0;
     int detect_runs = 0, landmark_runs = 0, seeds = 0;
@@ -81,6 +125,7 @@ public:
         std::string search = cfg.get_string("mediapipe_search_cameras", "slam_left,slam_right");
         detect_per_frame_ = std::max(1, cfg.get_int("mediapipe_detect_cameras_per_frame", 1));
         min_palm_ = static_cast<float>(cfg.get_double("mediapipe_min_palm", 0.25));
+        search_zones_ = cfg.get_int("mediapipe_search_zones", 0);  // 0 off, 1, 2
         min_presence_ = static_cast<float>(cfg.get_double("mediapipe_min_presence", 0.5));
         keep_presence_ = static_cast<float>(cfg.get_double("mediapipe_keep_presence", 0.4));
         held_search_ms_ = cfg.get_double("idle_search_held_ms", 500);
@@ -455,7 +500,33 @@ private:
             cam.cadence.searched();
             std::vector<HandRect> finds;
             if (!cam.meta || !meta_only_) {
-                for (const Palm& p : cam.models.detect_palms(img, cam.turn, min_palm_)) finds.push_back(rect_from_palm(p));
+                const bool left = cam.name == "slam_left", right = cam.name == "slam_right";
+                const ZoneStep* zones = nullptr;
+                int nz = 0;
+                if (search_zones_ == 1 && (left || right)) {
+                    zones = left ? kZonesSlamLeft_v1 : kZonesSlamRight_v1;
+                    nz = left ? (int)std::size(kZonesSlamLeft_v1) : (int)std::size(kZonesSlamRight_v1);
+                } else if (search_zones_ == 2 && (left || right)) {
+                    zones = left ? kZonesSlamLeft_v2 : kZonesSlamRight_v2;
+                    nz = left ? (int)std::size(kZonesSlamLeft_v2) : (int)std::size(kZonesSlamRight_v2);
+                } else if (search_zones_ == 3 && (left || right)) {
+                    zones = left ? kZonesSlamLeft_r1 : kZonesSlamRight_r1;
+                    nz = left ? (int)std::size(kZonesSlamLeft_r1) : (int)std::size(kZonesSlamRight_r1);
+                } else if (search_zones_ == 4 && (left || right)) {
+                    zones = left ? kZonesSlamLeft_r2 : kZonesSlamRight_r2;
+                    nz = left ? (int)std::size(kZonesSlamLeft_r2) : (int)std::size(kZonesSlamRight_r2);
+                }
+                HandModels::Region reg;
+                int turns = cam.turn;
+                const HandModels::Region* use = nullptr;
+                const ZoneStep* z = nullptr;
+                if (zones && search_zones_ == 1 && cam.search_step % 3 != 0)
+                    z = &zones[(cam.search_step - cam.search_step / 3 - 1) % nz];
+                else if (zones && search_zones_ >= 2)
+                    z = &zones[cam.search_step % nz];
+                if (z && zone_region(z->region, (float)img.width, (float)img.height, reg)) use = &reg, turns = z->turns;
+                ++cam.search_step;
+                for (const Palm& p : cam.models.detect_palms(img, turns, min_palm_, use)) finds.push_back(rect_from_palm(p));
                 cam.detect_ms += cam.models.last_detect_ms;
             }
             if (cam.meta) {
@@ -605,6 +676,7 @@ private:
     std::vector<std::unique_ptr<Cam>> cams_;
     std::vector<Hand3D> last_hands_;
     float min_palm_ = 0.25f, min_presence_ = 0.5f, keep_presence_ = 0.4f, min_meta_ = 0.6f;
+    int search_zones_ = 0;  // mediapipe_search_zones
     bool meta_only_ = false, meta_direct_ = false;
     double held_search_ms_ = 500;
     Clock::time_point last_idle_search_{};
