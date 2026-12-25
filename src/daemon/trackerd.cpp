@@ -535,7 +535,8 @@ int main(int argc, char** argv) {
                 rig_used = r;
                 std::string rm;
                 if (det_rec.start(cfg.get_string("record_det_dir", ""), cfg.get_int("record_det_sets", 300),
-                                  cfg.get_int("record_det_every", 3), rm) || !rm.empty())
+                                  cfg.get_int("record_det_every", 3), rm,
+                                  cfg.get_int("record_det_scale", 4)) || !rm.empty())
                     log("%s", rm.c_str());
             }
             BackendInput in;
