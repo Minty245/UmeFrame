@@ -259,6 +259,7 @@ if(UNIX AND NOT APPLE)
     add_library(fht_models STATIC
       src/backends/ort_session.cpp
       src/backends/split_net.cpp
+      src/backends/cdsp_hmx_backbone.cpp
       src/backends/ncnn_net.cpp
       src/backends/mediapipe/mp_hands.cpp
       src/backends/mediapipe/meta_det.cpp
@@ -290,6 +291,10 @@ if(UNIX AND NOT APPLE)
       target_compile_definitions(fht_model_tests PRIVATE FHT_WITH_NCNN)
     endif()
     set_target_properties(fht_model_tests PROPERTIES BUILD_RPATH "${ORT_LIB_DIR}")
+    # Steam Frame CDSP HMX accuracy & latency benchmark (compares cdsp_hmx vs ncnn_fp16/int8)
+    add_executable(fht_hmx_bench tools/fht_hmx_bench.cpp)
+    target_link_libraries(fht_hmx_bench PRIVATE fht_models)
+    set_target_properties(fht_hmx_bench PROPERTIES BUILD_RPATH "${ORT_LIB_DIR}" INSTALL_RPATH "${ORT_LIB_DIR}")
     # Developer tools (private repo only; the public UmeFrame repo leaves them out)
     if(EXISTS "${CMAKE_SOURCE_DIR}/tools/fht_umetrack_bench.cpp")
       add_executable(fht_umetrack_bench tools/fht_umetrack_bench.cpp)
