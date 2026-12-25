@@ -779,6 +779,18 @@ public:
         grip_turn_deg_ = turn_deg;
     }
     void set_dashboard(bool open) { dashboard_ = open; }
+    // Issue #16: Valve's private property (Prop_Reserved_2117 in openvr.h), set on the Frame controllers. With it, a
+    // laser click on empty space switches the dashboard to gamepad focus instead of closing it. Only while the dashboard
+    // is open: it may also change what games that use the legacy input get from the hands.
+    void update_dashboard_click() {
+        if (id_ == vr::k_unTrackedDeviceIndexInvalid) return;
+        const int open = (shown_known_ ? shown_dash_ : dashboard_) ? 1 : 0;
+        if (open == keep_dashboard_) return;
+        auto c = vr::VRProperties()->TrackedDeviceToPropertyContainer(id_);
+        const auto e = vr::VRProperties()->SetBoolProperty(c, static_cast<vr::ETrackedDeviceProperty>(2117), open != 0);
+        keep_dashboard_ = open;
+        log("%s click on empty space keeps the dashboard open: %s (error %d)", serial(), open ? "on" : "off", int(e));
+    }
     // From fht_handview (SteamVR's own answer): known = heard from it lately.
     void set_ui_flags(uint32_t flags) { ui_flags_ = flags; }
     void set_shown(bool known, bool dashboard, bool game) { shown_known_ = known, shown_dash_ = dashboard, shown_game_ = game; }
@@ -827,6 +839,7 @@ private:
     // dashboard_: from SteamVR's open / close events, used when fht_handview isn't running. It starts open: at the
     // start no game runs, and the Index pose's tilt aims the laser up (it missed an open dashboard at the start).
     bool dashboard_ = true, last_index_pose_ = false;
+    int keep_dashboard_ = -1;  // property 2117 as last set (-1: not yet)
     bool shown_known_ = false, shown_dash_ = false, shown_game_ = false;
     std::string last_pose_why_;
     std::string render_model_ = "{fht}fht_hand_invisible";
@@ -1794,6 +1807,9 @@ private:
             }
         }
         poll_shown(std::chrono::steady_clock::now());
+        if (on_frame_)  // the Frame draws the dashboard you see, also while streaming
+            for (auto& h : hands_)
+                if (h) h->update_dashboard_click();
 #ifndef _WIN32
         if (dashboard_settings_active()) {
             // fht_handview queries IVROverlay::IsDashboardVisible using the OpenVR client API.
