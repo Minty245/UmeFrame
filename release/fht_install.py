@@ -165,8 +165,26 @@ def ssh_tools(keygen=False):
 FRAME_KEY = os.path.join(os.path.expanduser('~'), '.ssh', 'frame_hand_tracking_ed25519')
 
 
+_config_opts = None
+
+
+def config_opts():
+    """Leaves out ~/.ssh/config when ssh refuses it: Windows' OpenSSH stops with "Bad owner or permissions" if another
+    account may change the file, which Git's own ssh doesn't mind (UmeFrame #37). Nothing here needs it. -G only reads
+    the config, it doesn't connect."""
+    global _config_opts
+    if _config_opts is None:
+        r = subprocess.run([ssh_tools()[0], '-G', 'frame'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.PIPE, text=True, errors='replace')
+        bad = [l.strip() for l in (r.stderr or '').splitlines() if 'Bad owner or permissions' in l]
+        _config_opts = ['-F', 'none'] if r.returncode != 0 and bad else []
+        if _config_opts:
+            say(f'ssh won\'t use your SSH config ({bad[0]}), so this installer goes on without it. The file isn\'t changed.')
+    return _config_opts
+
+
 def ssh_opts():
-    opts = ['-o', 'ConnectTimeout=15']
+    opts = [*config_opts(), '-o', 'ConnectTimeout=15']
     if os.path.isfile(FRAME_KEY):  # only that key is offered, so other keys (or their passphrases) never come up
         opts += ['-i', FRAME_KEY, '-o', 'IdentitiesOnly=yes']
     if not WIN:  # one password prompt for the copy and the remote run (Windows' OpenSSH has no connection sharing)
@@ -222,6 +240,14 @@ def last_archive():
     return last if last.startswith(('http://', 'https://')) and not is_single_file(last) else ''
 
 
+def python_runs(py, code='pass'):
+    try:
+        return subprocess.run([py, '-c', code], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL).returncode == 0
+    except OSError:  # not there, or a link to a Python that's gone
+        return False
+
+
 def build_python():
     """A private Python with the model-build packages (requirements.txt: torch CPU, onnx, onnxruntime, ...), made by
     uv on first use."""
@@ -230,13 +256,15 @@ def build_python():
     py = os.path.join(VENV, 'Scripts', 'python.exe') if WIN else os.path.join(VENV, 'bin', 'python')
     if not os.path.isfile(UV):
         fail(f'uv not found at {UV} (it comes with the release, in bin/)')
-    if not os.path.isfile(py):
-        say(f'Setting up Python {PYTHON_VERSION} for building the models (first time only)')
-        if subprocess.run([UV, 'venv', '--python', PYTHON_VERSION, VENV]).returncode != 0:
+    if not python_runs(py):
+        # It's a thin layer over a Python elsewhere on this PC, and stops working when that one is removed or updated
+        # (UmeFrame #38). --clear: replaces what's there.
+        say(f'Setting up Python {PYTHON_VERSION} for building the models ' +
+            ('again (the one from last time no longer works)' if os.path.isdir(VENV) else '(first time only)'))
+        if subprocess.run([UV, 'venv', '--clear', '--python', PYTHON_VERSION, VENV]).returncode != 0:
             fail('Couldn\'t set up Python (uv venv failed; see above)')
     # Every run: puts the exact tested versions in place (uv does nothing when they already are, in under a second).
-    first = subprocess.run([py, '-c', 'import torch'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
-    if first != 0:
+    if not python_runs(py, 'import torch'):
         say('Installing the model-build packages: torch (CPU), onnx, onnxruntime and a few more (a few hundred MB, '
             'first time only)')
     r = subprocess.run([UV, 'pip', 'install', '--quiet', '--python', py, '--torch-backend', 'cpu', '-r', REQS])
@@ -404,7 +432,7 @@ def setup_ssh_key(target):
            'chmod 700 ~/.ssh; chmod 600 ~/.ssh/authorized_keys; '
            'grep -qxF "$k" ~/.ssh/authorized_keys || printf "%s\\n" "$k" >> ~/.ssh/authorized_keys')
     # Without our key in the options (not authorized yet), so the password is asked for, not a passphrase
-    opts = ['-o', 'ConnectTimeout=15', '-o', 'PubkeyAuthentication=no']
+    opts = [*config_opts(), '-o', 'ConnectTimeout=15', '-o', 'PubkeyAuthentication=no']
     r = subprocess.run([ssh, *opts, target, cmd], input=line + '\n', text=True)
     if r.returncode != 0:
         say('Couldn\'t add the key (see above); carrying on with the password'); return False

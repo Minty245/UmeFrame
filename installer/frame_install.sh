@@ -187,9 +187,9 @@ model_python() {
         (cd "$MBCACHE" && sha256sum -c "$name.sha256" >/dev/null) || die "uv download didn't match its checksum"
         tar -xzf "$MBCACHE/$name" -C "$MB/bin" --strip-components=1 || die "Couldn't unpack uv"
     fi
-    if [ ! -x "$MB/venv/bin/python" ]; then
+    if ! "$MB/venv/bin/python" -c pass 2>/dev/null; then  # none yet, or the Python under it is gone (UmeFrame #38)
         say "Setting up Python 3.12 for the model build (first time only)"
-        "$uv" venv --quiet --python 3.12 "$MB/venv" || die "Couldn't set up Python (uv venv failed; see above)"
+        "$uv" venv --quiet --clear --python 3.12 "$MB/venv" || die "Couldn't set up Python (uv venv failed; see above)"
     fi
     "$MB/venv/bin/python" -c 'import torch' 2>/dev/null ||
         say "Installing the model-build packages: PyTorch (CPU), onnx, onnxruntime and a few more (~1 GB, first time only)"
