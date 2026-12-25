@@ -30,9 +30,12 @@ target_include_directories(fht_core PUBLIC include src)
 
 # Daemon logic that is pure (no Linux APIs), so it builds and is tested everywhere.
 add_library(fht_daemon_core STATIC src/daemon/frame_sets.cpp src/daemon/media_graph.cpp src/daemon/head_feed.cpp
-  src/backends/backend_choice.cpp
+  src/backends/backend_choice.cpp src/backends/umetrack/surface_touchpad.cpp
+  src/backends/umetrack/surface_keyboard.cpp src/backends/umetrack/auto_correct.cpp
+  src/backends/umetrack/swipe_words.cpp
   src/backends/mediapipe/hand_fusion.cpp
   src/backends/umetrack/hand_motion_filter.cpp
+  src/output/hand_photo_writer.cpp
   src/backends/umetrack/ume_geometry.cpp)
 target_link_libraries(fht_daemon_core PUBLIC fht_core)
 set_target_properties(fht_core PROPERTIES CXX_VISIBILITY_PRESET hidden)
@@ -178,6 +181,7 @@ if(UNIX AND FHT_BUILD_STEAMVR_DRIVER)
   if(EXISTS "${VK_HEADERS_DIR}/vulkan/vulkan_core.h")
     add_executable(fht_handview tools/fht_handview.cpp)
     target_include_directories(fht_handview PRIVATE "${OPENVR_CLIENT_INCLUDE}" "${VK_HEADERS_DIR}" src include)
+    target_include_directories(fht_handview SYSTEM PRIVATE third_party)
     target_link_libraries(fht_handview PRIVATE fht_core "${OPENVR_API_LIB}" ${CMAKE_DL_LIBS})
     set_target_properties(fht_handview PROPERTIES BUILD_RPATH "\$ORIGIN" INSTALL_RPATH "\$ORIGIN")
   endif()
@@ -207,8 +211,9 @@ if(UNIX AND FHT_BUILD_STEAMVR_DRIVER)
     set(RMLUI_BACKENDS "${CMAKE_SOURCE_DIR}/third_party/rmlui_backends")
     add_executable(fht_settings tools/settings/main.cpp tools/settings/settings_ui.cpp tools/settings/conf_file.cpp
                    "${RMLUI_BACKENDS}/RmlUi_Renderer_GL3.cpp")
-    target_include_directories(fht_settings PRIVATE "${OPENVR_CLIENT_INCLUDE}" "${RMLUI_BACKENDS}" tools/settings src
+    target_include_directories(fht_settings PRIVATE "${OPENVR_CLIENT_INCLUDE}" "${RMLUI_BACKENDS}" tools/settings src include
                                third_party/stb)
+    target_include_directories(fht_settings SYSTEM PRIVATE third_party)
     target_compile_definitions(fht_settings PRIVATE RMLUI_GL3_CUSTOM_LOADER=<gl_loader.h>)
     target_link_libraries(fht_settings PRIVATE RmlUi::RmlUi "${OPENVR_API_LIB}" "${FHT_EGL_LIB}" ${CMAKE_DL_LIBS})
     set_target_properties(fht_settings PROPERTIES BUILD_RPATH "\$ORIGIN" INSTALL_RPATH "\$ORIGIN")
@@ -264,7 +269,11 @@ if(UNIX AND NOT APPLE)
       src/backends/mediapipe/meta_det.cpp
       src/backends/mediapipe/mediapipe_backend.cpp
       src/backends/umetrack/microgestures.cpp
-      src/backends/umetrack/umetrack_backend.cpp)
+      src/backends/umetrack/surface_touchpad_model.cpp
+      src/backends/umetrack/surface_keyboard_model.cpp
+      src/backends/umetrack/umetrack_backend.cpp
+      src/output/virtual_mouse.cpp
+      src/output/virtual_keyboard.cpp)
     target_include_directories(fht_models PUBLIC "${ORT_INCLUDE}")
     target_link_libraries(fht_models PUBLIC fht_core fht_daemon_core "${ORT_LIB}")
     target_compile_options(fht_models PRIVATE -Wall -Wextra)
@@ -297,6 +306,9 @@ if(UNIX AND NOT APPLE)
       target_link_libraries(fht_umetrack_check PRIVATE fht_daemon_core fht_core)
       target_link_libraries(fht_umetrack_bench PRIVATE fht_models)
       set_target_properties(fht_umetrack_bench PROPERTIES BUILD_RPATH "${ORT_LIB_DIR}" INSTALL_RPATH "${ORT_LIB_DIR}")
+      add_executable(fht_clip_replay tools/fht_clip_replay.cpp src/backends/backend_factory.cpp)
+      target_link_libraries(fht_clip_replay PRIVATE fht_models)
+      set_target_properties(fht_clip_replay PROPERTIES BUILD_RPATH "${ORT_LIB_DIR}" INSTALL_RPATH "${ORT_LIB_DIR}")
       add_executable(fht_mediapipe_offline tools/fht_mediapipe_offline.cpp)
       target_link_libraries(fht_mediapipe_offline PRIVATE fht_models)
       set_target_properties(fht_mediapipe_offline PROPERTIES BUILD_RPATH "${ORT_LIB_DIR}" INSTALL_RPATH "${ORT_LIB_DIR}")
@@ -315,7 +327,10 @@ if(FHT_BUILD_TESTS)
   enable_testing()
   add_executable(fht_tests tests/test_main.cpp tools/settings/conf_file.cpp)
   target_link_libraries(fht_tests PRIVATE fht_core fht_daemon_core)
-  target_compile_definitions(fht_tests PRIVATE FHT_TEST_DATA="${CMAKE_SOURCE_DIR}/tests/data")
+  target_include_directories(fht_tests SYSTEM PRIVATE third_party)
+  target_compile_definitions(fht_tests PRIVATE FHT_TEST_DATA="${CMAKE_SOURCE_DIR}/tests/data"
+                                               FHT_WORDS="${CMAKE_SOURCE_DIR}/third_party/symspell/words_en.txt"
+                                               FHT_SWIPE_MODEL="${CMAKE_SOURCE_DIR}/third_party/swipe_typing/swipe-model.bin")
   add_test(NAME fht_tests COMMAND fht_tests)
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)

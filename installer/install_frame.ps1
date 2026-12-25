@@ -9,9 +9,14 @@
 #   -Models umetrack                 UmeTrack (third_party/umetrack/README.md)
 #   -Models meta                     Meta's own Quest 3 models, built here on the PC from firmware you choose:
 #   -Models meta -Firmware <URL>     the BASE URL of your firmware archive (its main address),
-#                                    selects the tested build (Quest 3 53145330025800520) and fetches its ODM partition.
-#                                    Without -Firmware you're asked, unless there is an earlier build (-Rebuild to rebuild).
-#   -FirmwareZip <path|URL>          advanced, instead of -Firmware: a Quest 3 OTA zip, such as build 53145330025800520.
+#                                    not a link to one firmware file. The builds the tools were tested on are picked
+#                                    from it (Quest 3 53145330025800520 for the hand, detector and microgesture
+#                                    models; 53145330026600520 for the surface touchpad and keyboard) and only their
+#                                    ODM partitions are fetched. Without -Firmware you're asked, unless models built
+#                                    on an earlier run are there (-Rebuild to build again).
+#   -FirmwareZip <path|URL>          advanced, instead of -Firmware: OTA zips you already have (repeat it or separate
+#                                    with commas). Both builds above, or Meta's models come without the surface
+#                                    touchpad and keyboard.
 #   -Python <exe>                    Python 3.11-3.13 to build with (default: py -3, python, python3). Needs the
 #                                    packages in requirements.txt; you're offered a pip install if they're missing.
 # Meta's models hold Meta's weights: they're built and kept in %LOCALAPPDATA%\frame-hand-tracking (private, never
@@ -103,21 +108,43 @@ if (-not $NoSshKey) {
 }
 
 # ---- Meta's models: build on the PC from the user's own firmware choice -------------------------------------------
+# Python with $ErrorActionPreference relaxed: Windows PowerShell 5.1 turns anything a program writes to stderr (a
+# missing-package traceback, pip's or torch's warnings) into a terminating error under "Stop". The exit code decides.
+# -Quiet: capture the output (quick checks); otherwise it goes straight to the console, as it's written.
+function Invoke-Py([string]$exe, [string[]]$argv, [switch]$Quiet) {
+    $old = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        if ($Quiet) {
+            $out = @(& $exe @argv 2>&1 | ForEach-Object { "$_" })
+            return [pscustomobject]@{ Code = $LASTEXITCODE; Output = $out }
+        }
+        $unbuf = $env:PYTHONUNBUFFERED
+        $env:PYTHONUNBUFFERED = "1"  # stdout goes through Out-Host (a pipe): keep it line by line
+        try { & $exe @argv | Out-Host; $code = $LASTEXITCODE } finally { $env:PYTHONUNBUFFERED = $unbuf }
+        return [pscustomobject]@{ Code = $code; Output = @() }
+    } finally { $ErrorActionPreference = $old }
+}
+
 function Find-Python {
     $cands = if ($Python) { @(@{ exe = $Python; pre = @() }) } else {
-        @(@{ exe = "py"; pre = @("-3") }, @{ exe = "python"; pre = @() }, @{ exe = "python3"; pre = @() })
+        # The build packages are pinned to versions with wheels for Python 3.11-3.13: ask the py launcher for those
+        # first (plain "py -3" is the newest Python installed, which can be too new).
+        @(@{ exe = "py"; pre = @("-3.13") }, @{ exe = "py"; pre = @("-3.12") }, @{ exe = "py"; pre = @("-3.11") },
+          @{ exe = "py"; pre = @("-3") }, @{ exe = "python"; pre = @() }, @{ exe = "python3"; pre = @() })
     }
     foreach ($c in $cands) {
         if (-not (Get-Command $c.exe -ErrorAction SilentlyContinue)) { continue }
         # The Windows Store "python" stub isn't a real Python; ask for the version to be sure.
         $pre = $c.pre
-        $v = & $c.exe @pre -c "import sys; print('%d.%d' % sys.version_info[:2])" 2>$null
-        if ($LASTEXITCODE -ne 0) { continue }
+        $r = Invoke-Py $c.exe (@($pre) + @("-c", "import sys; print('%d.%d' % sys.version_info[:2])")) -Quiet
+        if ($r.Code -ne 0) { continue }
+        $v = ($r.Output | Select-Object -Last 1)
         $parts = "$v".Trim().Split('.')
-        if ($parts.Count -eq 2 -and [int]$parts[0] -eq 3 -and [int]$parts[1] -ge 11) { return $c }
-        Write-Host "[fht] Skipping $($c.exe) $(@($c.pre) -join ' '): Python $("$v".Trim()), the build needs 3.11 or newer"
+        if ($parts.Count -eq 2 -and [int]$parts[0] -eq 3 -and [int]$parts[1] -ge 11 -and [int]$parts[1] -le 13) { return $c }
+        Write-Host "[fht] Skipping $($c.exe) $(@($c.pre) -join ' '): Python $("$v".Trim()), the build needs 3.11-3.13"
     }
-    throw "Python 3.11 or newer not found (install 3.12 from python.org, or pass -Python <path to python.exe>)"
+    throw "Python 3.11-3.13 not found (install 3.12 from python.org, or pass -Python <path to python.exe>)"
 }
 
 function Build-MetaModels([string]$stage) {
@@ -125,13 +152,14 @@ function Build-MetaModels([string]$stage) {
     $exe = $py.exe; $pre = $py.pre
     $pyName = (@($exe) + $pre) -join ' '
     Write-Host "[fht] Building Meta's models with $pyName"
-    & $exe @pre -c "import torch, onnx, onnxruntime, numpy, msgpack, truststore" 2>$null
-    if ($LASTEXITCODE -ne 0) {
+    $chk = Invoke-Py $exe (@($pre) + @("-c", "import torch, onnx, onnxruntime, numpy, msgpack, truststore")) -Quiet
+    if ($chk.Code -ne 0) {
+        $why = $chk.Output | Where-Object { $_ -match 'Error' } | Select-Object -Last 1
+        if ($why) { Write-Host "[fht] $pyName can't load the build packages: $why" }
         $req = Join-Path $repo "requirements.txt"
         $ans = Read-Host "[fht] The build needs the Python packages in requirements.txt (torch, onnx, onnxruntime, numpy, msgpack, truststore; a few hundred MB). Install them with pip now? [Y/n]"
         if ($ans -and $ans -notmatch '^[Yy]') { throw "Install them with: $pyName -m pip install -r `"$req`"" }
-        & $exe @pre -m pip install -r $req
-        if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
+        if ((Invoke-Py $exe (@($pre) + @("-m", "pip", "install", "-r", $req))).Code -ne 0) { throw "pip install failed" }
     }
     $fab = Join-Path $repo "docs\meta_runtime\tools\fetch_and_build.py"
     $work = Join-Path $env:LOCALAPPDATA "frame-hand-tracking\meta-build"
@@ -149,8 +177,8 @@ function Build-MetaModels([string]$stage) {
         $archive = $f; $fabArgs += @("--archive", $f)
     }
     if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }  # no stale files from an earlier build
-    & $exe @pre $fab @fabArgs --out $work --stage $stage
-    if ($LASTEXITCODE -ne 0) { throw "Building Meta's models failed (see above). Downloads and unpacked firmware are kept in $work for a retry." }
+    $b = Invoke-Py $exe (@($pre) + @($fab) + @($fabArgs) + @("--out", $work, "--stage", $stage))
+    if ($b.Code -ne 0) { throw "Building Meta's models failed (see above). Downloads and unpacked firmware are kept in $work for a retry." }
 }
 
 $metaTar = $null
@@ -186,6 +214,9 @@ if (-not $Uninstall -and $Models -eq "meta") {
         Build-MetaModels $stage
     } else {
         Write-Host "[fht] Using Meta's models built earlier ($stage; -Rebuild or -Firmware to build again)"
+        if (-not (Test-Path (Join-Path $stage "skb_v*.onnx"))) {
+            Write-Host "[fht] They're from before the desk keyboard came in: add -Rebuild to get it"
+        }
     }
     # The image backbones split off for ncnn (the Frame makes their 8-bit copies); without them the tracker runs the
     # whole networks in ONNX Runtime, so a failure here only costs speed.

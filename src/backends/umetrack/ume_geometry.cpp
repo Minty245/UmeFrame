@@ -163,6 +163,19 @@ bool HandSkeleton::load(const std::string& path, std::string& error) {
         }
     }
     for (int i = 0; i < 7; ++i) wrist_rigid_points[i] = to_vec3(wr[i]);
+    auto kb = v["surface_keyboard_points"];
+    has_keyboard_points = false;
+    if (kb.size() == kKeyboardPoints) {
+        for (int i = 0; i < kKeyboardPoints; ++i) {
+            kb_rest[i] = to_vec3(kb[i]["rest_position"]);
+            auto ki = kb[i]["bone_indices"], kw = kb[i]["bone_weights"];
+            for (int k = 0; k < 3; ++k) {
+                kb_bone_index[i][k] = k < static_cast<int>(ki.size()) ? int(ki[k].number()) : 0;
+                kb_bone_weight[i][k] = k < static_cast<int>(kw.size()) ? float(kw[k].number()) : 0.0f;
+            }
+        }
+        has_keyboard_points = true;
+    }
     return true;
 }
 
@@ -170,6 +183,7 @@ HandSkeleton HandSkeleton::scaled(float s) const {
     HandSkeleton r = *this;
     for (auto& p : r.rest) p = p * s;
     for (auto& p : r.landmark_rest) p = p * s;
+    for (auto& p : r.kb_rest) p = p * s;
     r.scale = scale * s;
     return r;
 }
@@ -180,15 +194,19 @@ HandSkeleton HandSkeleton::with_digits(const std::array<float, 5>& k) const {
         if (k[d] == 1.0f) continue;
         const Vec3 base = rest[4 * d];
         for (int j = 4 * d + 1; j < 4 * d + 4; ++j) r.rest[j] = base + (rest[j] - base) * k[d];
-        // Landmarks carried only by this digit's bones (frames 2 + 3d .. 4 + 3d).
-        for (int i = 0; i < kLandmarks; ++i) {
-            bool mine = false, other = false;
-            for (int b = 0; b < 3; ++b) {
-                if (bone_weight[i][b] == 0) continue;
-                (bone_index[i][b] >= 2 + 3 * d && bone_index[i][b] <= 4 + 3 * d ? mine : other) = true;
+        // Points carried only by this digit's bones (frames 2 + 3d .. 4 + 3d).
+        auto stretch = [&](const auto& idx, const auto& wt, const auto& from, auto& to) {
+            for (size_t i = 0; i < from.size(); ++i) {
+                bool mine = false, other = false;
+                for (int b = 0; b < 3; ++b) {
+                    if (wt[i][b] == 0) continue;
+                    (idx[i][b] >= 2 + 3 * d && idx[i][b] <= 4 + 3 * d ? mine : other) = true;
+                }
+                if (mine && !other) to[i] = base + (from[i] - base) * k[d];
             }
-            if (mine && !other) r.landmark_rest[i] = base + (landmark_rest[i] - base) * k[d];
-        }
+        };
+        stretch(bone_index, bone_weight, landmark_rest, r.landmark_rest);
+        stretch(kb_bone_index, kb_bone_weight, kb_rest, r.kb_rest);
     }
     return r;
 }
@@ -199,20 +217,20 @@ std::array<float, kJoints> HandSkeleton::neutral_angles() const {
     return a;
 }
 
-std::array<Vec3, kLandmarks> HandSkeleton::skin(const std::array<float, kJoints>& angles, const Mat4& wrist) const {
+namespace {
+// The 17 bone frames for a pose: root, wrist, then 3 per digit (after its 2nd, 3rd and 4th joint).
+void bone_frames(const HandSkeleton& sk, const std::array<float, kJoints>& angles, const Mat4& wrist, Mat4 frames[17]) {
     // Local joint transforms: rotate about the joint's rest position.
     Mat4 local[20];
     for (int j = 0; j < 20; ++j) {
         double R[3][3];
-        axis_angle(axes[j], angles[j], R);
-        double p[3] = {rest[j].x, rest[j].y, rest[j].z};
+        axis_angle(sk.axes[j], angles[j], R);
+        double p[3] = {sk.rest[j].x, sk.rest[j].y, sk.rest[j].z};
         for (int i = 0; i < 3; ++i) {
             for (int k = 0; k < 3; ++k) local[j].m[i][k] = R[i][k];
             local[j].m[i][3] = p[i] - (R[i][0] * p[0] + R[i][1] * p[1] + R[i][2] * p[2]);
         }
     }
-    // 17 bone frames: root, wrist, then 3 per digit (after its 2nd, 3rd and 4th joint).
-    Mat4 frames[17];
     frames[0] = wrist;
     frames[1] = wrist;
     for (int f = 0; f < 5; ++f) {
@@ -224,17 +242,36 @@ std::array<Vec3, kLandmarks> HandSkeleton::skin(const std::array<float, kJoints>
         frames[3 + 3 * f] = m3;
         frames[4 + 3 * f] = m4;
     }
+}
+
+// Linear blend skinning of one rest point. Same as their scatter: one weight per bone, the last non-zero entry for a
+// bone wins.
+Vec3 blend(const Mat4 frames[17], Vec3 rest, const std::array<int, 3>& idx, const std::array<float, 3>& wt) {
+    float w[17] = {};
+    for (int k = 0; k < 3; ++k)
+        if (wt[k] != 0 && idx[k] >= 0 && idx[k] < 17) w[idx[k]] = wt[k];
+    Vec3 p{};
+    for (int b = 0; b < 17; ++b)
+        if (w[b] != 0) p = p + frames[b].apply(rest) * w[b];
+    return p;
+}
+}  // namespace
+
+std::array<Vec3, kLandmarks> HandSkeleton::skin(const std::array<float, kJoints>& angles, const Mat4& wrist) const {
+    Mat4 frames[17];
+    bone_frames(*this, angles, wrist, frames);
     std::array<Vec3, kLandmarks> out{};
-    for (int i = 0; i < kLandmarks; ++i) {
-        // Same as their scatter: one weight per bone, the last non-zero entry for a bone wins.
-        float w[17] = {};
-        for (int k = 0; k < 3; ++k)
-            if (bone_weight[i][k] != 0 && bone_index[i][k] >= 0 && bone_index[i][k] < 17) w[bone_index[i][k]] = bone_weight[i][k];
-        Vec3 p{};
-        for (int b = 0; b < 17; ++b)
-            if (w[b] != 0) p = p + frames[b].apply(landmark_rest[i]) * w[b];
-        out[i] = p;
-    }
+    for (int i = 0; i < kLandmarks; ++i) out[i] = blend(frames, landmark_rest[i], bone_index[i], bone_weight[i]);
+    return out;
+}
+
+std::array<Vec3, kKeyboardPoints> HandSkeleton::skin_keyboard(const std::array<float, kJoints>& angles,
+                                                               const Mat4& wrist) const {
+    std::array<Vec3, kKeyboardPoints> out{};
+    if (!has_keyboard_points) return out;
+    Mat4 frames[17];
+    bone_frames(*this, angles, wrist, frames);
+    for (int i = 0; i < kKeyboardPoints; ++i) out[i] = blend(frames, kb_rest[i], kb_bone_index[i], kb_bone_weight[i]);
     return out;
 }
 

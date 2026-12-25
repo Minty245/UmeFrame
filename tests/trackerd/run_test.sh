@@ -7,7 +7,7 @@ g++ -std=c++17 -O2 -I"$SRC/src" "$SRC/tests/trackerd/fake_camtap.cpp" -o "$B/fak
 mkdir -p "/run/user/$(id -u)"
 OUT=$(mktemp -d)
 PORT=27999
-printf 'backend = synthetic\nlocal_driver = 1\npc_driver_port = %s\n' $PORT > "$OUT/test.conf"
+printf 'local_driver = 1\npc_driver_port = %s\n' $PORT > "$OUT/test.conf"
 python3 - "$PORT" > "$OUT/udp.log" <<'PY' &
 import socket, struct, sys, time
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", int(sys.argv[1]))); s.settimeout(0.5)
@@ -27,7 +27,7 @@ while time.time() < end:
 print("packets", n)
 PY
 sleep 0.3
-"$B/fht-trackerd" --config "$OUT/test.conf" --seconds 13 > "$OUT/trackerd.log" 2>&1 &
+"$B/fht-trackerd" --backend synthetic --config "$OUT/test.conf" --seconds 13 > "$OUT/trackerd.log" 2>&1 &
 sleep 0.3
 "$B/fake_camtap" 12
 wait

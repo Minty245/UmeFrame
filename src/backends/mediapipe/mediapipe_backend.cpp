@@ -135,6 +135,7 @@ public:
                 auto detector = shared_detector ? shared_detector : std::make_shared<MetaDetector>();
                 std::string e;
                 if (detector->loaded() || detector->load(meta_path, threads, det_backbone, det_check, det_how, e)) {
+                    detector->brighten = std::clamp(static_cast<float>(cfg.get_double("brighten_dark", 0)), 0.0f, 128.0f) / 255.0f;
                     cam->meta = std::move(detector);
                     if (share_detector) shared_detector = cam->meta;
                     cam->feed = MetaDetector::feed_for(c.name);

@@ -34,10 +34,10 @@ public:
     // Every loop: re-reads the files if they changed, saves edits. True if the page needs drawing again.
     bool tick(double now_s);
     void update_context();  // Context::Update, with bindings syncing not taken as user edits
-    // Preview and tests: "tab:tracking", "tab:hands", "tab:gestures", "confirm_off", "pending" (a model change waiting
+    // Preview and tests: "action:themes" (the keyboard's themes, "action:themes:Light" a group of them), "tab:tracking", "tab:hands", "tab:gestures", "confirm_off", "pending" (a model change waiting
     // for Apply), "closable" (the app's Close button).
     void show(const std::string& what);
-    // Tallest tab, in px, for sizing the overlay texture once.
+    // Tallest tab (but the guide), in px, for sizing the overlay texture once.
     float tallest(const std::string& root_id);
 
 private:

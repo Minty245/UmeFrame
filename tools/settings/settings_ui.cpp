@@ -15,6 +15,7 @@
 #include "common/active_model.h"
 #include "common/fast_hands.h"
 #include "conf_file.h"
+#include "../keyboard_themes.h"
 
 namespace fht::settings {
 
@@ -75,6 +76,27 @@ struct Card {
     std::vector<Row> rows;
 };
 
+// The Guide tab: what each gesture does, with its picture (assets/guide, drawn by dev/guide_pictures.py).
+struct Tip {
+    Rml::String picture, title, text;
+};
+struct TipGroup {
+    Rml::String title;
+    std::vector<Tip> tips;
+};
+
+// The keyboard's themes, on their own page (See all): each a small picture of the keyboard, in groups, all built and one shown.
+struct ThemePicture {
+    Rml::String id, name, picture;  // picture: see keyboard_picture() in main.cpp
+    bool on = false, end = false;   // end: the last of its line of three
+};
+struct ThemeGroup {
+    Rml::String id, label;
+    bool shown = false;
+    std::vector<ThemePicture> themes;
+};
+constexpr const char* kThemeGroups[] = {"Dark", "Color", "Light", "Special"};  // as keyboardview::Group
+
 struct Chip {
     Rml::String text;
     int kind = 0;  // 1 pink, 2 mint, 3 gray, 4 green (good models running)
@@ -86,7 +108,14 @@ const char* const kColors[][2] = {{"8CC7FF", "Pale blue"}, {"4FE0C8", "Mint"}, {
                                    {"303132", "Gray"}};
 
 // Settings the tracker only reads when it starts: changed together, written by Apply (which restarts it).
-bool needs_restart(const std::string& key) { return key == "backend" || key == "suppress_game_input_in_room_view"; }
+bool needs_restart(const std::string& key) {
+    return key == "backend" || key == "suppress_game_input_in_room_view" || key == "surface_touchpad_position" ||
+           key == "surface_keyboard" || key == "surface_keyboard_swipe_typing" || key == "surface_keyboard_autocorrect" ||
+           key == "surface_touchpad" || key == "surface_touchpad_natural_scroll";
+}
+
+// The touchpad's glide, one row for two settings (ms, 0 = off): the pointer's and the page's, with their defaults.
+constexpr const char* kGlide[2][2] = {{"surface_touchpad_glide_ms", "300"}, {"surface_touchpad_scroll_glide_ms", "500"}};
 
 }  // namespace
 
@@ -101,6 +130,10 @@ struct Page::Impl {
     std::string active;  // the models the tracker really started (fht-trackerd.model), "" = not yet / not running
     std::string pc;      // the PC's UmeFrame doesn't match (fht-trackerd.pc): pc_older, pc_newer or ""
     int prediction = 50;
+    int hand_area = 20;            // the slider's place, 0-100: finer at the small end
+    Rml::String hand_area_text;    // what it stands for
+    static constexpr int kMostArea = 250;  // mm
+    static int area_mm(int at) { return int(std::lround(kMostArea * at * at / 10000.0)); }
     bool in_update = false, changed = true;
     std::string fast;  // tracking frequency now: off | auto | 60 | 90 (45: left by 1.1.x in XRService's file)
     Rml::ElementDocument* doc = nullptr;
@@ -111,6 +144,10 @@ struct Page::Impl {
     std::vector<Tab> tabs;
     std::vector<Card> cards;
     std::vector<Chip> chips;
+    std::vector<TipGroup> guide;
+    std::vector<ThemeGroup> theme_groups;
+    Rml::String theme_picture;  // the one in use
+    bool guide_shown = false, themes_shown = false;
     bool apply_shown = false, confirm_shown = false, closable = false;
 
     Impl(Rml::Context* c, Paths p, Hooks h)
@@ -133,6 +170,11 @@ struct Page::Impl {
     }
     // A switch, read as the tracker or driver reads it.
     bool flag(File f, const std::string& key, bool def) { return truthy(value(f, key, ""), def); }
+    // Whether the touchpad's pointer (0) or page (1) glides; with_pending: as chosen on the page, not yet applied.
+    bool glides(int i, bool with_pending) {
+        const std::string v = with_pending ? value(File::Tracker, kGlide[i][0], kGlide[i][1]) : tracker.get(kGlide[i][0], kGlide[i][1]);
+        return std::atoi(v.empty() ? kGlide[i][1] : v.c_str()) > 0;
+    }
     // A choice: the readers compare these in lower case.
     std::string word(File f, const std::string& key, const std::string& def) { return lower(value(f, key, def)); }
 
@@ -151,6 +193,9 @@ struct Page::Impl {
         return have("hand_model.json") && ((have("fwdpe_1view_int8.onnx") && have("fwdpe_2view_int8.onnx")) ||
                                            (have("fwdpe_1view.onnx") && have("fwdpe_2view.onnx")));
     }
+    bool have_keyboard() const { return have("skb_v32_int8.onnx") || have("skb_v32.onnx"); }  // built since 1.3.0
+    // The desk keyboard and the thumb gestures are Meta's models'.
+    bool uses_meta() { return backend_now() == "meta" || active == "meta" || (backend_now() == "auto" && have_meta()); }
     bool have_umetrack() const {
         return have("umetrack_1view_int8.onnx") && have("umetrack_2view_int8.onnx") &&
                (have("umetrack_hand_model.json") || have("hand_model.json"));
@@ -187,14 +232,106 @@ struct Page::Impl {
         return r;
     }
 
+    // The gestures that are turned on, and no others.
+    void build_guide() {
+        auto on = [&](const char* key, bool def) { return flag(File::Tracker, key, def); };
+        auto pic = [](const char* name) { return Rml::String("guide/") + name + ".png"; };
+        TipGroup hands{"Hands", {}};
+        auto& h = hands.tips;
+        h.push_back({pic("click"), "Click", "Point, then pinch your thumb and index finger."});
+        h.push_back({pic("scroll"), "Scroll", "Pinch your thumb and middle finger, then move up or down. Let go while moving to flick."});
+        h.push_back({pic("right_click"), "Right click", "Pinch your thumb and little finger. In games: the menu button."});
+        if (uses_meta()) {
+            h.push_back({pic("thumb"), "Thumb swipe", "Slide your thumb along or across your index finger to scroll."});
+            if (word(File::Tracker, "thumb_tap", "trigger") == "trigger")
+                h.push_back({pic("thumb_tap"), "Thumb tap", "Tap your thumb on the side of your index finger to click."});
+        }
+        if (on("dashboard_gesture", true)) {
+            const std::string side = word(File::Tracker, "dashboard_hand", "either");
+            const std::string palm = side == "left" ? "Look at your left palm" : side == "right" ? "Look at your right palm" : "Look at your palm";
+            const bool recenter = on("palm_pinch_recenter", true);
+            h.push_back({pic("dashboard"), "Dashboard", palm + ", pinch your thumb and index finger" + (recenter ? ", and let go." : ".")});
+            if (recenter) h.push_back({pic("recenter"), "Recenter", "The same, but keep holding until the ring fills. Then let go."});
+        }
+        if (on("passthrough_pinch", true))
+            h.push_back({pic("passthrough"), "See your room", "Look at both palms, pinch with both hands and hold still a moment."});
+        guide = {hands};
+        if (!uses_meta() || !on("surface_keyboard", true) || !have_keyboard()) return;
+        const bool alone = on("surface_touchpad", false) && word(File::Tracker, "surface_touchpad_position", "beside") == "alone";
+        TipGroup keys{alone ? "Desk touchpad and small keyboard" : "Desk keyboard", {}};
+        auto& k = keys.tips;
+        k.push_back({pic("place"), "Place it", alone ? "Rest both hands flat on your desk for a moment. The touchpad appears between them."
+                                                     : "Rest both hands flat on your desk for a moment. The keys appear under them."});
+        k.push_back({pic("pats"), "Move it", "Pat the desk twice with both hands, then leave them where you want it."});
+        if (!alone) k.push_back({pic("caps"), "Caps Lock", "Tap Shift twice, quickly."});
+        const std::string hold = word(File::Tracker, "surface_keyboard_hold", "backspace");
+        if (hold.find("backspace") != std::string::npos || hold == "all")
+            k.push_back({pic("hold"), "Repeat a key", "Keep your finger down on Backspace or Enter."});
+        std::string swipe = hold == "all" ? "off" : word(File::Tracker, "surface_keyboard_swipe", "space, backspace");
+        const size_t back = swipe.find("backspace");
+        if (back != std::string::npos) swipe.erase(back, 9);
+        if (swipe.find("space") != std::string::npos)
+            k.push_back({pic("swipe_space"), "Move the text cursor", "Press the space bar and slide along it."});
+        if (back != std::string::npos)
+            k.push_back({pic("swipe_back"), "Highlight words", "Press Backspace and slide left. Then press it again to erase them, or type over them."});
+        if (hold != "all" && on("surface_keyboard_swipe_typing", true))
+            k.push_back({pic("swipe_word"), "Swipe a word", "Press its first letter, slide over the others, then lift. Wrong word? Tap another above the keys, or Backspace."});
+        if (on("surface_keyboard_autocorrect", false))
+            k.push_back({pic("undo"), "Undo autocorrect", "Press Backspace right after it changes a word, or tap another above the keys."});
+        k.push_back({pic("raise"), "Get your laser back", "Lift your hand about 10 cm (4 in) above the desk."});
+        guide.push_back(keys);
+        if (!on("surface_touchpad", false)) return;
+        TipGroup pad{"Desk touchpad", {}};
+        auto& p = pad.tips;
+        p.push_back({pic("point"), "Move the pointer", glides(0, true) ? "Slide your index or middle finger. Flick it and the pointer rolls on."
+                                                                        : "Slide your index or middle finger."});
+        p.push_back({pic("tap"), "Click", "Tap with one finger."});
+        p.push_back({pic("drag"), "Drag", "Tap, then touch again right away and slide."});
+        p.push_back({pic("tap2"), "Right click", "Tap with two fingers."});
+        p.push_back({pic("tap3"), "Middle click", "Tap with three fingers."});
+        p.push_back({pic("scroll2"), "Scroll", "Slide two fingers. The faster you go, the further it scrolls."});
+        if (hold != "all" && on("surface_keyboard_swipe_typing", true))
+            p.push_back({pic("small"), "Small keyboard", "Tap \"abc\" in the corner to swipe words there with one hand. Tap the corner again for the touchpad."});
+        guide.push_back(pad);
+    }
+
+    // A small picture of the keyboard in this theme, with the key shape and accent color chosen: main.cpp draws it.
+    std::string keyboard_picture(const keyboardview::Theme& t) {
+        char radius[16];
+        std::snprintf(radius, sizeof(radius), "%.2f", keyboardview::shape_radius(word(File::Driver, "keyboard_key_shape", "auto"), t));
+        return std::string("?keyboard/") + t.id + "/" + lower(value(File::Driver, "keyboard_accent_color", "auto")) + "/" + radius;
+    }
+    void build_themes() {
+        const keyboardview::Theme& now = keyboardview::find_theme(word(File::Driver, "keyboard_theme", "steam"));
+        theme_picture = keyboard_picture(now);
+        std::string shown;
+        for (const ThemeGroup& g : theme_groups)
+            if (g.shown) shown = g.id;
+        if (!themes_shown || shown.empty()) shown = kThemeGroups[static_cast<size_t>(now.group)];  // opens at the one in use
+        theme_groups.clear();
+        for (const char* id : kThemeGroups) theme_groups.push_back({id, id, id == shown, {}});
+        for (const keyboardview::Theme& t : keyboardview::kThemes) {
+            std::vector<ThemePicture>& in = theme_groups[static_cast<size_t>(t.group)].themes;
+            in.push_back({t.id, t.name, keyboard_picture(t), t.id == std::string(now.id), in.size() % 3 == 2});
+        }
+    }
+
     void rebuild() {
         tabs = {{"tracking", "Tracking", tab == "tracking"},
                 {"hands", "Hand model", tab == "hands"},
                 {"gestures", "Gestures", tab == "gestures"}};
+        const bool keyboard = flag(File::Tracker, "surface_keyboard", true);
+        if (uses_meta()) tabs.push_back({"keyboard", "Keyboard", tab == "keyboard"});
+        else if (tab == "keyboard") tabs[0].on = true, tab = "tracking";
+        guide_shown = tab == "guide";
+        tabs.push_back({"guide", "Guide", guide_shown});
+        build_guide();
+        build_themes();
+        themes_shown = themes_shown && tab == "keyboard" && keyboard;
         bool enabled = flag(File::Tracker, "enabled", true);
-        cards = {{"tracking"}, {"hands"}, {"gestures"}};
+        cards = {{"tracking"}, {"hands"}, {"gestures"}, {"keyboard"}};
         for (Card& card : cards) {
-            card.shown = card.id == tab;
+            card.shown = card.id == tab && !themes_shown;
             std::vector<Row>& rows = card.rows;
             if (card.id == "tracking") {
                 Row on = toggle("enabled", "Hand tracking",
@@ -243,7 +380,7 @@ struct Page::Impl {
                 std::string hm = value(File::Driver, "hand_model", "ghost");
                 Row look = choice("hand_model", "Hand model", "Shown while no game draws its own hands", lower(hm),
                                   {{"ghost", "Ghost"}, {"solid", "Solid"}, {"capsules", "Capsules"}, {"glove", "Glove"},
-                                   {"off", "Off"}});
+                                   {"passthrough", "Real hands"}, {"off", "Off"}});
                 bool builtin = std::any_of(look.options.begin(), look.options.end(), [](const Opt& o) { return o.on; });
                 Row c{"hand_model", "Your models", "", "choice"};
                 std::vector<std::string> mine = custom_hands();
@@ -259,6 +396,13 @@ struct Page::Impl {
                 if (!builtin && used == mine.end())  // a file name or path the page doesn't list
                     look.note = "driver.txt has hand_model = " + hm;
                 rows.push_back(look);
+                if (lower(hm) == "passthrough") {
+                    const int mm = std::clamp(std::atoi(driver.get("hand_passthrough_area_mm", "10").c_str()), 0, kMostArea);
+                    if (area_mm(hand_area) != mm) hand_area = int(std::lround(100 * std::sqrt(double(mm) / kMostArea)));
+                    hand_area_text = std::to_string(mm) + " mm";
+                    rows.push_back({"hand_passthrough_area_mm", "Area around your hands",
+                                    "Small: your hands’ shape. Big: a circle around them.", "area"});
+                }
                 rows.push_back(c);
                 std::string col = lower(value(File::Driver, "hand_color", "auto"));
                 Row s{"hand_color", "Model tint", "Auto: the look's own", "swatches"};
@@ -281,6 +425,65 @@ struct Page::Impl {
                                       {{"auto", "Dashboard & No App"}, {"dashboard", "Dashboard Only"}, {"always", "Always"}}));
                 rows.push_back(toggle("debug_skeleton", "Debug skeleton", "Overlays tracked joints + the SteamVR skeleton.",
                                       flag(File::Driver, "debug_skeleton", false)));
+            } else if (card.id == "keyboard") {
+                auto later = [&](Row row) {  // waits for Apply
+                    row.pending = pending.count(row.key) != 0;
+                    rows.push_back(row);
+                };
+                Row main = toggle("surface_keyboard", "Desk keyboard", "Rest both hands flat on your desk and it appears under them.", keyboard);
+                if (keyboard && word(File::Driver, "hand_model", "ghost") == "off" && !flag(File::Driver, "debug_skeleton", false))
+                    main.note = "Needs the hand model, which is off";
+                if (keyboard && !have_keyboard()) main.note = "Your Meta models are from before the keyboard. Run the installer again to add it";
+                later(main);
+                if (!keyboard) {
+                    rows.back().last = true;
+                    continue;
+                }
+                later(toggle("surface_keyboard_swipe_typing", "Swipe typing", "Slide from letter to letter, then lift. English.",
+                             flag(File::Tracker, "surface_keyboard_swipe_typing", true)));
+                later(toggle("surface_keyboard_autocorrect", "Autocorrect", "Space fixes the word before it. Backspace right after undoes that.",
+                             flag(File::Tracker, "surface_keyboard_autocorrect", false)));
+                const keyboardview::Theme& now = keyboardview::find_theme(word(File::Driver, "keyboard_theme", "steam"));
+                rows.push_back({"keyboard_theme", "Theme", now.name, "theme"});
+                const std::string ac = lower(value(File::Driver, "keyboard_accent_color", "auto"));
+                Row a{"keyboard_accent_color", "Accent color", "Enter and pressed keys. Auto: the theme’s", "swatches"};
+                a.options.push_back({"auto", "Auto", "", ac == "auto"});
+                for (auto& k : kColors)
+                    if (std::string(k[0]) != "303132") a.options.push_back({k[0], k[1], std::string("#") + k[0], ac == lower(k[0])});
+                if (std::none_of(a.options.begin(), a.options.end(), [](const Opt& o) { return o.on; }))
+                    a.note = "driver.txt has keyboard_accent_color = " + ac;
+                rows.push_back(a);
+                rows.push_back(choice("keyboard_effect", "Key effect", "What a key does after you press it", word(File::Driver, "keyboard_effect", "off"),
+                                      {{"off", "Off"}, {"fade", "Fade"}, {"ripple", "Ripple"}, {"heat", "Heat"}}));
+                rows.push_back(choice("keyboard_key_shape", "Key shape", "Auto: the theme’s", word(File::Driver, "keyboard_key_shape", "auto"),
+                                      {{"auto", "Auto"}, {"square", "Square"}, {"rounded", "Rounded"}, {"round", "Round"}}));
+                rows.push_back(choice("keyboard_opacity", "Opacity", "How much of your desk shows through",
+                                      value(File::Driver, "keyboard_opacity", "80"),
+                                      {{"40", "40%"}, {"60", "60%"}, {"80", "80%"}, {"100", "100%"}}));
+                rows.push_back(choice("keyboard_idle_opacity", "When your hands leave", "",
+                                      value(File::Driver, "keyboard_idle_opacity", "35"),
+                                      {{"100", "Stay"}, {"35", "Fade"}, {"0", "Hide"}}));
+                rows.push_back(choice("keyboard_sound", "Key sound", "", word(File::Driver, "keyboard_sound", "light"),
+                                      {{"off", "Off"}, {"light", "Light"}, {"deep", "Deep"}}));
+                // One row for surface_touchpad (on/off) and where it goes: Meta has it beside the keys, a laptop below.
+                Row p = choice("touchpad", "Touchpad", "Beside or below the keys, or without them for a small desk",
+                               flag(File::Tracker, "surface_touchpad", false) ? word(File::Tracker, "surface_touchpad_position", "beside") : "off",
+                               {{"off", "Off"}, {"beside", "Beside"}, {"below", "Below"}, {"alone", "On its own"}});
+                p.pending = pending.count("surface_touchpad") || pending.count("surface_touchpad_position");
+                rows.push_back(p);
+                // Also taste: which way scrolling goes is what your other computer does, and some like a pointer that rolls
+                // on, some want it to stop where the finger does.
+                if (flag(File::Tracker, "surface_touchpad", false)) {
+                    Row n = toggle("surface_touchpad_natural_scroll", "Natural scrolling", "The page follows your fingers, as on a Mac.",
+                                   flag(File::Tracker, "surface_touchpad_natural_scroll", false));
+                    later(n);
+                    const bool on[2] = {glides(0, true), glides(1, true)};
+                    Row g = choice("glide", "Trackball glide", "Flick and lift: it rolls on. Touch the pad to stop it.",
+                                   on[0] ? (on[1] ? "both" : "pointer") : on[1] ? "scroll" : "off",
+                                   {{"off", "Off"}, {"pointer", "Pointer"}, {"scroll", "Scrolling"}, {"both", "Both"}});
+                    g.pending = pending.count(kGlide[0][0]) || pending.count(kGlide[1][0]);
+                    rows.push_back(g);
+                }
             } else {
                 bool dashboard = flag(File::Tracker, "dashboard_gesture", true);
                 bool recenter = flag(File::Tracker, "palm_pinch_recenter", true);
@@ -357,10 +560,12 @@ struct Page::Impl {
             chips.push_back({t, active == "meta" || active == "umetrack" ? 4 : 3});
         } else if (running == 1 && enabled) {
             chips.push_back({"Active model: starting…", 3});
+        } else if (!have_meta() && !have_umetrack()) {
+            chips.push_back({"No hand models installed", 1});  // why the tracker isn't running
         } else {
             chips.push_back({"Chosen model: " + name(b), 3});  // nothing running: what will run
         }
-        if (running == 0) chips.push_back({"Tracker not running", 1});
+        if (running == 0 && (have_meta() || have_umetrack())) chips.push_back({"Tracker not running", 1});
         if (model) model.DirtyAllVariables();
         changed = true;
     }
@@ -370,12 +575,15 @@ struct Page::Impl {
                                               "streaming_hands", "lost_hand_hold_ms"};
         for (const char* k : kDriver)
             if (key == k) return File::Driver;
+        if (key.rfind("keyboard_", 0) == 0) return File::Driver;  // its look (the tracker's own are surface_keyboard_*)
         return File::Tracker;
     }
 
     void set(const std::string& key, const std::string& v) {
         if (needs_restart(key)) {
-            std::string now = truthy(tracker.get(key, ""), false) ? "1" : "0";
+            const bool on_by_default = key == "surface_keyboard" || key == "surface_keyboard_swipe_typing";
+            std::string now = key == "surface_touchpad_position" ? lower(tracker.get(key, "beside"))
+                            : truthy(tracker.get(key, ""), on_by_default) ? "1" : "0";
             if (now == v) pending.erase(key);
             else pending[key] = v;
         } else {
@@ -392,20 +600,17 @@ struct Page::Impl {
     }
 
     void on_toggle(const std::string& key) {
+        const Row* row = nullptr;
         for (const Card& card : cards)
             for (const Row& r : card.rows)
-                if (r.key == key && r.off) return;
+                if (r.key == key && r.kind == "switch") row = &r;
+        if (!row || row->off) return;
         if (key == "enabled") {
             if (flag(File::Tracker, "enabled", true)) { confirm_shown = true; rebuild(); }  // ask first
             else set("enabled", "1");
             return;
         }
-        static const std::map<std::string, bool> kDefaults = {
-            {"debug_skeleton", false}, {"palm_pinch_recenter", true},
-            {"passthrough_pinch", true}, {"suppress_game_input_in_room_view", false}};
-        auto it = kDefaults.find(key);
-        if (it == kDefaults.end()) return;
-        set(key, flag(file_of(key), key, it->second) ? "0" : "1");
+        set(key, row->on ? "0" : "1");
     }
 
     void on_choose(const std::string& key, const std::string& id) {
@@ -437,6 +642,21 @@ struct Page::Impl {
             rebuild();
             return;
         }
+        if (key == "glide") {
+            for (int i = 0; i < 2; ++i) {
+                const bool want = id == "both" || id == (i ? "scroll" : "pointer");
+                if (want == glides(i, false)) pending.erase(kGlide[i][0]);  // as it is: a value tuned by hand stays
+                else pending[kGlide[i][0]] = want ? kGlide[i][1] : "0";
+            }
+            rebuild();
+            return;
+        }
+        if (key == "touchpad") {
+            if (id == "off") pending.erase("surface_touchpad_position");  // Off keeps the place for turning it back on
+            else set("surface_touchpad_position", id);
+            set("surface_touchpad", id == "off" ? "0" : "1");
+            return;
+        }
         if (key == "dashboard") {
             tracker.set("dashboard_gesture", id == "off" ? "0" : "1");
             if (id != "off") tracker.set("dashboard_hand", id);  // Off keeps the hand for turning it back on
@@ -456,6 +676,21 @@ struct Page::Impl {
     void on_action(const std::string& a) {
         if (a == "close" && hooks.close) hooks.close();
         else if (a == "undo") { pending.clear(); rebuild(); }
+        else if (a == "themes" || a == "themes_back") {
+            themes_shown = a == "themes";
+            theme_groups.clear();
+            if (doc) doc->SetScrollTop(0);
+            rebuild();
+        } else if (a.rfind("themes:", 0) == 0) {  // a group of them
+            for (ThemeGroup& g : theme_groups) g.shown = g.id == a.substr(7);
+            rebuild();
+        } else if (a == "theme_next" || a == "theme_prev") {
+            const std::string now = keyboardview::find_theme(word(File::Driver, "keyboard_theme", "steam")).id;
+            const size_t n = std::size(keyboardview::kThemes);
+            size_t i = 0;
+            while (keyboardview::kThemes[i].id != now) ++i;
+            set("keyboard_theme", keyboardview::kThemes[(i + (a == "theme_next" ? 1 : n - 1)) % n].id);
+        }
         else if (a == "apply") {
             std::string fh;
             if (auto it = pending.find("fast_hands"); it != pending.end()) {
@@ -520,6 +755,32 @@ struct Page::Impl {
             h.RegisterMember("on", &Tab::on);
         }
         c.RegisterArray<std::vector<Tab>>();
+        if (auto h = c.RegisterStruct<Tip>()) {
+            h.RegisterMember("picture", &Tip::picture);
+            h.RegisterMember("title", &Tip::title);
+            h.RegisterMember("text", &Tip::text);
+        }
+        c.RegisterArray<std::vector<Tip>>();
+        if (auto h = c.RegisterStruct<TipGroup>()) {
+            h.RegisterMember("title", &TipGroup::title);
+            h.RegisterMember("tips", &TipGroup::tips);
+        }
+        c.RegisterArray<std::vector<TipGroup>>();
+        if (auto h = c.RegisterStruct<ThemePicture>()) {
+            h.RegisterMember("id", &ThemePicture::id);
+            h.RegisterMember("name", &ThemePicture::name);
+            h.RegisterMember("picture", &ThemePicture::picture);
+            h.RegisterMember("on", &ThemePicture::on);
+            h.RegisterMember("end", &ThemePicture::end);
+        }
+        c.RegisterArray<std::vector<ThemePicture>>();
+        if (auto h = c.RegisterStruct<ThemeGroup>()) {
+            h.RegisterMember("id", &ThemeGroup::id);
+            h.RegisterMember("label", &ThemeGroup::label);
+            h.RegisterMember("shown", &ThemeGroup::shown);
+            h.RegisterMember("themes", &ThemeGroup::themes);
+        }
+        c.RegisterArray<std::vector<ThemeGroup>>();
         if (auto h = c.RegisterStruct<Chip>()) {
             h.RegisterMember("text", &Chip::text);
             h.RegisterMember("kind", &Chip::kind);
@@ -529,6 +790,11 @@ struct Page::Impl {
         c.Bind("tabs", &tabs);
         c.Bind("cards", &cards);
         c.Bind("chips", &chips);
+        c.Bind("guide", &guide);
+        c.Bind("guide_shown", &guide_shown);
+        c.Bind("theme_groups", &theme_groups);
+        c.Bind("theme_picture", &theme_picture);
+        c.Bind("themes_shown", &themes_shown);
         c.Bind("error", &error);
         c.Bind("apply_shown", &apply_shown);
         c.Bind("apply_note", &apply_note);
@@ -538,6 +804,8 @@ struct Page::Impl {
         c.BindEventCallback("tab", [this, arg](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& a) {
             if (in_update || a.empty()) return;
             tab = arg(a, 0);
+            themes_shown = false;
+            if (doc) doc->SetScrollTop(0);
             rebuild();
         });
         c.Bind("prediction", &prediction);
@@ -549,6 +817,21 @@ struct Page::Impl {
             driver.set("prediction_strength_pct", std::to_string(percent));
             save();
             model.DirtyVariable("prediction");
+        });
+        c.Bind("hand_area", &hand_area);
+        c.Bind("hand_area_text", &hand_area_text);
+        c.BindEventCallback("area", [this](Rml::DataModelHandle, Rml::Event& event, const Rml::VariantList&) {
+            if (in_update || confirm_shown) return;
+            const int at = std::clamp(int(std::lround(event.GetParameter<float>("value", 20))), 0, 100);
+            if (hand_area == at) return;
+            const bool other = area_mm(at) != area_mm(hand_area);
+            hand_area = at;
+            model.DirtyVariable("hand_area");
+            if (!other) return;
+            hand_area_text = std::to_string(area_mm(at)) + " mm";
+            model.DirtyVariable("hand_area_text");
+            driver.set("hand_passthrough_area_mm", std::to_string(area_mm(at)));
+            save();
         });
         c.BindEventCallback("toggle", [this, arg](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& a) {
             if (!in_update && !confirm_shown && !a.empty()) on_toggle(arg(a, 0));
@@ -644,7 +927,7 @@ void Page::show(const std::string& what) {
 float Page::tallest(const std::string& root_id) {
     float h = 0;
     std::string keep = d->tab;
-    for (const char* t : {"tracking", "hands", "gestures"}) {
+    for (const char* t : {"tracking", "hands", "gestures", "keyboard"}) {  // not the guide: it scrolls
         d->tab = t;
         d->rebuild();
         update_context();

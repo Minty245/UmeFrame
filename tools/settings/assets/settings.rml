@@ -39,7 +39,8 @@
 		.orow .pend { font-size: 13dp; color: #ff9cc8; margin-top: 4dp; }
 
 		/* bigger hit targets for the laser */
-		input.range { width: 260dp; height: 40dp; margin-right: 20dp; }
+		input.range { width: 260dp; height: 40dp; margin-right: 12dp; }
+		.ctl .val { display: block; flex: 0 0 64dp; text-align: right; }
 		input.range slidertrack { margin-top: 16dp; height: 8dp; background-color: #454557; border-radius: 4dp; }
 		input.range sliderprogress { height: 8dp; background-color: #87e5cc; border-radius: 4dp; }
 		input.range sliderbar { margin-top: 4dp; width: 32dp; height: 32dp; background-color: #87e5cc; border-radius: 16dp; }
@@ -56,6 +57,35 @@
 		.sw.on { border-color: #ffffff; }
 		.sw.auto { width: auto; padding: 0 14dp; line-height: 38dp; font-size: 15dp; font-weight: 500; color: #a3a3b2; background-color: #1b1b24; border-color: #2a2a36; }
 		.sw.auto.on { color: #ffb3d4; border-color: #ff7eb673; background-color: #ff7eb624; }
+		.tipsh { font-size: 20dp; font-weight: 600; margin: 24dp 0 12dp; }
+		.tipsh.first { margin-top: 0; }
+		.tips { display: flex; flex-direction: row; flex-wrap: wrap; justify-content: space-between; }
+		.tip { flex: 0 0 434dp; box-sizing: border-box; min-height: 112dp; margin-bottom: 12dp; padding: 10dp 18dp 10dp 10dp; display: flex; flex-direction: row; align-items: center; border-radius: 16dp; background-color: #111117; border-width: 1dp; border-color: #1f1f28; }
+		.tip img { width: 120dp; height: 92dp; flex: 0 0 120dp; margin-right: 16dp; }
+		.tip .txt { flex: 1 1 0; }
+		.tip .lab { font-size: 18dp; font-weight: 500; }
+		.tip .hint { font-size: 14dp; line-height: 19dp; color: #a3a3b2; margin-top: 4dp; }
+		/* the keyboard's theme: a picture of it with arrows, and the page with all of them */
+		.arrow { width: 48dp; height: 48dp; flex: 0 0 48dp; box-sizing: border-box; border-radius: 14dp; background-color: #1b1b24; border-width: 1dp; border-color: #2a2a36; cursor: pointer; }
+		.arrow:hover { background-color: #22222d; }
+		.arrow div { width: 12dp; height: 12dp; margin: 17dp 0 0 20dp; box-sizing: border-box; border-left: 2dp #c9c9d4; border-bottom: 2dp #c9c9d4; transform: rotate(45deg); }
+		.arrow.next div { margin-left: 14dp; transform: rotate(225deg); }
+		.ctl .keys { width: 232dp; height: 80dp; flex: 0 0 232dp; margin: 6dp 12dp; }
+		.all { height: 48dp; line-height: 46dp; flex: 0 0 auto; padding: 0 18dp; margin-left: 12dp; border-radius: 14dp; font-size: 15dp; font-weight: 500; color: #ffb3d4; background-color: #ff7eb624; border-width: 1dp; border-color: #ff7eb673; cursor: pointer; }
+		.all:hover { background-color: #ff7eb638; }
+		#themebar { justify-content: space-between; height: 62dp; margin-bottom: 20dp; }
+		#themebar .title { font-size: 22dp; font-weight: 500; margin-left: 14dp; }
+		.segs.groups { padding: 5dp; border-radius: 16dp; }
+		.groups .seg { height: 48dp; line-height: 48dp; padding: 0 16dp; border-radius: 12dp; font-size: 15dp; margin-right: 4dp; }
+		.groups .seg.on { background-color: #ff7eb624; color: #ffb3d4; border-width: 1dp; border-color: #ff7eb673; line-height: 46dp; }
+		.themes { display: flex; flex-direction: row; flex-wrap: wrap; }
+		.theme { flex: 0 0 32%; box-sizing: border-box; height: 142dp; margin: 0 2% 14dp 0; padding: 10dp; border-radius: 14dp; background-color: #111117; border-width: 2dp; border-color: #1f1f28; cursor: pointer; }
+		.theme.end { margin-right: 0; }
+		.theme:hover { background-color: #17171f; }
+		.theme img { display: block; width: 100%; height: 91dp; }
+		.theme .name { font-size: 15dp; font-weight: 500; color: #c9c9d4; margin: 6dp 0 0 3dp; }
+		.theme.on { border-color: #4fe0c8; }
+		.theme.on .name { color: #4fe0c8; }
 		.empty { font-size: 14dp; color: #5c5c6a; }
 
 		#foot { justify-content: space-between; margin-top: 20dp; height: 52dp; }
@@ -90,7 +120,16 @@
 		</div>
 	</div>
 
-	<div id="bar" class="row">
+	<div id="themebar" class="row" data-if="themes_shown">
+		<div class="row">
+			<div class="arrow" data-event-click="action('themes_back')"><div/></div>
+			<div class="title">Keyboard themes</div>
+		</div>
+		<div class="segs groups">
+			<div class="seg" data-for="g : theme_groups" data-class-on="g.shown" data-event-click="action('themes:' + g.id)">{{g.label}}</div>
+		</div>
+	</div>
+	<div id="bar" class="row" data-if="!themes_shown">
 		<div class="tabs">
 			<div class="tabb" data-for="t : tabs" data-class-on="t.on" data-event-click="tab(t.id)">{{t.label}}</div>
 		</div>
@@ -106,7 +145,11 @@
 			</div>
 			<div class="ctl" data-if="r.kind == 'prediction'">
 				<input type="range" min="0" max="100" step="1" data-attr-value="prediction" data-event-change="predict()"/>
-				<span>{{prediction}}%</span>
+				<span class="val">{{prediction}}%</span>
+			</div>
+			<div class="ctl" data-if="r.kind == 'area'">
+				<input type="range" min="0" max="100" step="1" data-attr-value="hand_area" data-event-change="area()"/>
+				<span class="val">{{hand_area_text}}</span>
 			</div>
 			<div class="ctl" data-if="r.kind == 'switch'">
 				<div class="switch" data-class-on="r.on" data-event-click="toggle(r.key)"><div class="knob"/></div>
@@ -117,9 +160,34 @@
 				</div>
 				<span class="empty" data-if="r.options.size == 0">None yet</span>
 			</div>
+			<div class="ctl" data-if="r.kind == 'theme'">
+				<div class="arrow" data-event-click="action('theme_prev')"><div/></div>
+				<img class="keys" data-attr-src="theme_picture"/>
+				<div class="arrow next" data-event-click="action('theme_next')"><div/></div>
+				<div class="all" data-event-click="action('themes')">See all</div>
+			</div>
 			<div class="ctl" data-if="r.kind == 'swatches'">
 				<div data-for="o : r.options" class="sw" data-class-on="o.on" data-class-auto="o.swatch == ''"
 				     data-style-background-color="o.swatch == '' ? '#1b1b24' : o.swatch" data-event-click="choose(r.key, o.id)"><span data-if="o.swatch == ''">{{o.label}}</span></div>
+			</div>
+		</div>
+	</div>
+	<div data-if="themes_shown">
+		<div class="themes" data-for="g : theme_groups" data-if="g.shown">
+			<div class="theme" data-for="t : g.themes" data-class-on="t.on" data-class-end="t.end" data-event-click="choose('keyboard_theme', t.id)">
+				<img data-attr-src="t.picture"/>
+				<div class="name">{{t.name}}</div>
+			</div>
+		</div>
+	</div>
+	<div data-if="guide_shown">
+		<div data-for="g, i : guide">
+			<div class="tipsh" data-class-first="i == 0">{{g.title}}</div>
+			<div class="tips">
+				<div class="tip" data-for="t : g.tips">
+					<img data-attr-src="t.picture"/>
+					<div class="txt"><div class="lab">{{t.title}}</div><div class="hint">{{t.text}}</div></div>
+				</div>
 			</div>
 		</div>
 	</div>

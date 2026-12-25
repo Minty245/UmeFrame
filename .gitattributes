@@ -5,3 +5,4 @@
 *.dll binary
 *.exe binary
 *.png binary
+third_party/swipe_typing/swipe-model.bin binary

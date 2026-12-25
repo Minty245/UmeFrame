@@ -31,15 +31,24 @@
 #include "backends/hand_visibility.h"
 #include "backends/mediapipe/hand_fusion.h"
 #include "backends/umetrack/hand_motion_filter.h"
+#include "backends/brighten.h"
 #include "backends/mediapipe/mp_hands.h"
 #include "backends/ort_session.h"
 #include "backends/split_net.h"
 #include "backends/umetrack/microgestures.h"
+#include "backends/umetrack/auto_correct.h"
+#include "backends/umetrack/swipe_words.h"
+#include "backends/umetrack/surface_keyboard.h"
+#include "backends/umetrack/surface_touchpad.h"
+#include "common/udp.h"
+#include "fht/keyboard_view.h"
 #include "backends/umetrack/ume_geometry.h"
 #include "common/cpu_place.h"
 #include "common/latency_window.h"
 #include "common/png_writer.h"
 #include "gestures/one_euro.h"
+#include "output/virtual_keyboard.h"
+#include "output/virtual_mouse.h"
 
 namespace fht {
 
@@ -54,6 +63,7 @@ using Clock = std::chrono::steady_clock;
 
 constexpr int kMem = 18 * 6 * 6;  // UmeTrack's memory; Meta's DPE uses 18x4x4 (mem_size_ follows the model)
 constexpr int kPx = kCropSize * kCropSize;
+constexpr int kIndexTip = 1;  // UmeTrack landmark order: 0-4 the fingertips, thumb first
 
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
@@ -97,7 +107,9 @@ struct Track {
     int64_t presence_ts = 0;  // timestamp of a real independent landmark check
     std::array<Vec3, kMpJoints> mp{};          // last output, MediaPipe order, head frame
     std::array<Vec3, kLandmarks> landmarks_ume{};  // last output, UmeTrack order
+    std::array<Vec3, kKeyboardPoints> kb_points{};  // surface keyboard points for the same pose (only with the keyboard on)
     float sigma = 0;                           // network's mean landmark uncertainty
+    std::array<float, 2> crop_mean{};          // mean pixel of each view's crop (surface inputs' recordings only)
     float existence = 1;                       // Meta DPE's hand_existence score (1 with UmeTrack's models)
     int doubt = 0;                             // consecutive frames with high uncertainty (probably lost)
     std::array<Vec3, kMpJoints> good_mp{};     // last confident pose (tracking frame), its velocity and time
@@ -125,6 +137,22 @@ struct Track {
     std::array<int, 2> prev_cams{-1, -1};  // the cameras the last network run used (for the log)
     std::vector<float> debug_pixels;
 };
+
+// The cameras' view of a tracked hand, for the surface inputs' recordings.
+HandViews views_of(const Track& t) {
+    HandViews h;
+    h.views = static_cast<float>(t.crops.size());
+    h.fresh = t.mv_fresh ? 1.0f : 0.0f;
+    h.sigma = t.sigma;
+    for (size_t v = 0; v < t.crops.size() && v < 2; ++v) {
+        const CropCamera& g = t.crops[v].geometry;
+        h.view[v].camera = static_cast<float>(t.crops[v].camera);
+        h.view[v].focal = static_cast<float>(g.f);
+        for (int k = 0; k < 3; ++k) h.view[v].axis[k] = static_cast<float>(g.world_to_eye.m[2][k]);
+        h.view[v].mean = t.crop_mean[v];
+    }
+    return h;
+}
 
 struct PoseTensors {
     explicit PoseTensors(int views) : images{"images", {0, views, kCropSize, kCropSize}, {}},
@@ -211,8 +239,18 @@ public:
         misses_to_drop_ = std::max(1, cfg.get_int("umetrack_misses_to_drop", 3));
         confident_sigma_ = static_cast<float>(cfg.get_double("umetrack_confident_unc", 0.011));
         confident_factor_ = std::max(1, cfg.get_int("umetrack_confident_miss_factor", 10));
+        // Being tried for dim rooms (UmeFrame #31), both off. The check's crop with its contrast spread out, when the
+        // plain one says "no hand"; and dark pictures scaled up to this average brightness (0-255) for the networks.
+        check_equalize_ = cfg.get_bool("umetrack_check_equalize", false);
+        brighten_ = std::clamp(static_cast<float>(cfg.get_double("brighten_dark", 0)), 0.0f, 128.0f) / 255.0f;
         crop_lead_ = static_cast<float>(cfg.get_double("umetrack_crop_lead", 1.0));
-        doubt_sigma_ = static_cast<float>(cfg.get_double("umetrack_doubt_unc", 0.017));
+        // auto: Meta's own sigma limit (palm / fingertip 0.035) with Meta's models; 0.017 with UmeTrack's. At 0.017 Meta's
+        // model put hands resting on a desk in doubt every few seconds (unc 0.017-0.024, existence 0.95+; Minty's log
+        // 2026-11-30); a lost hand reads 0.09+.
+        {
+            std::string v = cfg.get_string("umetrack_doubt_unc", "auto");
+            doubt_sigma_ = v == "auto" || v.empty() ? (meta ? 0.035f : 0.017f) : static_cast<float>(std::atof(v.c_str()));
+        }
         doubt_frames_ = std::max(1, cfg.get_int("umetrack_doubt_frames", 3));
         bridge_ms_ = cfg.get_double("umetrack_bridge_ms", 150);
         confident_check_factor_ = std::max(1, cfg.get_int("umetrack_confident_check_factor", 2));
@@ -345,6 +383,12 @@ public:
                     std::fprintf(stderr, "fht-trackerd: umetrack: microgesture model didn't load (%s)\n", e.c_str());
                 }
             }
+            surface_log_ = cfg.get_bool("surface_log", false);
+            // Meta's surface keyboard (SKBV32_Day0, experimental, on by default): both hands on a desk as a keyboard; and
+            // the touchpad beside or below its keys (STPV32_Day0): one hand as a mouse. They need V32's image features and
+            // room space. Models private like the DPE.
+            if (cfg.get_bool("surface_keyboard", true)) init_keyboard(cfg, dir);
+            if (cfg.get_bool("surface_touchpad", false)) init_touchpad(cfg, dir);
             char ex[96] = "";
             if (has_existence_) std::snprintf(ex, sizeof(ex), ", hand existence score (unsure below %.2f)", existence_min_);
             const char* which = !meta ? "UmeTrack" : net_[0].has_output("mv_img_features") ? "Meta DPE V32" : "Meta DPE V30";
@@ -409,6 +453,18 @@ public:
 
     bool idle() const override { return !tracks_[0].active && !tracks_[1].active && !bg_.valid() && finder_->idle(); }
 
+    // A key or button still down would stay down: the desktop then repeats a held Backspace until the cameras are back.
+    void no_frames() override {
+        if (tp_.loaded()) {
+            tp_.lost();
+            mouse_.send(0, 0, 0, tp_.take(cur_ts_).left, 0, 0);
+        }
+        if (!kb_.loaded()) return;
+        kb_.lost();
+        const std::vector<SurfaceKeyboard::Key> keys = kb_.take();
+        send_keys(ac_.loaded() ? ac_.feed(cur_ts_, keys) : keys);
+    }
+
     BackendOutput process(const BackendInput& in) override {
         // Preserve the last controller position while a resting controller is being checked. The new sample
         // deliberately masks positions of unpaused hands, so remember this before replacing ctl_valid_.
@@ -448,6 +504,12 @@ public:
         ctl_[0] = in.controller[0];
         ctl_[1] = in.controller[1];
         BackendOutput o = process_frame(in);
+        for (int s = 0; s < 2; ++s) {
+            const Track& t = tracks_[s];
+            if (!kb_.loaded() || !room_ || !t.active) at_surface_[s] = false;
+            else if (!t.guess) at_surface_[s] = kb_.hand_at(t.landmarks_ume, at_surface_[s]);
+            o.at_surface[s] = at_surface_[s];
+        }
         // Frame time with and without a hand search running beside it (the one-hand stutter check).
         double ms = ms_since(frame_t0_);
         int k = frame_searching_ ? 1 : 0;
@@ -533,7 +595,13 @@ public:
             bool settled = !t.skip_run && !t.guess && t.frames > 10 && t.doubt == 0 && !t.pose_only;
             // Not while Meta's gesture model runs and the thumb is near the index: a tap or swipe starts with small
             // movements (under the finger threshold), and the model wants every frame (as resting hands, below).
-            bool gesture_ready = mg_.active() && thumb_to_index_mm(t.mp) <= std::max(low_thumb_mm_, 1.0f);
+            bool gesture_ready = mg_.active() && !at_surface_[s] && thumb_to_index_mm(t.mp) <= std::max(low_thumb_mm_, 1.0f);
+            // Nor on the surface keyboard: its model wants every frame, and a key press starts from a still hand
+            // (2026-11-30: skipped frames left 16% of its frames 60 ms apart).
+            // Unless both hands have been lying there a while: then every other frame does until one moves.
+            if (kb_.loaded() && kb_.board().valid && kb_.hand_valid[s] > 0 && !desk_rest_) settled = false;
+            // The touchpad's too (a finger about to tap is a still hand).
+            if (s == tp_side_ && tp_.running() && !desk_rest_) settled = false;
             if (settled && half_rate_ && !gesture_ready && t.sigma > 0 && t.sigma < confident_sigma_ &&
                 steady_now) {
                 t.skip = true;
@@ -573,6 +641,12 @@ public:
                     const auto& crop = t.crops[v];
                     const int k = crop.camera;
                     warp_crop(fcams_[k], projections_[k], crop.geometry, img[k]->data, img[k]->stride, dst + v * kPx);
+                    if (brighten_ > 0) brighten(dst + v * kPx, kPx, brighten_);
+                    if (surface_recording_) {
+                        double sum = 0;
+                        for (size_t i = 0; i < kPx; ++i) sum += dst[v * kPx + i];
+                        t.crop_mean[v] = static_cast<float>(sum / kPx);
+                    }
                 }
                 if (!debug_dir_.empty()) t.debug_pixels.assign(dst, dst + views * kPx);
             }
@@ -655,12 +729,112 @@ public:
                 drop(tracks_[0].sigma > tracks_[1].sigma ? 0 : 1, "same hand as the other side");
         }
 
-        // 4b. Microgestures: every hand Meta's model is sure of adds this frame to its history.
+        watch_desk_rest();
+
+        // 4a. Surface touchpad: the touchpad hand's frames that ran the network, in room space. It moves and clicks only
+        // while that hand's index or middle fingertip is over it.
+        if (tp_.loaded()) {
+            Track& t = tracks_[tp_side_];
+            const SurfaceKeyboard::Board& b = kb_.board();
+            if (!b.valid) {
+                if (tp_.surface().valid) tp_.set_surface(SurfaceTouchpad::Surface{});
+                tp_on_pad_ = false;
+            } else {
+                const keyboardview::Area a = keyboardview::touchpad_area(tp_place_);
+                if (!tp_.surface().valid || distance(b.origin, tp_board_origin_) > 1e-6f || distance(b.y, tp_board_y_) > 1e-6f) {
+                    const SurfaceTouchpad::Surface s = SurfaceTouchpad::on_keyboard(b.origin, b.x, b.y, b.z, a.x, a.y,
+                                                                                    tp_.settings().surface_offset_mm);
+                    // The desk's height corrected by a few mm: the model goes on (Meta resets it past 5 mm).
+                    if (tp_.surface().valid && distance(b.y, tp_board_y_) < 1e-6f && distance(b.origin, tp_board_origin_) <= 0.005f)
+                        tp_.nudge_surface(s);
+                    else
+                        tp_.set_surface(s);
+                    tp_board_origin_ = b.origin;
+                    tp_board_y_ = b.y;
+                }
+                // A little slack once on it, so a finger near the edge doesn't flicker on and off.
+                const float margin = tp_on_pad_ ? 20 : 0, above = tp_on_pad_ ? 80 : 50;
+                auto over = [&](int tip) { return SurfaceTouchpad::over(tp_.surface(), t.landmarks_ume[tip], a.w, a.h, margin, above); };
+                // Pressing Enter, the middle finger is over the pad: that's typing, unless a finger is sliding on the pad.
+                const bool sliding = tp_on_pad_ && tp_.finger();
+                tp_on_pad_ = room_ && t.active && !t.guess && (over(kIndexTip) || over(kIndexTip + 1)) &&
+                             (sliding || !kb_.over_keys(t.landmarks_ume));
+            }
+            // Off the pad the model keeps running (as Meta's does), so a finger coming down on it has a past.
+            if (!room_ || !t.active) tp_.lost();
+            else if (t.guess) tp_.end_gesture();  // a guessed pose: skip it, but keep the model's memory
+            else if (t.mv_fresh) {
+                HandViews seen = views_of(t);
+                tp_.push(cur_ts_, t.landmarks_ume, t.doubt == 0 ? t.existence : 0.0f, t.mv.data(), &seen, tp_on_pad_ && !kb_.small());
+            }
+            if (!tp_.last_gesture.empty()) {
+                if (surface_log_) std::fprintf(stderr, "fht-trackerd: touchpad: %s\n", tp_.last_gesture.c_str());
+                tp_.last_gesture.clear();
+            }
+            SurfaceTouchpad::Mouse m = tp_.take(cur_ts_);
+            if (m.any()) mouse_.send(m.dx, m.dy, m.wheel, m.left, m.right_clicks, m.middle_clicks);
+            tp_clicks_ += m.left_clicks + m.right_clicks + m.middle_clicks;
+            if (!m.left.empty() || m.left_clicks || m.right_clicks || m.middle_clicks) cursor_moved();
+        }
+
+        // 4b. Surface keyboard: both hands, every frame the network ran for either, in room space.
+        if (kb_.loaded()) {
+            SurfaceKeyboard::Hand hs[2];
+            bool fresh = false, pad_fresh = false;
+            for (int s2 = 0; s2 < 2; ++s2) {
+                Track& t = tracks_[s2];
+                if (!room_ || !t.active || t.guess) continue;
+                if (t.mv_fresh && t.doubt == 0) kb_.watch_desk(cur_ts_, s2, t.landmarks_ume);  // also on the touchpad
+                hs[s2].lm = t.landmarks_ume;
+                hs[s2].pts = t.kb_points;
+                hs[s2].confidence = t.doubt == 0 ? t.existence : 0.0f;
+                hs[s2].latent = t.mv.data();
+                hs[s2].seen = views_of(t);
+                hs[s2].on_pad = tp_on_pad_ && s2 == tp_side_;  // on the touchpad section: not typing
+                hs[s2].present = !hs[s2].on_pad;
+                if (hs[s2].on_pad) hs[s2].touch = tp_.finger();
+                (hs[s2].on_pad ? pad_fresh : fresh) |= t.mv_fresh;
+            }
+            const bool small = kb_.small();
+            if (!hs[0].present && !hs[1].present && !hs[0].on_pad && !hs[1].on_pad) kb_.lost();
+            else if ((fresh || pad_fresh) && kb_seen_) kb_.push(cur_ts_, hs, world_from_head_, fresh);
+            if (tp_.loaded() && (kb_.patting(cur_ts_) || kb_.small() != small)) tp_.ignore_touch();  // a pat or the button, not a click
+            if (!kb_.last_event.empty()) {
+                std::fprintf(stderr, "fht-trackerd: keyboard: %s\n", kb_.last_event.c_str());
+                kb_.last_event.clear();
+            }
+            if (!kb_.last_release.empty()) {
+                if (surface_log_) std::fprintf(stderr, "fht-trackerd: keyboard: %s\n", kb_.last_release.c_str());
+                kb_.last_release.clear();
+            }
+            std::vector<SurfaceKeyboard::Key> keys = kb_.take();
+            for (const SurfaceKeyboard::Key& k : keys)
+                if (k.kind != SurfaceKeyboard::Key::kUp && k.vk != 16) kb_last_vk_ = k.vk;
+            if (ac_.loaded() || sw_.loaded()) watch_cursor();
+            if (ac_.loaded()) {
+                ac_.caps = keyboard_.caps();
+                keys = ac_.feed(cur_ts_, keys);
+                if (!ac_.last_fix.empty() && surface_log_)
+                    std::fprintf(stderr, "fht-trackerd: keyboard: autocorrect: %s\n", ac_.last_fix.c_str());
+                ac_.last_fix.clear();
+                if (const int i = kb_.picked(); i >= 0)
+                    for (const SurfaceKeyboard::Key& k : ac_.choose(static_cast<size_t>(i))) keys.push_back(k);
+                if (kb_.settings().suggestions) kb_.offer(ac_.others());
+            }
+            send_keys(keys);
+            send_keyboard_view(!keys.empty());
+        }
+        if ((tp_.loaded() || kb_.loaded()) && !mg_.active())
+            for (Track& t2 : tracks_) t2.mv_fresh = false;
+
+        // 4c. Microgestures: every hand Meta's model is sure of adds this frame to its history.
         if (mg_.active()) {
             for (int s = 0; s < 2; ++s) {
                 Track& t = tracks_[s];
                 bool ok = t.active && t.mv_fresh && t.doubt == 0 && !t.pose_only;
-                if (ok) {
+                if (at_surface_[s]) {
+                    mg_.lost(s);  // its gestures don't count there: don't work them out
+                } else if (ok) {
                     mg_.push(s, cur_ts_, t.angles.data(), t.mv.data());
                     mg_.support(s, thumb_to_index_mm(t.mp));
                 } else if (!t.active || t.doubt >= doubt_frames_) {
@@ -681,6 +855,7 @@ public:
                 std::fprintf(stderr, "fht-trackerd: microgesture: %s hand, %s (%.2f, thumb %.0f mm)\n",
                              e.side ? "right" : "left", MicroGestures::name(e.gesture), e.prob, mg_.thumb_mm(e.side));
                 gesture_[e.side] = e.gesture;
+                if (e.gesture == 5) cursor_moved();  // a thumb tap clicks
             }
         }
 
@@ -702,10 +877,22 @@ public:
                         ++stats_.guesses_rejected;
                         rejected_seeds_ |= 1u << s;
                         if (t.existence < guess_reject_) rest_spot(t);  // clearly no hand there (not just slow to be sure)
+                        // It replaced an unsure hand: put that one back rather than lose a hand that was probably
+                        // still there (a hand flat on a desk often goes unsure, and finds elsewhere aren't hands).
+                        if (stash_ts_[s] && (cur_ts_ - stash_ts_[s]) * 1e-9 < 1.0) {
+                            uint64_t gen = t.gen + 1;
+                            t = stash_[s];
+                            t.gen = gen;
+                            last_ns_[s] = stash_ns_[s];
+                            stash_ts_[s] = 0;
+                            ++stats_.restored;
+                            continue;
+                        }
                         drop(s, "Meta's model saw no hand at the detector's find");
                     }
                     continue;  // not shown until Meta's model is sure
                 }
+                stash_ts_[s] = 0;
                 t.guess = false;
                 ++stats_.guesses_kept;
             }
@@ -1050,6 +1237,11 @@ private:
             if (!taken && strayed) ++stats_.strayed;
             if (!taken && replace) ++stats_.refound;
             if (taken) continue;
+            if (replace && !strayed) {  // kept aside: if this find isn't a hand, the unsure track comes back
+                stash_[side] = tracks_[side];
+                stash_ts_[side] = cur_ts_;
+                stash_ns_[side] = last_ns_[side];
+            }
             if (replace) remember_confirmed(side);
             start_track(side, mp);
             cache_rechecks &= ~(1u << side);
@@ -1476,7 +1668,8 @@ private:
     // Runs the 1- or 2-view network on the given hands (batched) and updates them.
     std::string run_net(int vi, const std::vector<int>& sides, SplitNet::Timing& timing) {
         const int V = vi + 1;
-        const bool gesture_features = mg_.loaded();
+        // The image features: for microgestures, and Meta's surface touchpad and keyboard models.
+        const bool gesture_features = mg_.loaded() || tp_.loaded() || kb_.loaded();
         auto& batch = pose_tensors_[vi];
         batch.prepare(static_cast<int64_t>(sides.size()), mem_hw_, has_existence_, gesture_features);
         auto& images = batch.images;
@@ -1562,7 +1755,7 @@ private:
                 pts[i] = {wp.data[b * 21 + i * 3], wp.data[b * 21 + i * 3 + 1], wp.data[b * 21 + i * 3 + 2]};
             t.wrist = cam0[b].inverse() * procrustes(skel_.wrist_rigid_points.data(), pts, 7);
             t.mem.assign(mo.data.begin() + b * mem_size_, mo.data.begin() + (b + 1) * mem_size_);
-            t.existence = has_existence_ ? he.data[b] : 1.0f;
+            t.existence = has_existence_ && he.data.size() > b ? he.data[b] : 1.0f;
             if (gesture_features && mvf.data.size() >= (b + 1) * MicroGestures::kFeatures) {
                 std::copy_n(mvf.data.begin() + b * MicroGestures::kFeatures, MicroGestures::kFeatures, t.mv.begin());
                 t.mv_fresh = true;
@@ -1571,6 +1764,7 @@ private:
             t.has_mem = true;
             t.seeded = false;
             t.landmarks_ume = skel_.skin(t.angles, t.wrist);
+            if (kb_.loaded()) t.kb_points = skel_.skin_keyboard(t.angles, t.wrist);
             {  // hand velocity, for aiming next frame's crops ahead of fast movement
                 Vec3 c{};
                 for (const Vec3& q : t.landmarks_ume) c = c + q;
@@ -1811,9 +2005,9 @@ private:
         open_crop_ = skel_.skin({}, Mat4{});
     }
 
-    // MediaPipe landmark model on the camera that sees the hand best: presence 0-1, or -1 if it couldn't run.
-    // MediaPipe landmark model on the camera that sees the hand best, then (if it says "no hand") the second best:
-    // highest presence 0-1, or -1 if it couldn't run.
+    // MediaPipe landmark model on the camera that sees the hand best, then (if it says "no hand") the second best, then
+    // both again with the crop's contrast spread out (umetrack_check_equalize): highest presence 0-1, or -1 if it
+    // couldn't run.
     float check_presence(const std::array<Vec3, kMpJoints>& joints, const std::vector<const CameraFrame*>& img,
                          const std::vector<SourceCamera>& cams) {
         std::vector<std::pair<int, int>> ranked;  // (visible joints, camera)
@@ -1824,8 +2018,10 @@ private:
         }
         std::sort(ranked.begin(), ranked.end(), [](auto a, auto b) { return a.first > b.first; });
         float best = -1;
-        for (size_t r = 0; r < ranked.size() && r < 2; ++r) {
-            int k = ranked[r].second;
+        const size_t views = std::min<size_t>(ranked.size(), 2);
+        for (size_t n = 0; n < views * (check_equalize_ ? 2 : 1); ++n) {
+            const bool equalize = n >= views;
+            int k = ranked[n % views].second;
             mediapipe::HandLandmarks proj;
             Mat4 cam_from_head = cams[k].head_from_camera.inverse();
             for (int j = 0; j < kMpJoints; ++j) {
@@ -1836,9 +2032,12 @@ private:
             }
             const CameraFrame* f = img[k];
             mediapipe::Image im{f->data, f->width, f->height, f->stride};
-            mediapipe::HandLandmarks lm = checker_.landmarks(im, mediapipe::rect_from_landmarks(proj));
+            mediapipe::HandLandmarks lm = checker_.landmarks(im, mediapipe::rect_from_landmarks(proj), 0, equalize);
             if (lm.valid) best = std::max(best, lm.presence);
-            if (best >= min_presence_) break;
+            if (best >= min_presence_) {
+                if (equalize) ++equalized_;
+                break;
+            }
         }
         return best;
     }
@@ -1933,6 +2132,252 @@ private:
             std::fprintf(stderr, "fht-trackerd: umetrack: saved %d calibration samples to %s\n", calib_saved_, calib_dir_.c_str());
     }
 
+    // Meta's surface models: the int8 one (Meta's own int8 weights, about twice as fast) when the installer built it,
+    // else the float one.
+    static std::string surface_model(const std::string& dir, const std::string& name) {
+        std::string int8 = dir + "/" + name + "_int8.onnx";
+        return access(int8.c_str(), R_OK) == 0 ? int8 : dir + "/" + name + ".onnx";
+    }
+
+    void init_touchpad(const Config& cfg, const std::string& dir) {
+        std::string path = surface_model(dir, "stp_v32"), e;
+        if (!kb_.loaded()) {
+            std::fprintf(stderr, "fht-trackerd: touchpad: off: it's a part of the surface keyboard, which is off (surface_keyboard)\n");
+            return;
+        }
+        if (access(path.c_str(), R_OK) != 0) {
+            std::fprintf(stderr, "fht-trackerd: touchpad: off: %s not found (the installer builds it from Meta's firmware)\n",
+                         path.c_str());
+            return;
+        }
+        if (!tp_.load(path, e)) {
+            std::fprintf(stderr, "fht-trackerd: touchpad: model didn't load (%s)\n", e.c_str());
+            return;
+        }
+        TouchpadSettings ts;
+        std::string hand = cfg.get_string("surface_touchpad_hand", "right");
+        ts.side = tp_side_ = hand == "left" ? 0 : 1;
+        auto f = [&](const char* k, float def) { return static_cast<float>(cfg.get_double(k, def)); };
+        ts.gain = f("surface_touchpad_speed", ts.gain);
+        ts.tap_ms = cfg.get_int("surface_touchpad_tap_ms", ts.tap_ms);
+        ts.tap_mm = f("surface_touchpad_tap_mm", ts.tap_mm);
+        ts.drag_ms = cfg.get_int("surface_touchpad_drag_ms", ts.drag_ms);
+        ts.scroll_mm = f("surface_touchpad_scroll_mm", ts.scroll_mm);
+        ts.natural_scroll = cfg.get_bool("surface_touchpad_natural_scroll", ts.natural_scroll);
+        ts.steady_mm_s = f("surface_touchpad_steady_mm_s", ts.steady_mm_s);
+        ts.smooth_ms = f("surface_touchpad_smooth_ms", ts.smooth_ms);
+        ts.glide_ms = cfg.get_int("surface_touchpad_glide_ms", ts.glide_ms);
+        ts.scroll_glide_ms = cfg.get_int("surface_touchpad_scroll_glide_ms", ts.scroll_glide_ms);
+        const std::string place = cfg.get_string("surface_touchpad_position", "beside");
+        tp_place_ = place == "below" ? keyboardview::Place::Below : place == "alone" ? keyboardview::Place::Alone
+                  : tp_side_ == 0 ? keyboardview::Place::Left : keyboardview::Place::Right;
+        kb_.set_pad(tp_place_);
+        tp_.configure(ts);
+        std::string rec = cfg.get_path("surface_touchpad_record", "");
+        if (!rec.empty() && !tp_.record_to(rec)) std::fprintf(stderr, "fht-trackerd: touchpad: can't write %s\n", rec.c_str());
+        else if (!rec.empty()) surface_recording_ = true;
+        std::string me;
+        const bool mouse = mouse_.open(me);
+        std::fprintf(stderr, "fht-trackerd: touchpad: on (experimental, %s hand, %s keys, %s)%s%s%s\n",
+                     ts.side ? "right" : "left", place == "below" ? "below the" : place == "alone" ? "without" : "beside the", path.c_str(),
+                     mouse ? ", virtual mouse ready" : ", no virtual mouse: ", mouse ? "" : me.c_str(),
+                     rec.empty() ? "" : (", recording to " + rec).c_str());
+    }
+
+    void init_keyboard(const Config& cfg, const std::string& dir) {
+        // Every setting first, so none is reported as unread when the keyboard can't start.
+        std::string path = surface_model(dir, "skb_v32"), e;
+        KeyboardSettings ks;
+        auto f = [&](const char* k, float def) { return static_cast<float>(cfg.get_double(k, def)); };
+        ks.place_s = f("surface_keyboard_place_s", ks.place_s);
+        ks.move_s = f("surface_keyboard_move_s", ks.move_s);
+        std::string hold = cfg.get_string("surface_keyboard_hold", "backspace, enter, arrows");
+        if (!parse_hold(hold, ks))
+            std::fprintf(stderr, "fht-trackerd: keyboard: surface_keyboard_hold = %s: only all, off, backspace, enter, space "
+                         "and arrows are known\n", hold.c_str());
+        std::string swipe = cfg.get_string("surface_keyboard_swipe", "space, backspace");
+        const size_t back = swipe.find("backspace");
+        ks.swipe_backspace = back != std::string::npos;
+        if (ks.swipe_backspace) swipe.erase(back, 9);
+        ks.swipe_space = swipe.find("space") != std::string::npos;
+        ks.swipe_words = cfg.get_bool("surface_keyboard_swipe_typing", true) && !ks.hold_all;
+        ks.suggestions = cfg.get_bool("surface_keyboard_suggestions", true);
+        ks.swipe_start_mm = f("surface_keyboard_swipe_start_mm", ks.swipe_start_mm);
+        ks.swipe_mm = std::max(0.5f, f("surface_keyboard_swipe_mm", ks.swipe_mm));
+        std::string rec = cfg.get_path("surface_keyboard_record", "");
+        const bool correct = cfg.get_bool("surface_keyboard_autocorrect", false);
+        const std::string own_words = cfg.get_string("surface_keyboard_words", "");
+        if (!has_mv_) {
+            std::fprintf(stderr, "fht-trackerd: keyboard: off: it needs Meta's tracking model V32 (its image features)\n");
+            return;
+        }
+        if (!skel_.has_keyboard_points) {
+            std::fprintf(stderr, "fht-trackerd: keyboard: off: hand_model.json has no surface_keyboard_points (rebuild "
+                         "Meta's models with the installer)\n");
+            return;
+        }
+        if (access(path.c_str(), R_OK) != 0) {
+            std::fprintf(stderr, "fht-trackerd: keyboard: off: %s not found (the installer builds it from Meta's firmware)\n",
+                         path.c_str());
+            return;
+        }
+        if (!kb_.load(path, e)) {
+            std::fprintf(stderr, "fht-trackerd: keyboard: model didn't load (%s)\n", e.c_str());
+            return;
+        }
+        kb_.configure(ks);
+        // Installed next to bin/, or in the repo this was built in.
+        std::error_code ec;
+        const std::string exe = std::filesystem::read_symlink("/proc/self/exe", ec).parent_path().string();
+        std::string we;
+        if (ks.swipe_words) {
+            const std::string share = exe + "/../share/", repo = exe + "/../third_party/";
+            if (!sw_.load(share + "swipe_typing/swipe-model.bin", share + "autocorrect/words_en.txt", own_words, we) &&
+                !sw_.load(repo + "swipe_typing/swipe-model.bin", repo + "symspell/words_en.txt", own_words, we)) {
+                std::fprintf(stderr, "fht-trackerd: keyboard: swiped words: off: %s (install again)\n", we.c_str());
+            } else {
+                std::fprintf(stderr, "fht-trackerd: keyboard: swiped words: on: press a word's first letter, slide over the others, lift\n");
+                kb_.set_word_reader([this](const std::vector<SurfaceKeyboard::Tip>& path) {
+                    std::vector<SwipeWords::Point> p;
+                    for (const auto& t : path) p.push_back({t.mm.x, t.mm.y, static_cast<float>(t.ts - path.front().ts) * 1e-6f});
+                    return sw_.read(p, 1 + keyboardview::kSuggestions);
+                });
+            }
+        }
+        if (correct) {
+            if (!ac_.load(exe + "/../share/autocorrect/words_en.txt", we) && !ac_.load(exe + "/../third_party/symspell/words_en.txt", we))
+                std::fprintf(stderr, "fht-trackerd: keyboard: autocorrect: off: %s (install again)\n", we.c_str());
+            else
+                std::fprintf(stderr, "fht-trackerd: keyboard: autocorrect: on: Space fixes the word before it, Backspace right after "
+                             "undoes that\n");
+            ac_.leave_alone(own_words);
+        }
+        std::string ve;
+        kb_view_ok_ = kb_view_.connect("127.0.0.1", keyboardview::kPort, ve);
+        if (!rec.empty() && !kb_.record_to(rec)) std::fprintf(stderr, "fht-trackerd: keyboard: can't write %s\n", rec.c_str());
+        else if (!rec.empty()) surface_recording_ = true;
+        std::string ke;
+        const bool keys = keyboard_.open(ke);
+        std::fprintf(stderr, "fht-trackerd: keyboard: on (experimental, %s)%s%s%s. Rest both hands flat on a "
+                     "desk for %g s to place it\n", path.c_str(),
+                     keys ? ", virtual keyboard ready" : ", no virtual keyboard: ", keys ? "" : ke.c_str(),
+                     rec.empty() ? "" : (", recording to " + rec).c_str(), ks.place_s);
+    }
+
+    // Both hands lying still at the keyboard (or one, with the other away): every fingertip and the wrist within 6 mm for
+    // 2 s, no key held and no finger on the touchpad. The network and the surface models then run on every other frame.
+    // On Minty's recording of 2026-12-23 that's 27% of the time, and what it types is the same to the letter.
+    void watch_desk_rest() {
+        bool rest = kb_.loaded() && kb_.board().valid && !kb_.held_vk() && !(tp_on_pad_ && tp_.finger()), any = false;
+        for (int s = 0; s < 2; ++s) {
+            const Track& t = tracks_[s];
+            if (!t.active) {
+                desk_since_[s] = 0;
+                continue;
+            }
+            any = any || at_surface_[s] || kb_.hand_valid[s] > 0;
+            if (t.guess || t.skip) {
+                rest = rest && desk_since_[s] && cur_ts_ - desk_since_[s] > kDeskRestNs;
+                continue;
+            }
+            bool moved = !desk_since_[s];
+            for (size_t j = 0; j < desk_at_[s].size() && !moved; ++j)  // the fingertips and the wrist
+                moved = distance(t.landmarks_ume[j], desk_at_[s][j]) > 0.006f;
+            if (moved) {
+                std::copy_n(t.landmarks_ume.begin(), desk_at_[s].size(), desk_at_[s].begin());
+                desk_since_[s] = cur_ts_;
+            }
+            rest = rest && cur_ts_ - desk_since_[s] > kDeskRestNs;
+        }
+        desk_rest_ = rest && any;
+        ++(desk_rest_ ? stats_.desk_rest : stats_.desk_busy);
+    }
+
+    void send_keys(const std::vector<SurfaceKeyboard::Key>& keys) {
+        kb_.sent(keys);
+        for (const SurfaceKeyboard::Key& k : keys) {
+            if (k.kind == SurfaceKeyboard::Key::kTap) keyboard_.tap(k.vk);  // Shift is already down
+            else keyboard_.key(k.vk, k.kind == SurfaceKeyboard::Key::kDown);  // Shift latched on or off, or a held key: down until up
+        }
+    }
+
+    void cursor_moved() {
+        ac_.moved();
+        kb_.cursor_moved();
+    }
+
+    // The text cursor may have moved without a key: a raised hand clicked with the laser, or no hand was here for a while.
+    void watch_cursor() {
+        bool here = false;
+        for (int s = 0; s < 2; ++s) {
+            const Track& t = tracks_[s];
+            here = here || at_surface_[s];
+            // A hand that opened and closed again up there, not one that's just relaxed.
+            const bool up = t.active && !t.guess && !at_surface_[s] && kb_.board().valid && !kb_.hand_at(t.landmarks_ume, false);
+            const float gap = up ? thumb_to_index_mm(t.mp) : 0;
+            if (up_open_[s] && up && gap < 25) cursor_moved();
+            up_open_[s] = up && (gap > 35 || (up_open_[s] && gap >= 25));
+        }
+        if (here) ac_here_ = cur_ts_;
+        else if (cur_ts_ - ac_here_ > 10'000'000'000) cursor_moved();
+        else if (cur_ts_ - ac_here_ > 700'000'000) ac_.moved();
+    }
+
+    // Tells fht_handview where the keyboard lies and what was typed, so it can draw the keys on the desk: on every key,
+    // every move, every frame of a swiped word, and 5 times a second.
+    void send_keyboard_view(bool now) {
+        if (!kb_view_ok_) return;
+        auto t = std::chrono::steady_clock::now();
+        const SurfaceKeyboard::Board& b = kb_.board();
+        bool placed = room_ && b.valid;
+        bool moved = placed && distance(b.origin, kb_view_origin_) > 1e-6f;
+        uint8_t pad = 0;
+        if (placed && tp_.loaded()) {
+            const int touching = tp_.touching[1] + tp_.touching[2];  // the fingers that do something
+            pad = static_cast<uint8_t>(1 | keyboardview::place_bits(tp_place_) | (tp_on_pad_ ? 2 : 0) | (tp_on_pad_ && touching >= 1 ? 4 : 0) |
+                                       (tp_on_pad_ && touching >= 2 ? 8 : 0) | (kb_.has_small() ? 64 : 0) | (kb_.small() ? 128 : 0));
+        }
+        const std::vector<SurfaceKeyboard::Tip>* trail = kb_.swiping();
+        if (!now && !moved && !trail && pad == kb_view_pad_ && t - kb_view_sent_ < std::chrono::milliseconds(200)) return;
+        keyboardview::Packet p;
+        p.touchpad = kb_view_pad_ = pad;
+        p.placed = placed ? 1 : 0;
+        p.hands = static_cast<uint8_t>((kb_.hand_valid[0] > 0 ? 1 : 0) | (kb_.hand_valid[1] > 0 ? 2 : 0));
+        p.shift = kb_.shift ? 1 : 0;
+        p.caps = keyboard_.caps() ? 1 : 0;
+        p.last_vk = kb_last_vk_;
+        p.held_vk = static_cast<uint8_t>(kb_.held_vk());
+        p.typed = static_cast<uint32_t>(kb_.keys_typed);
+        const Vec3* v[4] = {&b.origin, &b.x, &b.y, &b.z};
+        float* o[4] = {p.origin, p.x, p.y, p.z};
+        for (int i = 0; i < 4; ++i) {
+            o[i][0] = v[i]->x;
+            o[i][1] = v[i]->y;
+            o[i][2] = v[i]->z;
+        }
+        if (trail)
+            for (auto it = trail->rbegin(); it != trail->rend() && p.trail_n < keyboardview::kTrail; ++it)
+            {
+                const Vec3 at = kb_.on_desk(it->mm) * 10.0f;
+                p.trail[p.trail_n++] = {static_cast<int16_t>(std::lround(at.x)), static_cast<int16_t>(std::lround(at.y)),
+                                        static_cast<uint16_t>(std::clamp<int64_t>((cur_ts_ - it->ts) / 1'000'000, 0, 60000))};
+            }
+        p.bar = kb_.settings().suggestions && (sw_.loaded() || ac_.loaded());
+        for (size_t i = 0; i < kb_.suggestions().size() && i < keyboardview::kSuggestions; ++i)
+            std::snprintf(p.words[i], sizeof(p.words[i]), "%s", kb_.suggestions()[i].c_str());
+        // Nobody listening (the hand model is off): the send after the next says so. Then there's no keyboard: one that can't be
+        // seen would only take your laser away.
+        if (!kb_view_.send(&p, sizeof(p))) kb_unseen_ = t;
+        const bool seen = t - kb_unseen_ > std::chrono::seconds(1);
+        if (seen != kb_seen_) {
+            kb_seen_ = seen;
+            std::fprintf(stderr, "fht-trackerd: keyboard: %s\n", seen ? "ready" : "off for now: nothing draws it (it needs the hand model)");
+            if (!seen) kb_.set_board({});
+        }
+        kb_view_sent_ = t;
+        kb_view_origin_ = b.origin;
+    }
+
     // A hand's 21 points from one network output (hand `b` of the batch), with skeleton `sk`.
     static std::array<Vec3, kLandmarks> hand_points(const HandSkeleton& sk, const Tensor& ja, const Tensor& wp, size_t b) {
         std::array<float, kJoints> a{};
@@ -2006,6 +2451,31 @@ private:
                           t.last_presence, t.sigma, exs);
             hands += b;
         }
+        if (tp_.loaded()) {
+            const char* where = !room_                ? "waiting for head poses (room space)"
+                                : !kb_.board().valid    ? "not placed yet"
+                                : tp_on_pad_            ? "hand on it"
+                                                        : "hand off it";
+            char b[200];
+            std::snprintf(b, sizeof(b), " touchpad %s, contact thumb %.2f index %.2f middle %.2f ring %.2f, %.1f ms, %d clicks |",
+                          where, tp_.prob[0], tp_.prob[1], tp_.prob[2], tp_.prob[3], tp_.runs ? tp_.total_ms / tp_.runs : 0.0,
+                          tp_clicks_);
+            if (hands.empty()) hands = " no hands |";
+            hands += b;
+        }
+        if (kb_.loaded()) {
+            const char* where = !room_ ? "waiting for head poses (room space)" : kb_.board().valid ? "placed" : "not placed yet";
+            char fixed[64] = "", b[640];
+            const int rest = 100 * stats_.desk_rest / std::max(1, stats_.desk_rest + stats_.desk_busy);
+            if (ac_.loaded()) std::snprintf(fixed, sizeof(fixed), ", autocorrect fixed %d (%d undone)", ac_.fixes, ac_.undone);
+            std::snprintf(b, sizeof(b), " keyboard %s, hands on it L%d R%d, shift %.2f, %.1f ms, hands at rest %d%% of the time, %d keys \"%s\"%s%s%s |", where,
+                          int(kb_.hand_valid[0]), int(kb_.hand_valid[1]), kb_.shift_prob,
+                          kb_.runs ? kb_.total_ms / kb_.runs : 0.0, rest, kb_.keys_typed, surface_log_ ? kb_.typed.c_str() : "",
+                          kb_.board().valid || kb_.rest_check.empty() ? "" : "; not resting flat: ",
+                          kb_.board().valid ? "" : kb_.rest_check.c_str(), fixed);
+            if (hands.empty()) hands = " no hands |";
+            hands += b;
+        }
         int n = std::max(1, stats_.frames);
         std::fprintf(stderr,
                      "fht-trackerd: umetrack:%s crops %.1f ms, network %.1f ms | background: checks %.1f ms x%d, search %.1f ms x%d%s, "
@@ -2016,6 +2486,7 @@ private:
                      stats_.relabels ? (" (" + std::to_string(stats_.relabels) + " side corrected)").c_str() : "",
                      stats_.refound ? (" (" + std::to_string(stats_.refound) + " re-found while doubtful)").c_str() : "",
                      ((stats_.dupes ? ", " + std::to_string(stats_.dupes) + " finds of a hand already followed skipped" : std::string()) +
+                      (stats_.restored ? ", " + std::to_string(stats_.restored) + " unsure hands put back after a find that wasn't a hand" : std::string()) +
                       (stats_.hidden_dropped ? ", " + std::to_string(stats_.hidden_dropped) + " dropped after being unsure too long" : std::string()))
                          .c_str(),
                      stats_.drops, last_drop_.empty() ? "" : " (last: ", last_drop_.empty() ? "" : (last_drop_ + ")").c_str(),
@@ -2025,6 +2496,10 @@ private:
                       (stats_.near_controller ? ", " + std::to_string(stats_.near_controller) + " finds next to a held controller skipped" : "") +
                       (stats_.strayed ? ", " + std::to_string(stats_.strayed) + " strayed hands moved back to where MediaPipe sees them" : "") +
                       (stats_.rest_skipped ? ", " + std::to_string(stats_.rest_skipped) + " finds at a recent non-hand spot skipped" : "") +
+                      [&] {
+                          const int n = equalized_.exchange(0);
+                          return n ? ", " + std::to_string(n) + " checks passed with the contrast spread out" : std::string();
+                      }() +
                       (stats_.half_skipped || stats_.low_skipped
                            ? ", network skipped on " +
                                  std::to_string(100 * (stats_.half_skipped + stats_.low_skipped) /
@@ -2090,8 +2565,8 @@ private:
         int recovery_alternatives[2]{}, recovery_rechecks[2]{}, recovery_verified[2]{};
         int recovery_local_checks[2]{}, recovery_detector_fallbacks[2]{};
         int frames = 0, checks = 0, searches = 0, seeds = 0, drops = 0, relabels = 0, refound = 0, bridged = 0, hidden = 0,
-            out_of_reach = 0, dupes = 0, hidden_dropped = 0, half_skipped = 0, low_skipped = 0, hand_frames = 0, near_controller = 0, strayed = 0,
-            rest_skipped = 0, net_frames = 0, cam_changes = 0;
+            out_of_reach = 0, dupes = 0, hidden_dropped = 0, half_skipped = 0, low_skipped = 0, desk_rest = 0, desk_busy = 0, hand_frames = 0, near_controller = 0, strayed = 0,
+            rest_skipped = 0, restored = 0, net_frames = 0, cam_changes = 0;
     } stats_;
 
     HandSkeleton skel_, generic_;
@@ -2143,6 +2618,8 @@ private:
     std::vector<std::string> names_;
     Track tracks_[2];
     int64_t last_ns_[2] = {0, 0};
+    Track stash_[2];                     // an unsure hand replaced by a find, until the find proves to be a hand
+    int64_t stash_ts_[2] = {0, 0}, stash_ns_[2] = {0, 0};
     int64_t frame_ = 0;
     int check_every_ = 4, min_visible_ = 11;
     float view_ease_ms_ = 250;
@@ -2201,6 +2678,9 @@ private:
     float min_presence_ = 0.3f;
     int misses_to_drop_ = 3;
     float confident_sigma_ = 0.011f;
+    bool check_equalize_ = false;
+    std::atomic<int> equalized_{0};  // checks that passed only that way (counted on the background thread)
+    float brighten_ = 0;
     float crop_lead_ = 1.0f, doubt_sigma_ = 0.017f;
     int doubt_frames_ = 3, size_final_ = 500, size_calls_ = 0;
     struct SizeResult {
@@ -2212,6 +2692,33 @@ private:
     int mem_size_ = kMem;
     bool has_existence_ = false, has_mv_ = false;
     MicroGestures mg_;
+    SurfaceTouchpad tp_;  // Meta's surface touchpad (experimental, surface_touchpad = 1)
+    VirtualMouse mouse_;
+    int tp_side_ = 1, tp_clicks_ = 0;
+    keyboardview::Place tp_place_ = keyboardview::Place::Right;  // where it is on the keyboard
+    bool tp_on_pad_ = false;      // its hand is on it now
+    static constexpr int64_t kDeskRestNs = 2'000'000'000;
+    bool desk_rest_ = false;                    // the hands lie still at the keyboard (watch_desk_rest)
+    std::array<std::array<Vec3, 6>, 2> desk_at_{};  // where each hand's fingertips and wrist came to rest...
+    int64_t desk_since_[2] = {0, 0};            // ...and when, 0: not known
+    bool at_surface_[2] = {false, false};  // this hand is at the keyboard or touchpad...
+    bool surface_log_ = false;    // log every key by name and every touch (surface_log): off, since it logs what's typed
+    Vec3 tp_board_origin_{}, tp_board_y_{};
+    bool surface_recording_ = false;  // a surface input records: measure each crop's brightness
+    SurfaceKeyboard kb_;  // Meta's surface keyboard (experimental, surface_keyboard = 1)
+    VirtualKeyboard keyboard_;
+    UdpSocket kb_view_;   // to fht_handview, which draws the keys on the desk
+    bool kb_view_ok_ = false;
+    bool kb_seen_ = true;  // it's running
+    std::chrono::steady_clock::time_point kb_unseen_{};  // when it last wasn't
+    int kb_last_vk_ = 0;
+    AutoCorrect ac_;       // surface_keyboard_autocorrect
+    SwipeWords sw_;
+    bool up_open_[2] = {false, false};  // a raised hand's thumb and index are apart
+    int64_t ac_here_ = 0;  // when a hand was last at the keyboard
+    std::chrono::steady_clock::time_point kb_view_sent_{};
+    Vec3 kb_view_origin_{};
+    uint8_t kb_view_pad_ = 0;
     int gesture_[2] = {0, 0};  // this frame's microgesture per side, for the output
     float existence_min_ = 0.5f;
     int mem_hw_ = 6;

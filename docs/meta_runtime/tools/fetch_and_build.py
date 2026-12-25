@@ -29,6 +29,13 @@ Builds (each step is skipped with a message if its file or a Python package is m
     defaultProfile.msgpack -> hand_model.json (Meta's generic hand, the tracker's skeleton; replaces UmeTrack's),
                      defaultfbx_restSkeletons.msgpack -> meta_rest_skeletons.json (reference only)
     MGV32MG.ptl     -> mg_v32.onnx, mg_v32_float.onnx
+  surface build (default 53145330026600520, the Quest 3 build known to ship them, when the main build hasn't; --no-surface
+  to skip)
+    STPV32_Day0.ptez -> stp_v32.onnx, stp_v32_int8.onnx (surface touchpad, experimental; the one Meta pairs with DPE V32)
+    SKBV32_Day0.ptez -> skb_v32.onnx, skb_v32_int8.onnx (surface keyboard, experimental; the main build's
+                       hand_model.json carries the points it reads)
+    The _int8 files (int8_weights.py) hold Meta's own int8 weights and are what the Frame gets; the float ones stay
+    on the PC (replay tools).
 
 No third-party packages are needed for fetching and unpacking (zip, payload.bin, ext4 are read here).
 The build steps need the packages in requirements.txt at the repo root (torch, onnx, numpy, msgpack, and truststore for downloads; Python 3.11-3.13);
@@ -43,20 +50,24 @@ UA = {'User-Agent': 'frame-hand-tracking-fetch/1.0'}
 # Builds checked to carry the models these tools were made and tested with (same files in each, see KNOWN).
 # DPEV32MG, MGV32MG and DET_ENC_V81 are also byte-identical in Quest 3S build 4183210012200610.
 MAIN_BUILDS = ['53145330025800520', '53145330010400520']   # Quest 3: DPEV32MG, MGV32MG, DET_ENC_V81
+SURFACE_BUILDS = ['53145330026600520']  # Quest 3: STPV32_Day0, SKBV32_Day0 (surface touchpad and keyboard)
 # sha256 of the model files the tools were built and checked against. A different file (a newer firmware's model)
 # may still convert, but its output is unchecked: the build says so.
 KNOWN = {
     'DPEV32MG.ptez': 'd4333db07519c3b953fa3b531bd3d19cb58abc65fd28f639162b62950579ab3a',
     'MGV32MG.ptl': '9d718646a1953055f4f3b4602383a0f6107603c8ef904efd0d7869353ef75a6a',
     'DET_ENC_V81.ptl': '68dd5e67fcd3c7b2a68d874543269a81cd87b0cc5ec81aa02dceb38bce0e2133',
+    'STPV32_Day0.ptez': '75054140ec02fdd86951e4ebde39ac0baaf33080564e60d4e8bc4972383a40ed',
+    'SKBV32_Day0.ptez': '2084279354384d614773adb7ebd3508f63e9266eb19ab9f9660e33aeeda77b6b',
     'defaultProfile.msgpack': '10282731f703669daa10040612a9d48a8cb133c17050da0c1aabbc41dc287ea8',
 }
 RUNTIME = 'etc/handtracking/runtime'
 # What the Frame's tracker loads (models/umetrack): Meta's hand pose model (float + int8, with the hand sizing
-# model), the detector and microgestures. Missing extras are simply left out.
+# model), the detector, microgestures, the surface touchpad and keyboard. Missing extras are
+# simply left out.
 FRAME_FILES = ['fwdpe_1view.onnx', 'fwdpe_1view_int8.onnx', 'fwdpe_2view.onnx', 'fwdpe_2view_int8.onnx',
                'fwdpe_scale.onnx', 'fwdpe_scale_int8.onnx', 'det_v81_int8.onnx', 'mg_v32.onnx',
-               'hand_model.json']
+               'stp_v32_int8.onnx', 'skb_v32_int8.onnx', 'hand_model.json']
 # sha256 of what these tools build from the KNOWN files (checked identical on Linux and Windows, Python 3.11-3.13,
 # torch 2.15 / onnx 1.23). A different torch or onnx version may write different bytes for the same model: the run
 # then reports it (--strict makes that an error).
@@ -69,10 +80,14 @@ BUILT = {
     'fwdpe_2view_int8.onnx': '1947e6fda9f9e77d492d42fb029e05dcdcfd6281a50e6cc674a694359348fa91',
     'fwdpe_scale.onnx': '1d9c118a2f19392f2723ae03b60883cf857df7ec3ececae3c872e3f58d641c77',
     'fwdpe_scale_int8.onnx': '59a09e66f41f41d19433e4ee6e1dc7f5f0f531845aa92a73480ebf1517419f0a',
-    'hand_model.json': '397de4a5493ed1d469adbbad6ae1f01bd20dd2b02210a1a8915dd87fc928e8e4',
+    'hand_model.json': '9a26c1958fbc2012fe0896facf1594946633d5f2895b9aee810f69a569ee06b2',
     'meta_rest_skeletons.json': '7ee0a409c44de0a715a66797be8800f77b6139575f713577f6baabf38c2d3ecd',
     'mg_v32.onnx': '960eeecab93ddd2db4c6169a4f0573f5a4cb0c4a858bfb98d6dd6bbd446a8470',
     'mg_v32_float.onnx': '6872ddf82d5aad4b7a101a72ca982e5d105ca4eba2981fac3588b25fd446cfde',
+    'stp_v32.onnx': 'a28f819e63cbbfc18af229ec335ee568fe371606b2c1c3e02871e632096a3a23',
+    'stp_v32_int8.onnx': 'e07d69a5af2c99dc4620cbdad140b062db78ba56686af4478d05fc657e3f190f',
+    'skb_v32.onnx': '88b64e03d38d10f8472f2d3f13a8601716bf17e3e149516f9f88149eb2f9287f',
+    'skb_v32_int8.onnx': 'a4cfec71be403ca4ab1eef5fc0ce8f17a43fd8afef93fbe26db345a330f9ca53',
 }
 NEEDED = ['torch', 'onnx', 'numpy', 'msgpack']  # = requirements.txt at the repo root
 
@@ -487,11 +502,11 @@ def check_models(rt, build):
         log(f'  {name:16s} ' + ('same as the tested model' if got == want else
                                 f'DIFFERENT from the tested model (sha256 {got[:16]}...): converts, but unchecked'))
     ver = lambda f, fam: int(m.group(1)) if (m := re.match(fam + r'V(\d+)', f)) else -1
-    for fam, cur in (('DPE', 32), ('MG', 32), ('DET_ENC_', 81)):
+    for fam, cur in (('DPE', 32), ('MG', 32), ('DET_ENC_', 81), ('STP', 32), ('SKB', 32)):
         newer = sorted(f for f in files if ver(f, fam) > cur and f.endswith(('.ptl', '.ptez', '.pte')))
         if newer: log(f'  NEWER than the tools support: {", ".join(newer)} (worth decoding)')
     others = sorted(f for f in files if f.endswith(('.ptl', '.ptez', '.pte')) and f not in KNOWN
-                    and not any(ver(f, fam) > cur for fam, cur in (('DPE', 32), ('MG', 32), ('DET_ENC_', 81))))
+                    and not any(ver(f, fam) > cur for fam, cur in (('DPE', 32), ('MG', 32), ('DET_ENC_', 81), ('STP', 32), ('SKB', 32))))
     if others: log('  also in this build: ' + ', '.join(others))
     return same
 
@@ -521,7 +536,7 @@ def have(*mods):
 
 def build_main(rt, out, a, res):
     onnx = os.path.join(out, 'onnx'); work = os.path.join(out, 'work'); os.makedirs(onnx, exist_ok=True); os.makedirs(work, exist_ok=True)
-    present = sorted(f for _, _, fs in os.walk(rt) for f in fs if re.match(r'(DPE|DET|MG)', f))
+    present = sorted(f for _, _, fs in os.walk(rt) for f in fs if re.match(r'(DPE|DET|MG|STP|SKB)', f))
     log('models in this build:', ', '.join(present))
 
     log('\n== DPEV32MG (hand pose)')
@@ -569,6 +584,29 @@ def build_main(rt, out, a, res):
                  run('mg_v32/export_mg_onnx.py', insp, onnx)
             res['mg'] = 'ok' if ok else 'failed'
         except Missing as e: res['mg'] = str(e); log('  ' + str(e))
+
+
+def build_surface(rt, out, res):
+    onnx = os.path.join(out, 'onnx'); os.makedirs(onnx, exist_ok=True)
+    log('\n== STPV32_Day0 (surface touchpad, experimental)')
+    stp = find(rt, 'STPV32_Day0.ptez')
+    if not stp: res['stp'] = 'STPV32_Day0 not in this build'
+    else:
+        try:
+            ok = have('torch', 'onnx') and run('stp/export_stp_onnx.py', stp, onnx) and \
+                 run('int8_weights.py', os.path.join(onnx, 'stp_v32.onnx'), os.path.join(onnx, 'stp_v32_int8.onnx'))
+            res['stp'] = 'ok' if ok else 'failed'
+        except Missing as e: res['stp'] = str(e); log('  ' + str(e))
+
+    log('\n== SKBV32_Day0 (surface keyboard network, experimental)')
+    skb = find(rt, 'SKBV32_Day0.ptez')
+    if not skb: res['skb'] = 'SKBV32_Day0 not in this build'
+    else:
+        try:
+            ok = have('torch', 'onnx') and run('skb/export_skb_onnx.py', skb, onnx) and \
+                 run('int8_weights.py', os.path.join(onnx, 'skb_v32.onnx'), os.path.join(onnx, 'skb_v32_int8.onnx'))
+            res['skb'] = 'ok' if ok else 'failed'
+        except Missing as e: res['skb'] = str(e); log('  ' + str(e))
 
 
 def check_outputs(onnx_dir, inputs_known):
@@ -619,8 +657,10 @@ def main():
                                     'or the newest if the archive doesn\'t list it)')
     ap.add_argument('--scan', action='store_true', help='only unpack the chosen build and report its models '
                                                         '(new or changed ones flagged); builds nothing')
-    ap.add_argument('--zip', action='append', default=[], help='OTA zip (local path or direct URL); repeat to offer '
-                                                                   'several (see --build)')
+    ap.add_argument('--surface-build', help=f'Quest 3 build with the surface touchpad and keyboard models (default: the main '
+                                            f'build if it has them, else {" or ".join(SURFACE_BUILDS)})')
+    ap.add_argument('--no-surface', action='store_true', help='skip the surface touchpad and keyboard')
+    ap.add_argument('--zip', action='append', default=[], help='OTA zip (local path or direct URL); repeat for several')
     ap.add_argument('--dpe-params', help='optional fitted head32_params.pt (default: head biases computed from the context)')
     ap.add_argument('--list', action='store_true', help='list the builds on the archive and exit')
     ap.add_argument('--stage', help='also copy the files the Frame loads into this folder')
@@ -672,7 +712,11 @@ def main():
         if not main_build:
             main_build = max(avail, key=int)
             log(f'note: none of the tested builds ({", ".join(MAIN_BUILDS)}) given; using {main_build}')
-    log(f'main build {main_build}')
+    q3_page = builds if a.device == 'Quest 3' else (list_builds(a.archive, 'Quest 3') if a.archive else {})
+    if not a.no_surface and not a.surface_build:
+        a.surface_build = next((b for b in SURFACE_BUILDS if b in local or b in q3_page), None)
+    log(f'main build {main_build}' +
+        ('' if a.no_surface or not a.surface_build else f', surface build {a.surface_build} (if the main one lacks them)'))
 
     def where(b):
         if b in local: return local[b]
@@ -682,12 +726,22 @@ def main():
     res = {}
     rt = pull_runtime(where(main_build), main_build, out)
     inputs_known = check_models(rt, main_build)
+    srt = None
+    if not a.no_surface:
+        if find(rt, 'SKBV32_Day0.ptez') or find(rt, 'STPV32_Day0.ptez') or a.surface_build in (None, main_build):
+            srt = rt
+        else:
+            srt = pull_runtime(where(a.surface_build, q3_page), a.surface_build, out)
+            inputs_known &= check_models(srt, a.surface_build)
     if a.scan:
         if not a.keep_firmware: cleanup(out)
         return
-    try: build_main(rt, out, a, res)
-    except Missing as e:
-        log('  ' + str(e)); res.setdefault('note', []).append(str(e))
+    for step in (lambda: build_main(rt, out, a, res),
+                 None if srt is None else lambda: build_surface(srt, out, res)):
+        if step is None: continue
+        try: step()
+        except Missing as e:
+            log('  ' + str(e)); res.setdefault('note', []).append(str(e))
 
     bad = check_outputs(os.path.join(out, 'onnx'), inputs_known)
     log('\n== summary')

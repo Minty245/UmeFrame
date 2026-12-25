@@ -391,7 +391,7 @@ private:
         };
         auto it = changes.find("selected_tab");
         if (it != changes.end()) selected_tab_ = std::clamp(std::get<int>(it->second), 0, 2);
-        select("hand_model", driver, {"ghost", "solid", "capsules", "glove", "off"});
+        select("hand_model", driver, {"ghost", "solid", "capsules", "glove", "passthrough", "off"});
         select("hand_model_when", driver, {"auto", "dashboard", "always"});
         select("lost_hand_hold_ms", driver, {"0", "500", "1000", "2000", "3000"});
         select("streaming_hands", driver, {"frame", "controllers"});
@@ -433,6 +433,8 @@ private:
             const int percent = std::clamp(std::get<int>(strength->second), 0, 100);
             driver.set("prediction_strength_pct", std::to_string(percent));
         }
+        if (auto area = changes.find("hand_passthrough_area_mm"); area != changes.end())
+            driver.set("hand_passthrough_area_mm", std::to_string(std::clamp(std::get<int>(area->second), 0, 250)));
         accept_color(changes, driver);
 
         it = changes.find("tracking_enabled");
@@ -552,8 +554,9 @@ private:
             {"backend", displayed("backend", choice(backend(), {"auto", "meta", "umetrack"}))},
             {kRoomViewKey, displayed(kRoomViewKey, tracker_.get_bool(kRoomViewKey, false) ? "1" : "0") == "1"},
             {"fast_hands", displayed("fast_hands", choice(fast_hands_, {"off", "auto", "60", "90"}))},
+            {"hand_passthrough_area_mm", std::clamp(driver_.get_int("hand_passthrough_area_mm", 10), 0, 250)},
             {"prediction_strength_pct", std::clamp(driver_.get_int("prediction_strength_pct", 50), 0, 100)},
-            {"hand_model", choice(lower(driver_.get_string("hand_model", "ghost")), {"ghost", "solid", "capsules", "glove", "off"})},
+            {"hand_model", choice(lower(driver_.get_string("hand_model", "ghost")), {"ghost", "solid", "capsules", "glove", "passthrough", "off"})},
             {"hand_color", custom_color_ ? "custom" : color_choice(disk_color_)},
             {"lost_hand_hold_ms", choice(driver_.get_string("lost_hand_hold_ms", "0"), {"0", "500", "1000", "2000", "3000"})},
             {"hand_model_when", choice(lower(driver_.get_string("hand_model_when", "auto")), {"auto", "dashboard", "always"})},

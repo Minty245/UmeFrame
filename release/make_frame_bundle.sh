@@ -26,7 +26,7 @@ echo "$VERSION" > "$B/VERSION"
 # Programs and libraries frame_install.sh copies from the build folder
 cp -r "$BUILD/fht" "$B/build/"
 for f in fht-trackerd fht_fakehand fht_calib_show fht_camtap_dump libfht_camtap.so fht_camtest libopenvr_api.so fht_handview fht_settings \
-         fht_mediapipe_offline fht_umetrack_bench fht_umetrack_check fht_vrsetting; do
+         fht_mediapipe_offline fht_umetrack_bench fht_umetrack_check fht_clip_replay fht_vrsetting; do
     [ -f "$BUILD/$f" ] && cp "$BUILD/$f" "$B/build/"
 done
 [ -d "$BUILD/fht_settings_assets" ] && cp -r "$BUILD/fht_settings_assets" "$B/build/"  # the settings page (fonts: OFL, inside)
@@ -40,12 +40,15 @@ cp "$NCNN/bin/ncnn2int8" "$B/ncnn/bin/"; cp "$NCNN/LICENSE.txt" "$NCNN/VERSION" 
 # The repo files frame_install.sh reads from its source folder
 mkdir -p "$B/src/third_party" "$B/src/installer" "$B/src/config" "$B/src/drivers/steamvr" "$B/src/tools"
 cp -r "$REPO/third_party/mediapipe" "$B/src/third_party/"
+cp -r "$REPO/third_party/symspell" "$B/src/third_party/"  # the keyboard's autocorrect list (MIT, SCOWL; licenses inside)
+cp -r "$REPO/third_party/swipe_typing" "$B/src/third_party/"  # its model for swiped words (MIT; license inside)
 mkdir -p "$B/src/third_party/umetrack"; cp "$REPO"/third_party/umetrack/{LICENSE,README.md} "$B/src/third_party/umetrack/"
 cp -r "$REPO/installer/systemd" "$B/src/installer/"
 cp "$REPO/installer/frame_install.sh" "$REPO/installer/conf_merge.py" "$B/src/installer/"
 cp "$REPO/config/handtracking.example.conf" "$B/src/config/"
 cp "$REPO/drivers/steamvr/driver.example.txt" "$B/src/drivers/steamvr/"
 for f in frame_cams.sh frame_cam4_test.sh frame_calib_probe.sh fast_hands.sh camera_switch.sh; do cp "$REPO/tools/$f" "$B/src/tools/"; done
+[ -f "$REPO/tools/record_clip.sh" ] && cp "$REPO/tools/record_clip.sh" "$B/src/tools/"  # private repo only
 # The model build scripts, for building the models on the Frame itself (frame_install.sh --build-models; no PC)
 cp "$REPO/requirements.txt" "$B/src/"
 mkdir -p "$B/src/tools/umetrack" "$B/src/docs/meta_runtime"

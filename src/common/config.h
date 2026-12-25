@@ -1,7 +1,10 @@
-// Text config: "key = value" lines, '#' comments, reloaded when the file changes.
+// Text config: "key = value" lines, '#' comments, reloaded when the file changes. Safe to read from several threads,
+// also while another one reloads it.
 #pragma once
 #include <filesystem>
 #include <map>
+#include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -10,6 +13,10 @@ namespace fht {
 
 class Config {
 public:
+    Config() = default;
+    Config(const Config& other);
+    Config& operator=(const Config& other);
+
     // Parse text directly (used by tests and by load()).
     void parse(const std::string& text);
 
@@ -27,31 +34,39 @@ public:
     // Like get_string, with a leading "~/" expanded to $HOME.
     std::string get_path(const std::string& key, const std::string& def) const;
 
-    bool has(const std::string& key) const { return values_.count(key) != 0; }
+    bool has(const std::string& key) const;
     // Set a value in code (e.g. one backend telling the backend it uses how it's being used).
-    void set(const std::string& key, const std::string& value) { values_[key] = value; }
+    void set(const std::string& key, const std::string& value);
 
     // Keys in the file that no getter has asked for (typos, settings from newer versions).
     std::vector<std::string> unknown_keys() const;
     // Parse problems: lines without '=', values of the wrong type.
-    const std::vector<std::string>& warnings() const { return warnings_; }
+    std::vector<std::string> warnings() const;
 
     // Unknown keys and parse problems not handed out before (each once, so callers can check every second and log
     // only what's new). Check a few seconds after start: some settings are only read once devices or models exist.
     std::vector<std::string> unreported_unknown_keys() const;
     std::vector<std::string> unreported_warnings() const;
     // Count the keys a copy has read (a copy handed to another thread) as read here too.
-    void note_requested(const Config& other) const { requested_.insert(other.requested_.begin(), other.requested_.end()); }
+    void note_requested(const Config& other) const;
 
 private:
-    const std::string* find(const std::string& key) const;
+    // Everything there is to copy. Only touched with m_ held.
+    struct Data {
+        std::map<std::string, std::string> values;
+        std::set<std::string> requested;
+        std::vector<std::string> warnings;
+        std::set<std::string> reported;
+        std::filesystem::path path;
+        std::filesystem::file_time_type mtime{};
+    };
 
-    std::map<std::string, std::string> values_;
-    mutable std::set<std::string> requested_;
-    mutable std::vector<std::string> warnings_;
-    mutable std::set<std::string> reported_;
-    std::filesystem::path path_;
-    std::filesystem::file_time_type mtime_{};
+    Data snapshot() const;
+    std::optional<std::string> find(const std::string& key) const;
+    void warn(std::string text) const;
+
+    mutable std::mutex m_;
+    mutable Data d_;  // mutable: the getters note what was asked for and what didn't parse
 };
 
 }  // namespace fht

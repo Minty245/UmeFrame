@@ -78,4 +78,5 @@ python3 det_v81/export_det_onnx.py det_d0.ctx <out_dir>             # -> det_v81
 ## The files
 `fetch_and_build.py` (all of the above from a firmware source), `ptez_unpack.py`, `ptl_inspect.py`, `pte_read.py`
 (unpacking Meta's model files), `boltnn_extract_ctx.py`, `boltnn_decode.py`, `boltnn_encoder.py` (the model blobs),
-`ftl_reference.py` and the folders' model rebuilds (`dpe_v32.py`, `det_v81.py`, `mg_v32.py`).
+`ftl_reference.py` and the folders' model rebuilds (`dpe_v32.py`, `det_v81.py`, `mg_v32.py`, `stp_v32.py`,
+`skb_v32.py`); `int8_weights.py` (the surface models with Meta's own int8 weights, for the Frame).

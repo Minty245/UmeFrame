@@ -10,8 +10,13 @@
 //   --edge-color     the ghost's outline color (default: white, mixed with the hand's color)
 //   --look capsules  rounded segments on the tracked joints
 //   --look glove     Valve's VR glove from SteamVR's samples, textured (glove_slim: its slimmer version)
+//   --look passthrough  your own hands: the tracking cameras' picture of them, no model (tools/hand_photo_view.h)
 //
-//   fht_handview [--show hand|skeleton|both] [--look ghost|solid|capsules] [--color RRGGBB] [--edge-color RRGGBB]
+// Also draws the surface keyboard (surface_keyboard = 1 in the tracker's handtracking.conf) where the tracker placed it
+// on the desk, as a flat overlay with the keys (tools/keyboard_image.h); the key just typed lights up. With the surface
+// touchpad on too, the touchpad section beside or below the keys.
+//
+//   fht_handview [--show hand|skeleton|both] [--look ghost|solid|capsules|passthrough] [--color RRGGBB] [--edge-color RRGGBB]
 //                [--when always|dashboard]
 //                [--width 0.30] [--border]
 //
@@ -31,10 +36,13 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <sstream>
@@ -46,8 +54,15 @@
 #include "common/config.h"
 #include "common/udp.h"
 #include "fht/debug_view.h"
+#include "fht/keyboard_view.h"
 #include "fht/math.h"
+#include "file_watch.h"
+#include "hand_photo_view.h"
 #include "hand_skin.h"
+#define STB_TRUETYPE_IMPLEMENTATION
+#include "key_sound.h"
+#include "keyboard_effects.h"
+#include "keyboard_image.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_JPEG
@@ -350,6 +365,82 @@ bool make_texture(Vk& v, Image& im, const unsigned char* file, unsigned bytes, s
     return true;
 }
 
+// A picture drawn on the CPU, shown as an overlay texture and replaced in place when it changes. (SetOverlayRaw did
+// this before, but on the Frame it stopped updating after a while of key presses: the keys no longer lit up.)
+struct CpuTexture {
+    Image im;
+    VkBuffer staging = VK_NULL_HANDLE;
+    void* mapped = nullptr;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    uint32_t w = 0, h = 0;
+    bool filled = false;
+};
+
+bool make_cpu_texture(Vk& v, CpuTexture& t, uint32_t w, uint32_t h, std::string& err) {
+    t.w = w;
+    t.h = h;
+    if (!make_image(v, t.im, VK_FORMAT_R8G8B8A8_UNORM,
+                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                    VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_ASPECT_COLOR_BIT, w, h, err))
+        return false;
+    if (!make_buffer(v, t.staging, t.mapped, VkDeviceSize(w) * h * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, err)) return false;
+    VkCommandBufferAllocateInfo cai{};
+    cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cai.commandPool = v.pool;
+    cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cai.commandBufferCount = 1;
+    if (v.AllocateCommandBuffers(v.device, &cai, &t.cmd) != VK_SUCCESS) { err = "command buffer failed"; return false; }
+    return true;
+}
+
+// Copies `rgba` (w x h, row 0 first) into the texture and leaves it ready for the compositor to read. `changed`: what of it
+// differs from the last one copied into this texture; only that is.
+void fill_cpu_texture(Vk& v, CpuTexture& t, const std::vector<uint8_t>& rgba, keyboardview::KeyboardPainter::Rect changed) {
+    if (!t.filled) changed = {0, 0, static_cast<int>(t.w), static_cast<int>(t.h)};
+    if (changed.empty()) return;
+    for (int y = changed.y0; y < changed.y1; ++y) {
+        const size_t at = (size_t(y) * t.w + changed.x0) * 4;
+        std::memcpy(static_cast<uint8_t*>(t.mapped) + at, rgba.data() + at, size_t(changed.x1 - changed.x0) * 4);
+    }
+    v.ResetCommandBuffer(t.cmd, 0);
+    VkCommandBufferBeginInfo cbi{};
+    cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    v.BeginCommandBuffer(t.cmd, &cbi);
+    VkImageMemoryBarrier b{};
+    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = t.im.image;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    b.oldLayout = t.filled ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+    b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b.srcAccessMask = t.filled ? VK_ACCESS_TRANSFER_READ_BIT : 0;
+    b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    v.CmdPipelineBarrier(t.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr,
+                         1, &b);
+    VkBufferImageCopy r{};
+    r.bufferOffset = (VkDeviceSize(changed.y0) * t.w + changed.x0) * 4;
+    r.bufferRowLength = t.w;
+    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.imageOffset = {changed.x0, changed.y0, 0};
+    r.imageExtent = {static_cast<uint32_t>(changed.x1 - changed.x0), static_cast<uint32_t>(changed.y1 - changed.y0), 1};
+    v.CmdCopyBufferToImage(t.cmd, t.staging, t.im.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+    b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;  // as the hand pictures hand theirs over
+    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    v.CmdPipelineBarrier(t.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr,
+                         1, &b);
+    v.EndCommandBuffer(t.cmd);
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &t.cmd;
+    v.QueueSubmit(v.queue, 1, &si, VK_NULL_HANDLE);
+    v.QueueWaitIdle(v.queue);  // at most 30 times a second (a trail or a key effect), mostly only a few keys of it
+    t.filled = true;
+}
+
 // ------------------------------------------------------------------------------------------------ What gets drawn
 // One tapered capsule: end centers a / b with radii, color, and how much lighting (1 = shaded, 0 = flat).
 struct Inst {
@@ -576,6 +667,7 @@ struct Slot {
     VkBuffer bones = VK_NULL_HANDLE;  // 26 position matrices, then 26 normal matrices (mesh.vert)
     float (*bones_p)[16] = nullptr;
     VkDescriptorSet bones_set = VK_NULL_HANDLE;
+    hand_photo_view::Gpu* photo_p = nullptr;  // passthrough: the hand now and in the pictures, after the bones
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     VkQueryPool timer = VK_NULL_HANDLE;  // GPU time of the last picture drawn here (start, end)
@@ -587,6 +679,7 @@ struct Slot {
 struct GpuModel {
     std::string name;
     hand_skin::Mesh mesh[2];
+    std::vector<uint32_t> triangles;
     VkBuffer verts[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkBuffer index = VK_NULL_HANDLE;
     std::vector<Image> textures;
@@ -604,6 +697,8 @@ struct Renderer {
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline depth_on = VK_NULL_HANDLE, depth_off = VK_NULL_HANDLE;  // capsules
     VkPipeline mesh_depth = VK_NULL_HANDLE, mesh_color = VK_NULL_HANDLE;  // the hand mesh: depth first, then color
+    VkPipeline photo = VK_NULL_HANDLE;  // passthrough: the camera's picture
+    VkBuffer photo_index = VK_NULL_HANDLE;
     VkBuffer verts = VK_NULL_HANDLE;
     uint32_t vert_count = 0;
     VkDescriptorSetLayout tex_layout = VK_NULL_HANDLE, bones_layout = VK_NULL_HANDLE;
@@ -611,6 +706,20 @@ struct Renderer {
     VkSampler sampler = VK_NULL_HANDLE;
     Image white;  // for parts without a texture
     VkDescriptorSet white_set = VK_NULL_HANDLE;
+};
+
+// What a slot's uniform buffer holds: the bones, then (passthrough) the hand's joints and the pictures' cameras.
+constexpr VkDeviceSize kBoneBytes = 52 * 64, kUniformBytes = kBoneBytes + sizeof(hand_photo_view::Gpu);
+
+// Passthrough: the newest pictures of one hand as a texture. A few in turn, so the GPU can still be drawing with one while
+// the next is filled.
+struct PhotoTexture {
+    Image im;
+    VkBuffer staging = VK_NULL_HANDLE;
+    void* mapped = nullptr;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    VkFence user = VK_NULL_HANDLE;  // the slot last drawn with it
+    bool fresh = false;             // filled, not on the GPU yet
 };
 
 // Push constants: view-projection, eye position, color, look, outline color (see tools/shaders/mesh.frag). 128 bytes
@@ -726,11 +835,12 @@ bool make_renderer(Vk& v, Renderer& r, std::string& err) {
     };
     VkShaderModule cvs = module(kCapsuleVert, sizeof(kCapsuleVert)), cfs = module(kCapsuleFrag, sizeof(kCapsuleFrag));
     VkShaderModule mvs = module(kMeshVert, sizeof(kMeshVert)), mfs = module(kMeshFrag, sizeof(kMeshFrag));
-    if (!cvs || !cfs || !mvs || !mfs) { err = "shader modules failed"; return false; }
+    VkShaderModule pvs = module(kPhotoVert, sizeof(kPhotoVert)), pfs = module(kPhotoFrag, sizeof(kPhotoFrag));
+    if (!cvs || !cfs || !mvs || !mfs || !pvs || !pfs) { err = "shader modules failed"; return false; }
     VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, kPushBytes};
-    // Set 0: a texture for the mesh's fragment shader. Set 1: the bones for its vertex shader.
+    // Set 0: a texture for the mesh's fragment shader. Set 1: the bones for its vertex shader (and the pictures' cameras).
     VkDescriptorSetLayoutBinding tb{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-    VkDescriptorSetLayoutBinding bb{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
+    VkDescriptorSetLayoutBinding bb{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     VkDescriptorSetLayoutCreateInfo dli{};
     dli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
     dli.bindingCount = 1;
@@ -766,6 +876,7 @@ bool make_renderer(Vk& v, Renderer& r, std::string& err) {
     struct PipeSpec {
         VkShaderModule vs, fs;  // fs may be null (depth only)
         bool mesh, depth_test, depth_write, color, blend;
+        bool no_verts = false;  // the vertex shader makes them up
     };
     auto make_pipe = [&](const PipeSpec& ps, VkPipeline& out) {
         VkPipelineShaderStageCreateInfo st[2]{};
@@ -778,9 +889,9 @@ bool make_renderer(Vk& v, Renderer& r, std::string& err) {
         st[1].pName = "main";
         VkPipelineVertexInputStateCreateInfo vin{};
         vin.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-        vin.vertexBindingDescriptionCount = ps.mesh ? 1 : 2;
+        vin.vertexBindingDescriptionCount = ps.no_verts ? 0 : ps.mesh ? 1 : 2;
         vin.pVertexBindingDescriptions = ps.mesh ? &mbind : cbind;
-        vin.vertexAttributeDescriptionCount = ps.mesh ? 6 : 5;
+        vin.vertexAttributeDescriptionCount = ps.no_verts ? 0 : ps.mesh ? 6 : 5;
         vin.pVertexAttributeDescriptions = ps.mesh ? mattr : cattr;
         VkPipelineInputAssemblyStateCreateInfo ia{};
         ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
@@ -843,7 +954,8 @@ bool make_renderer(Vk& v, Renderer& r, std::string& err) {
     if (!make_pipe({cvs, cfs, false, true, true, true, false}, r.depth_on) ||
         !make_pipe({cvs, cfs, false, false, false, true, false}, r.depth_off) ||
         !make_pipe({mvs, VK_NULL_HANDLE, true, true, true, false, false}, r.mesh_depth) ||
-        !make_pipe({mvs, mfs, true, true, false, true, true}, r.mesh_color)) {
+        !make_pipe({mvs, mfs, true, true, false, true, true}, r.mesh_color) ||
+        !make_pipe({pvs, pfs, true, false, false, true, true, true}, r.photo)) {
         err = "pipeline failed";
         return false;
     }
@@ -853,6 +965,14 @@ bool make_renderer(Vk& v, Renderer& r, std::string& err) {
     if (!make_buffer(v, r.verts, p, mesh.size() * sizeof(Vert), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, err)) return false;
     std::memcpy(p, mesh.data(), mesh.size() * sizeof(Vert));
     r.vert_count = static_cast<uint32_t>(mesh.size());
+    std::vector<uint16_t> grid;
+    for (int y = 0; y < hand_photo_view::kCells; ++y)
+        for (int x = 0; x < hand_photo_view::kCells; ++x) {
+            const int row = hand_photo_view::kCells + 1, i = y * row + x;
+            for (int k : {i, i + 1, i + row, i + row, i + 1, i + row + 1}) grid.push_back(static_cast<uint16_t>(k));
+        }
+    if (!make_buffer(v, r.photo_index, p, grid.size() * 2, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, err)) return false;
+    std::memcpy(p, grid.data(), grid.size() * 2);
 
     // Textures: one sampler; descriptor sets for up to 64 textures and every slot's bones.
     VkSamplerCreateInfo sci{};
@@ -894,15 +1014,16 @@ bool make_slot(Vk& v, Renderer& r, Slot& s, uint32_t eye, std::string& err) {
     void* p = nullptr;
     if (!make_buffer(v, s.inst, p, kMaxInst * sizeof(Inst), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, err)) return false;
     s.inst_p = static_cast<Inst*>(p);
-    if (!make_buffer(v, s.bones, p, 52 * 64, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, err)) return false;
+    if (!make_buffer(v, s.bones, p, kUniformBytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, err)) return false;
     s.bones_p = static_cast<float(*)[16]>(p);
+    s.photo_p = reinterpret_cast<hand_photo_view::Gpu*>(static_cast<char*>(p) + kBoneBytes);
     VkDescriptorSetAllocateInfo dai{};
     dai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
     dai.descriptorPool = r.pool;
     dai.descriptorSetCount = 1;
     dai.pSetLayouts = &r.bones_layout;
     if (v.AllocateDescriptorSets(v.device, &dai, &s.bones_set) != VK_SUCCESS) { err = "descriptor set failed"; return false; }
-    VkDescriptorBufferInfo bi{s.bones, 0, 52 * 64};
+    VkDescriptorBufferInfo bi{s.bones, 0, kUniformBytes};
     VkWriteDescriptorSet w{};
     w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     w.dstSet = s.bones_set;
@@ -930,9 +1051,20 @@ bool make_slot(Vk& v, Renderer& r, Slot& s, uint32_t eye, std::string& err) {
     return true;
 }
 
+bool make_photo_texture(Vk& v, Renderer& r, PhotoTexture& t, std::string& err) {
+    using namespace hand_photo_view;
+    if (!make_image(v, t.im, VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                    VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_ASPECT_COLOR_BIT, kAtlasW, kAtlasH, err) ||
+        !make_buffer(v, t.staging, t.mapped, VkDeviceSize(kAtlasW) * kAtlasH, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, err))
+        return false;
+    t.set = texture_set(v, r, t.im);
+    return t.set != VK_NULL_HANDLE || (err = "descriptor set failed", false);
+}
+
 // Put a hand model on the GPU (both hands), and work out how far it reaches past its bones (for sizing the overlay).
 bool upload_model(Vk& v, Renderer& r, const hand_models::Loaded& m, GpuModel& g, std::string& err) {
     g.name = m.name;
+    g.triangles = m.index;
     void* p = nullptr;
     for (int s = 0; s < 2; ++s) {
         g.mesh[s] = hand_skin::load(m, s == 1);
@@ -983,6 +1115,8 @@ struct Draw {
     uint32_t under = 0;    // capsules drawn with depth testing (the capsule hand)
     uint32_t count = 0;    // all capsules; the rest are markers
     bool on_top = false;   // markers drawn over the hand
+    PhotoTexture* photo = nullptr;  // passthrough: this picture instead of a mesh (look: x = how far past the hand,
+                                    // y = how much of that fades out, in m)
 };
 
 // Draw one hand's picture, both eyes.
@@ -996,6 +1130,30 @@ void render(Vk& v, Renderer& r, Slot& s, const std::array<float, 16> vp[2], cons
         v.CmdResetQueryPool(s.cmd, s.timer, 0, 2);
         v.CmdWriteTimestamp(s.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s.timer, 0);
     }
+    if (d.photo && d.photo->fresh) {
+        VkImageMemoryBarrier b{};
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = d.photo->im.image;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        v.CmdPipelineBarrier(s.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                             nullptr, 1, &b);
+        VkBufferImageCopy c{};
+        c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        c.imageExtent = {hand_photo_view::kAtlasW, hand_photo_view::kAtlasH, 1};
+        v.CmdCopyBufferToImage(s.cmd, d.photo->staging, d.photo->im.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+        b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        v.CmdPipelineBarrier(s.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0,
+                             nullptr, 1, &b);
+        d.photo->fresh = false;
+    }
+    if (d.photo) d.photo->user = s.fence;
     VkClearValue clear[3]{};
     clear[0].color = {{0, 0, 0, 0}};
     clear[1].depthStencil = {1.0f, 0};
@@ -1026,7 +1184,13 @@ void render(Vk& v, Renderer& r, Slot& s, const std::array<float, 16> vp[2], cons
         std::memcpy(pc + 24, d.look, 16);
         std::memcpy(pc + 28, d.edge, 16);
         v.CmdPushConstants(s.cmd, r.layout, stages, 0, kPushBytes, pc);
-        if (d.model) {
+        if (d.photo) {
+            VkDescriptorSet ds[2] = {d.photo->set, s.bones_set};
+            v.CmdBindDescriptorSets(s.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.layout, 0, 2, ds, 0, nullptr);
+            v.CmdBindPipeline(s.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.photo);
+            v.CmdBindIndexBuffer(s.cmd, r.photo_index, 0, VK_INDEX_TYPE_UINT16);
+            v.CmdDrawIndexed(s.cmd, hand_photo_view::kCells * hand_photo_view::kCells * 6, 1, 0, 0, 0);
+        } else if (d.model) {
             const GpuModel& gm = *d.model;
             VkDeviceSize off = 0;
             v.CmdBindVertexBuffers(s.cmd, 0, 1, &gm.verts[d.side], &off);
@@ -1126,13 +1290,14 @@ bool parse_color(const std::string& hex, float rgb[3]) {
 // What to draw and how: driver.txt's hand settings (re-read when the file changes), overridden by the command line.
 struct Settings {
     bool hand = true, skeleton = false;
-    std::string look = "ghost", when = "auto";  // look: ghost | solid | capsules | textured
+    std::string look = "ghost", when = "auto";  // look: ghost | solid | capsules | textured | passthrough
     std::string model = "generic";               // a built-in model's name, or a .glb's (custom)
     std::string model_name = "ghost";            // as hand_model says
     std::string fit = "auto";                    // auto | skeleton | joints (hand_model_fit)
     float palm_mm = 8;                           // hand_model_palm_mm: joint-fitted hands' palm lift
     float finger_width = 1;                      // hand_model_finger_width / 100: their fingers' thickness
     float ghost_body = 0.10f, ghost_edge = 0.85f;  // hand_ghost_body, hand_ghost_edge: how see-through
+    float photo_brightness = 1, photo_area_m = 0.010f;  // hand_passthrough_brightness, hand_passthrough_area_mm
     float color[3] = {}, edge[3] = {1, 1, 1};
     bool edge_set = false;
     int fade_ms = 150;           // hand_model_fade_ms: a hand fades in and out over this (0 = it pops, as before)
@@ -1153,7 +1318,7 @@ Settings resolve(Config& cfg, const Overrides& o) {
     st.skeleton = cfg.get_bool("debug_skeleton", false);
     // ghost, solid: Ultraleap's hand; capsules; glove, glove_slim: Valve's; anything else: your own .glb in
     // ~/.config/frame-hand-tracking/hands/<name>.glb (or a path to one), e.g. lab_hands (tools/extract_lab_hands.py).
-    if (model == "ghost" || model == "solid" || model == "capsules") st.look = model;
+    if (model == "ghost" || model == "solid" || model == "capsules" || model == "passthrough") st.look = model;
     else if (st.hand) st.look = "textured", st.model = model;
     st.model_name = st.hand ? model : "off";
     if (!o.show.empty()) {
@@ -1169,10 +1334,12 @@ Settings resolve(Config& cfg, const Overrides& o) {
     st.finger_width = std::clamp(static_cast<float>(cfg.get_double("hand_model_finger_width", 100)), 70.0f, 150.0f) / 100;
     st.ghost_body = std::clamp(static_cast<float>(cfg.get_double("hand_ghost_body", 0.10)), 0.0f, 1.0f);
     st.ghost_edge = std::clamp(static_cast<float>(cfg.get_double("hand_ghost_edge", 0.85)), 0.0f, 1.0f);
+    st.photo_brightness = std::clamp(static_cast<float>(cfg.get_double("hand_passthrough_brightness", 100)), 30.0f, 300.0f) / 100;
+    st.photo_area_m = std::clamp(static_cast<float>(cfg.get_double("hand_passthrough_area_mm", 10)), 0.0f, 250.0f) / 1000;
     // Ghost: a pale blue glass. Solid and capsules: the Frame controllers' dark gray, a touch lighter so it reads.
     // Textured: the texture as it is (white tint).
     const float ghost[3] = {0.55f, 0.78f, 1.0f}, gray[3] = {0.19f, 0.195f, 0.20f}, white[3] = {1, 1, 1};
-    std::memcpy(st.color, st.look == "ghost" ? ghost : st.look == "textured" ? white : gray, sizeof(st.color));
+    std::memcpy(st.color, st.look == "ghost" ? ghost : st.look == "textured" || st.look == "passthrough" ? white : gray, sizeof(st.color));
     float c[3];
     if (o.color_set) std::memcpy(st.color, o.color, sizeof(c));
     else if (parse_color(cfg.get_string("hand_color", "auto"), c)) std::memcpy(st.color, c, sizeof(c));
@@ -1180,6 +1347,289 @@ Settings resolve(Config& cfg, const Overrides& o) {
     else if (parse_color(cfg.get_string("hand_edge_color", "auto"), c)) std::memcpy(st.edge, c, sizeof(c)), st.edge_set = true;
     return st;
 }
+
+// keyboard_effect = ripple: the keyboard's picture with rings on it, drawn on the GPU into one of two pictures in turn (so
+// SteamVR can still be reading the other). Made when first needed, again when the keyboard's size changes.
+struct RippleView {
+    VkRenderPass pass = VK_NULL_HANDLE;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    struct Out {
+        Image im;
+        VkFramebuffer fb = VK_NULL_HANDLE;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+    };
+    struct Size {  // as many as the keyboard has sizes
+        uint32_t w = 0, h = 0;
+        VkImage of = VK_NULL_HANDLE;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        Out out[2];
+        int next = 0;
+    };
+    std::vector<Size> sizes;
+    bool failed = false;
+};
+
+bool make_ripple(Vk& v, Renderer& r, RippleView& rv, std::string& err) {
+    VkAttachmentDescription at{};
+    at.format = kColor;
+    at.samples = VK_SAMPLE_COUNT_1_BIT;
+    at.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;  // every pixel is drawn
+    at.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    at.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    at.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    at.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    at.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription sp{};
+    sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sp.colorAttachmentCount = 1;
+    sp.pColorAttachments = &ref;
+    VkSubpassDependency dep[2]{};
+    dep[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+    dep[0].srcStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    dep[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dep[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    dep[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+    dep[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dep[1].dstStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    dep[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    dep[1].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+    VkRenderPassCreateInfo rpi{};
+    rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rpi.attachmentCount = 1;
+    rpi.pAttachments = &at;
+    rpi.subpassCount = 1;
+    rpi.pSubpasses = &sp;
+    rpi.dependencyCount = 2;
+    rpi.pDependencies = dep;
+    if (v.CreateRenderPass(v.device, &rpi, nullptr, &rv.pass) != VK_SUCCESS) { err = "render pass failed"; return false; }
+    VkPipelineShaderStageCreateInfo st[2]{};
+    const std::pair<const uint32_t*, size_t> code[2] = {{kRippleVert, sizeof(kRippleVert)}, {kRippleFrag, sizeof(kRippleFrag)}};
+    for (int i = 0; i < 2; ++i) {
+        VkShaderModuleCreateInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        si.codeSize = code[i].second;
+        si.pCode = code[i].first;
+        st[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        st[i].stage = i ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT;
+        st[i].pName = "main";
+        if (v.CreateShaderModule(v.device, &si, nullptr, &st[i].module) != VK_SUCCESS) { err = "shader modules failed"; return false; }
+    }
+    VkPipelineVertexInputStateCreateInfo vin{};
+    vin.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    VkPipelineInputAssemblyStateCreateInfo ia{};
+    ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo vps{};
+    vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vps.viewportCount = vps.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rs{};
+    rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{};
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState cba{};
+    cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo cb{};
+    cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cb.attachmentCount = 1;
+    cb.pAttachments = &cba;
+    VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dy{};
+    dy.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dy.dynamicStateCount = 2;
+    dy.pDynamicStates = dyn;
+    VkGraphicsPipelineCreateInfo gp{};
+    gp.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gp.stageCount = 2;
+    gp.pStages = st;
+    gp.pVertexInputState = &vin;
+    gp.pInputAssemblyState = &ia;
+    gp.pViewportState = &vps;
+    gp.pRasterizationState = &rs;
+    gp.pMultisampleState = &ms;
+    gp.pColorBlendState = &cb;
+    gp.pDynamicState = &dy;
+    gp.layout = r.layout;
+    gp.renderPass = rv.pass;
+    if (v.CreateGraphicsPipelines(v.device, VK_NULL_HANDLE, 1, &gp, nullptr, &rv.pipe) != VK_SUCCESS) { err = "pipeline failed"; return false; }
+    return true;
+}
+
+bool make_ripple_size(Vk& v, Renderer& r, RippleView& rv, const CpuTexture& of, RippleView::Size& s, std::string& err) {
+    s.w = of.w, s.h = of.h, s.of = of.im.image;
+    s.set = texture_set(v, r, of.im);
+    if (!s.set) { err = "descriptor set failed"; return false; }
+    for (RippleView::Out& o : s.out) {
+        if (!make_image(v, o.im, kColor, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                        VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_ASPECT_COLOR_BIT, s.w, s.h, err))
+            return false;
+        VkFramebufferCreateInfo fi{};
+        fi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fi.renderPass = rv.pass;
+        fi.attachmentCount = 1;
+        fi.pAttachments = &o.im.view;
+        fi.width = s.w;
+        fi.height = s.h;
+        fi.layers = 1;
+        VkCommandBufferAllocateInfo cai{};
+        cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cai.commandPool = v.pool;
+        cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cai.commandBufferCount = 1;
+        VkFenceCreateInfo fci{};
+        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+        if (v.CreateFramebuffer(v.device, &fi, nullptr, &o.fb) != VK_SUCCESS || v.AllocateCommandBuffers(v.device, &cai, &o.cmd) != VK_SUCCESS ||
+            v.CreateFence(v.device, &fci, nullptr, &o.fence) != VK_SUCCESS) {
+            err = "framebuffer failed";
+            return false;
+        }
+    }
+    return true;
+}
+
+// The keyboard's picture `t` with the rings on it, ready for SteamVR to read; nullptr if the GPU still has the last ones, or it
+// can't be done here (rv.failed).
+const Image* draw_ripple(Vk& v, Renderer& r, RippleView& rv, CpuTexture& t, const std::vector<keyboardview::KeyEffects::Ring>& rings,
+                         const keyboardview::Extent& e, const keyboardview::Theme& theme, std::string& err) {
+    using namespace keyboardview;
+    if (rv.failed || !t.filled) return nullptr;
+    if (!rv.pipe && !make_ripple(v, r, rv, err)) { rv.failed = true; return nullptr; }
+    RippleView::Size* s = nullptr;
+    for (RippleView::Size& q : rv.sizes)
+        if (q.of == t.im.image) s = &q;
+    if (!s) {
+        RippleView::Size q;
+        if (!make_ripple_size(v, r, rv, t, q, err)) { rv.failed = true; return nullptr; }
+        rv.sizes.push_back(q);
+        s = &rv.sizes.back();
+    }
+    RippleView::Out& o = s->out[s->next];
+    if (v.WaitForFences(v.device, 1, &o.fence, VK_TRUE, 0) != VK_SUCCESS) return nullptr;
+    s->next ^= 1;
+
+    struct Push {
+        uint32_t ring[KeyEffects::kRings][2];
+        float color[4], map[4];
+    } pc{};
+    static_assert(sizeof(Push) == kPushBytes, "ripple.frag's push constants");
+    const float w = e.x1 - e.x0, h = e.y1 - e.y0;
+    auto unorm = [](float a, float b) {
+        auto u = [](float x) { return static_cast<uint32_t>(std::lround(std::clamp(x, 0.0f, 1.0f) * 65535)); };
+        return u(a) | u(b) << 16;
+    };
+    const size_t n = std::min(rings.size(), KeyEffects::kRings);
+    for (size_t i = 0; i < n; ++i) {
+        pc.ring[i][0] = unorm((rings[i].x - e.x0) / w, (rings[i].y - e.y0) / h);
+        pc.ring[i][1] = unorm(rings[i].radius / 100, rings[i].strength);
+    }
+    const bool light = brightness(theme.key) > 170 && !theme.glass;
+    const Rgb c = light ? theme.accent : mix(theme.accent, {255, 255, 255}, 0.45f);
+    pc.color[0] = c.r / 255.0f, pc.color[1] = c.g / 255.0f, pc.color[2] = c.b / 255.0f, pc.color[3] = light ? 1.0f : 0.0f;
+    pc.map[0] = 1 / kPxPerMm, pc.map[1] = w, pc.map[2] = h, pc.map[3] = static_cast<float>(n);
+
+    v.ResetFences(v.device, 1, &o.fence);
+    v.ResetCommandBuffer(o.cmd, 0);
+    VkCommandBufferBeginInfo cbi{};
+    cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    v.BeginCommandBuffer(o.cmd, &cbi);
+    // The keyboard's own picture: to be read by the shader, then back to how fill_cpu_texture leaves it.
+    VkImageMemoryBarrier b{};
+    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = t.im.image;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    v.CmdPipelineBarrier(o.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    VkRenderPassBeginInfo rbi{};
+    rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rbi.renderPass = rv.pass;
+    rbi.framebuffer = o.fb;
+    rbi.renderArea.extent = {s->w, s->h};
+    v.CmdBeginRenderPass(o.cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    VkViewport vp{0, 0, static_cast<float>(s->w), static_cast<float>(s->h), 0, 1};
+    VkRect2D sc{{0, 0}, {s->w, s->h}};
+    v.CmdSetViewport(o.cmd, 0, 1, &vp);
+    v.CmdSetScissor(o.cmd, 0, 1, &sc);
+    v.CmdBindPipeline(o.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, rv.pipe);
+    v.CmdBindDescriptorSets(o.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.layout, 0, 1, &s->set, 0, nullptr);
+    v.CmdPushConstants(o.cmd, r.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, kPushBytes, &pc);
+    v.CmdDraw(o.cmd, 3, 1, 0, 0);
+    v.CmdEndRenderPass(o.cmd);
+    std::swap(b.oldLayout, b.newLayout);
+    b.srcAccessMask = 0;
+    b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    v.CmdPipelineBarrier(o.cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    v.EndCommandBuffer(o.cmd);
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &o.cmd;
+    v.QueueSubmit(v.queue, 1, &si, o.fence);
+    return &o.im;
+}
+
+// The surface keyboard's look: driver.txt's keyboard_* settings.
+struct KeyboardLook {
+    keyboardview::Look look;
+    float idle_opacity = 0.35f;  // keyboard_idle_opacity: with no hand near it, of its usual opacity (1 = no fading)
+    keyboardview::Effect effect = keyboardview::Effect::Off;  // keyboard_effect
+    float trail_ms = 800;        // keyboard_trail_ms: how long a swiping finger's trail lasts (0 = none)
+    std::string sound = "light";
+    float volume = 0.4f;
+};
+
+KeyboardLook resolve_keyboard(Config& cfg) {
+    KeyboardLook k;
+    keyboardview::Theme& t = k.look.theme;
+    t = keyboardview::find_theme(cfg.get_string("keyboard_theme", "steam"));
+    auto color = [&](const char* key, keyboardview::Rgb& into) {
+        float c[3];
+        if (!parse_color(cfg.get_string(key, "auto"), c)) return false;
+        auto b = [](float v) { return static_cast<uint8_t>(std::lround(v * 255)); };
+        into = {b(c[0]), b(c[1]), b(c[2])};
+        return true;
+    };
+    if (color("keyboard_key_color", t.key)) t.pattern = keyboardview::Pattern::None, t.glass = false, t.mod = {uint8_t(t.key.r * 0.7f), uint8_t(t.key.g * 0.7f), uint8_t(t.key.b * 0.7f)};
+    if (keyboardview::Rgb accent; color("keyboard_accent_color", accent)) t = keyboardview::with_accent(t, accent);
+    color("keyboard_text_color", t.text);
+    if (color("keyboard_panel_color", t.panel)) t.pad = t.mod;
+    auto percent = [&](const char* key, int def, int lo, int hi) { return std::clamp(cfg.get_int(key, def), lo, hi) / 100.0f; };
+    k.look.opacity = percent("keyboard_opacity", 80, 10, 100);
+    k.idle_opacity = percent("keyboard_idle_opacity", 35, 0, 100);
+    k.look.radius = keyboardview::shape_radius(cfg.get_string("keyboard_key_shape", "auto"), t);
+    std::string outline = cfg.get_string("keyboard_outline", "auto");
+    if (outline == "1" && !t.outline) t.outline = true, t.line = t.sub;
+    if (outline == "0") t.outline = false;
+    k.look.label_size = percent("keyboard_label_size", 100, 60, 150);
+    k.effect = keyboardview::find_effect(cfg.get_string("keyboard_effect", "off"));
+    k.trail_ms = static_cast<float>(std::clamp(cfg.get_int("keyboard_trail_ms", 800), 0, 1000));
+    k.sound = cfg.get_string("keyboard_sound", "light");
+    k.volume = percent("keyboard_volume", 40, 0, 100);
+    return k;
+}
+
+// The label font: Inter, from the settings page's files (installed next to bin/, or in the build folder).
+std::vector<uint8_t> keyboard_font() {
+    std::error_code ec;
+    const std::filesystem::path dir = std::filesystem::read_symlink("/proc/self/exe", ec).parent_path();
+    for (const char* f : {"../share/fht_settings/fonts/Inter-Medium.ttf", "fht_settings_assets/fonts/Inter-Medium.ttf"}) {
+        std::ifstream in(dir / f, std::ios::binary);
+        if (in) return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    }
+    return {};
+}
+
+volatile std::sig_atomic_t g_stop = 0;  // SIGTERM (the driver), SIGINT
 
 std::filesystem::path driver_settings_path() {
     const char* home = std::getenv("HOME");
@@ -1203,7 +1653,7 @@ int main(int argc, char** argv) {
         else if (a == "--color" && i + 1 < argc && parse_color(argv[i + 1], ov_cli.color)) ov_cli.color_set = true, ++i;
         else if (a == "--edge-color" && i + 1 < argc && parse_color(argv[i + 1], ov_cli.edge)) ov_cli.edge_set = true, ++i;
         else {
-            std::printf("usage: fht_handview [--show hand|skeleton|both] [--look ghost|solid|capsules] [--color RRGGBB] "
+            std::printf("usage: fht_handview [--show hand|skeleton|both] [--look ghost|solid|capsules|passthrough] [--color RRGGBB] "
                         "[--edge-color RRGGBB] [--when auto|dashboard|always] [--width meters] [--border]\n"
                         "Without options it follows driver.txt (hand_model, hand_color, hand_edge_color, "
                         "hand_model_when, debug_skeleton).\n");
@@ -1211,8 +1661,9 @@ int main(int argc, char** argv) {
         }
     }
     if (!ov_cli.look.empty() && ov_cli.look != "ghost" && ov_cli.look != "solid" && ov_cli.look != "capsules" &&
+        ov_cli.look != "passthrough" &&
         hand_models::find(ov_cli.look.c_str()) <= 0) {
-        std::fprintf(stderr, "fht_handview: --look is ghost, solid, capsules, glove or glove_slim\n");
+        std::fprintf(stderr, "fht_handview: --look is ghost, solid, capsules, passthrough, glove or glove_slim\n");
         return 2;
     }
     Config cfg;
@@ -1301,6 +1752,15 @@ int main(int argc, char** argv) {
         return (models[name] = std::move(g)).get();
     };
 
+    // Passthrough: the tracker's pictures of the hands (common/hand_photo.h). Asked for only while they're drawn.
+    handphoto::Shared* photo_shared = nullptr;
+    bool photo_failed = false, photo_told[2] = {false, false};
+    hand_photo_view::PhotoHand photo[2];
+    constexpr int kPhotoTextures = 4;
+    PhotoTexture photo_tex[2][kPhotoTextures];
+    int photo_i[2] = {0, 0};
+    bool photo_new[2] = {false, false}, photo_drawn[2] = {false, false};
+
     UdpSocket rx;
     if (!rx.bind(debugview::kPort, err)) {
         std::fprintf(stderr, "UDP %u: %s\n", debugview::kPort, err.c_str());
@@ -1315,12 +1775,50 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
     };
     using Clock = std::chrono::steady_clock;
+    const auto began = Clock::now();
+    auto seconds = [&](Clock::time_point t) { return std::chrono::duration<double>(t - began).count(); };
     describe(st);
     UdpSocket state_tx;
     const bool state_tx_ok = state_tx.connect("127.0.0.1", debugview::kStatePort, err);
+    // The surface keyboard, when the tracker has one placed: a flat overlay on the desk, its picture drawn on the CPU
+    // and uploaded only when the lit key or Shift changes.
+    UdpSocket kb_rx;
+    if (!kb_rx.bind(keyboardview::kPort, err))
+        std::fprintf(stderr, "fht_handview: no surface keyboard view (UDP %u: %s)\n", keyboardview::kPort, err.c_str());
+    keyboardview::Packet kb{};
+    vr::VROverlayHandle_t kb_ov = vr::k_ulOverlayHandleInvalid;
+    keyboardview::KeyboardPainter kb_painter;
+    keyboardview::KeySound kb_sound;
+    KeyboardLook kb_look = resolve_keyboard(cfg);
+    kb_painter.set_look(kb_look.look);
+    keyboardview::KeyEffects kb_fx;
+    kb_fx.set(kb_look.effect);
+    RippleView kb_ripple;
+    std::vector<keyboardview::Tint> kb_drawn_tints;
+    bool kb_ripple_on = false;  // the overlay shows the picture with rings
+    Clock::time_point kb_ripple_at{};
+    kb_sound.set(kb_look.sound, kb_look.volume);
+    float kb_alpha = 1;  // fades in when placed, and back while no hand is near
+    bool kb_appearing = false;
+    Clock::time_point kb_near{}, kb_alpha_at{};
+    int kb_drawn_lit = -1, kb_last = 0;  // the key typed last, as keyboardview::Drawn::id
+    auto small_key = [](const keyboardview::Packet& p) {  // the touchpad's hand types on the small keyboard
+        return (p.touchpad & 130) == 130 ? keyboardview::kOnSmall : 0;
+    };
+    keyboardview::Packet kb_trail{};  // the last one with a swiped word's trail
+    Clock::time_point kb_trail_at{}, kb_drawn_at{};
+    bool kb_trail_new = false, kb_drawn_trail = false;
+    bool kb_drawn_shift = false, kb_drawn_caps = false, kb_shown = false, kb_warned = false;
+    uint8_t kb_drawn_pad = 0, kb_drawn_bar = 0;
+    char kb_drawn_words[keyboardview::kSuggestions][keyboardview::kWordBytes] = {};
+    CpuTexture kb_texs[5];  // one per size of picture (no touchpad, or where it is), made when first needed
+    keyboardview::Extent kb_ext{-1, -1, -1, -1};
+    std::chrono::steady_clock::time_point kb_got{}, kb_lit_until{};
     bool sent_dash = false, sent_game = false;
     Clock::time_point state_sent{};
     auto last_cfg_check = Clock::now();
+    FileWatch cfg_watch(driver_settings_path());
+    cfg.reload_if_changed();  // changed between reading it and watching it
 
     debugview::HandPacket last[2], drawn[2], cur[2];
     // Each hand is drawn where SteamVR predicts its device for this frame's display time (as games get it), carried
@@ -1347,6 +1845,7 @@ int main(int argc, char** argv) {
         alpha_set[s] = a;
     };
     int slot_i[2][kSizes] = {}, size_i[2] = {kSizes - 1, kSizes - 1};
+    float overlay_width[2] = {width, width};
     long packets = 0, frames = 0, draws = 0, live_frames = 0;
     double draw_ms = 0, size_sum = 0, gpu_ms = 0;
     long gpu_n = 0;
@@ -1357,17 +1856,24 @@ int main(int argc, char** argv) {
                                                                     vr::Prop_SecondsFromVsyncToPhotons_Float);
     if (hz <= 0) hz = 90;
     std::vector<Inst> inst;
+    auto leave = [&] {
+        vk.DeviceWaitIdle(vk.device);
+        handphoto::remove(photo_shared, handphoto::path());
+        vr::VR_Shutdown();
+        return 0;
+    };
+    std::signal(SIGTERM, [](int) { g_stop = 1; });
+    std::signal(SIGINT, [](int) { g_stop = 1; });
     auto size_width = [&](int z) { return width * kEyeSizes[z] / kEyeMax; };
 
     for (;;) {
+        if (g_stop) return leave();
         // Quit when SteamVR does.
         vr::VREvent_t ev;
         while (vr::VRSystem()->PollNextEvent(&ev, sizeof(ev)))
             if (ev.eventType == vr::VREvent_Quit) {
                 vr::VRSystem()->AcknowledgeQuit_Exiting();
-                vk.DeviceWaitIdle(vk.device);
-                vr::VR_Shutdown();
-                return 0;
+                return leave();
             }
         // Latest packet per hand.
         debugview::HandPacket hp;
@@ -1385,19 +1891,181 @@ int main(int argc, char** argv) {
             }
         }
 
-        // driver.txt changed: new settings, everything drawn again. Started by the driver, quit once there's nothing
+        // Surface keyboard: latest packet; a new key press lights its key for a quarter second.
+        {
+            keyboardview::Packet kp;
+            bool moved = false;
+            for (int n; (n = kb_rx.recv(&kp, sizeof(kp), 0)) > 0;) {
+                if (n != static_cast<int>(sizeof(kp)) || kp.magic != keyboardview::kMagic || kp.version != keyboardview::kVersion)
+                    continue;
+                if (kp.typed != kb.typed && kp.last_vk && kb_shown) {
+                    kb_lit_until = Clock::now() + std::chrono::milliseconds(250);
+                    kb_last = kp.last_vk + small_key(kp);
+                    if (!kp.trail_n) kb_fx.press(kb_last, seconds(Clock::now()), kp.touchpad);
+                    kb_sound.play(kp.last_vk == 32 || kp.last_vk == 13 || kp.last_vk == 8);
+                }
+                if (kp.hands || (kp.touchpad & 2)) kb_near = Clock::now();
+                if (kp.trail_n && kp.trail_n <= keyboardview::kTrail && kb_look.trail_ms > 0)
+                    kb_trail = kp, kb_trail_at = Clock::now(), kb_trail_new = true;
+                moved = moved || std::memcmp(kp.origin, kb.origin, sizeof(float) * 12) != 0 || !kb_shown;
+                kb = kp;
+                kb_got = Clock::now();
+            }
+            bool want = kb.placed && Clock::now() - kb_got < std::chrono::seconds(3);
+            if (want && kb_ov == vr::k_ulOverlayHandleInvalid) {
+                if (vr::VROverlay()->CreateOverlay("fht.handview.keyboard", "FHT surface keyboard", &kb_ov) ==
+                    vr::VROverlayError_None) {
+                    vr::VROverlay()->SetOverlaySortOrder(kb_ov, 90);  // under the hands
+                    if (!kb_painter.load_font(keyboard_font()))
+                        std::fprintf(stderr, "fht_handview: keyboard font not found (Inter, with the settings page): no letters\n");
+                } else {
+                    kb_ov = vr::k_ulOverlayHandleInvalid;
+                    want = false;
+                }
+            }
+            // Its picture's size follows the touchpad's place.
+            CpuTexture& kb_tex = kb_texs[kb.touchpad & 1 ? 1 + static_cast<int>(keyboardview::place_of(kb.touchpad)) : 0];
+            if (want) {
+                const keyboardview::Extent e = keyboardview::extent_of(kb.touchpad);
+                if (!kb_tex.cmd && !make_cpu_texture(vk, kb_tex, static_cast<uint32_t>(e.w()), static_cast<uint32_t>(e.h()), err)) {
+                    if (!kb_warned) std::fprintf(stderr, "fht_handview: no keyboard picture (%s)\n", err.c_str());
+                    kb_warned = true;
+                    want = false;
+                } else if (e != kb_ext) {
+                    kb_ext = e;
+                    vr::VROverlay()->SetOverlayWidthInMeters(kb_ov, e.width_m());
+                    moved = true;
+                }
+            }
+            if (want) {
+                const int lit = Clock::now() < kb_lit_until ? kb_last : kb.held_vk ? kb.held_vk + small_key(kb) : 0;
+                // Fades in over 0.4 s when it's placed, back a few seconds after the hands leave, and is there again at
+                // once when they return.
+                {
+                    const auto t = Clock::now();
+                    const float dt = std::min(0.1f, std::chrono::duration<float>(t - kb_alpha_at).count());
+                    kb_alpha_at = t;
+                    const float to = !kb_shown || t - kb_near < std::chrono::seconds(4) ? 1.0f : kb_look.idle_opacity;
+                    if (!kb_shown) kb_near = t, kb_alpha = -1, kb_appearing = true;  // set it below
+                    const float a = kb_alpha < 0 ? 0.0f
+                                    : to > kb_alpha ? std::min(to, kb_alpha + dt * (kb_appearing ? 2.5f : 6.0f))
+                                                    : std::max(to, kb_alpha - dt * 0.8f);
+                    if (a >= to) kb_appearing = false;
+                    if (a != kb_alpha) vr::VROverlay()->SetOverlayAlpha(kb_ov, kb_alpha = a);
+                }
+                // A swiped word's trail: drawn as it grows, then 30 times a second while it fades out behind the finger.
+                std::vector<keyboardview::KeyboardPainter::TrailPoint> trail;
+                if (kb_trail.trail_n) {
+                    const float since = std::chrono::duration<float, std::milli>(Clock::now() - kb_trail_at).count();
+                    for (int i = 0; i < kb_trail.trail_n; ++i) {
+                        const auto& q = kb_trail.trail[i];
+                        const float left = 1 - (q.age_ms + since) / kb_look.trail_ms;
+                        trail.push_back({q.x * 0.1f, q.y * 0.1f, std::max(0.0f, left)});
+                        if (left <= 0) break;
+                    }
+                    if (trail[0].left <= 0) trail.clear(), kb_trail.trail_n = 0;
+                }
+                const bool trail_due = trail.empty() ? kb_drawn_trail : kb_trail_new || Clock::now() - kb_drawn_at > std::chrono::milliseconds(33);
+                // What key presses left on it (keyboard_effect), and nothing of that while a finger swipes: that has its trail.
+                const double fx_now = seconds(Clock::now());
+                kb_fx.update(lit, kb.trail_n > 0, fx_now, kb.touchpad);
+                const std::vector<keyboardview::Tint> tints = kb_fx.tints(fx_now);
+                const std::vector<keyboardview::KeyEffects::Ring> rings = kb_ripple.failed ? std::vector<keyboardview::KeyEffects::Ring>{} : kb_fx.rings(fx_now);
+                const bool tints_due = tints != kb_drawn_tints && (tints.empty() || Clock::now() - kb_drawn_at > std::chrono::milliseconds(33));
+                auto show_picture = [&](const Image& im) {
+                    vr::VRVulkanTextureData_t vt{};
+                    vt.m_nImage = reinterpret_cast<uint64_t>(im.image);
+                    vt.m_pDevice = reinterpret_cast<VkDevice_T*>(vk.device);
+                    vt.m_pPhysicalDevice = reinterpret_cast<VkPhysicalDevice_T*>(vk.phys);
+                    vt.m_pInstance = reinterpret_cast<VkInstance_T*>(vk.instance);
+                    vt.m_pQueue = reinterpret_cast<VkQueue_T*>(vk.queue);
+                    vt.m_nQueueFamilyIndex = vk.family;
+                    vt.m_nWidth = kb_tex.w;
+                    vt.m_nHeight = kb_tex.h;
+                    vt.m_nFormat = VK_FORMAT_R8G8B8A8_UNORM;
+                    vt.m_nSampleCount = 1;
+                    vr::Texture_t tex{&vt, vr::TextureType_Vulkan, vr::ColorSpace_Gamma};
+                    vr::EVROverlayError oe = vr::VROverlay()->SetOverlayTexture(kb_ov, &tex);
+                    if (oe != vr::VROverlayError_None && !kb_warned) {
+                        std::fprintf(stderr, "fht_handview: keyboard picture not updated (overlay error %d)\n", int(oe));
+                        kb_warned = true;
+                    }
+                };
+                bool redrawn = false;
+                if (trail_due || tints_due || lit != kb_drawn_lit || (kb.shift != 0) != kb_drawn_shift || (kb.caps != 0) != kb_drawn_caps || kb.touchpad != kb_drawn_pad || kb.bar != kb_drawn_bar ||
+                    std::memcmp(kb.words, kb_drawn_words, sizeof(kb.words)) != 0) {
+                    std::vector<std::string> words;
+                    for (const auto& w : kb.words)
+                        if (w[0]) words.emplace_back(w, strnlen(w, sizeof(w)));
+                    const std::vector<uint8_t>& picture = kb_painter.draw(lit, kb.shift != 0, kb.touchpad, kb.caps != 0, trail, kb.bar != 0, words, tints);
+                    fill_cpu_texture(vk, kb_tex, picture, kb_painter.changed());
+                    redrawn = true;
+                    kb_drawn_tints = tints;
+                    kb_trail_new = false;
+                    kb_drawn_trail = !trail.empty();
+                    kb_drawn_at = Clock::now();
+                    kb_drawn_lit = lit;
+                    kb_drawn_shift = kb.shift != 0;
+                    kb_drawn_caps = kb.caps != 0;
+                    kb_drawn_pad = kb.touchpad;
+                    kb_drawn_bar = kb.bar;
+                    std::memcpy(kb_drawn_words, kb.words, sizeof(kb.words));
+                }
+                // Rings go on a copy of it, on the GPU: the keys aren't drawn again for them.
+                if (!rings.empty() && (redrawn || !kb_ripple_on || Clock::now() - kb_ripple_at > std::chrono::milliseconds(21))) {
+                    const Image* im = draw_ripple(vk, rd, kb_ripple, kb_tex, rings, kb_ext, kb_look.look.theme, err);
+                    if (im) {
+                        show_picture(*im);
+                        kb_ripple_on = true;
+                        kb_ripple_at = Clock::now();
+                    } else if (kb_ripple.failed) {
+                        std::fprintf(stderr, "fht_handview: keyboard_effect = ripple: %s (no rings)\n", err.c_str());
+                    }
+                } else if (redrawn || (rings.empty() && kb_ripple_on)) {
+                    show_picture(kb_tex.im);
+                    kb_ripple_on = false;
+                }
+                if (moved) {
+                    // Lying on the desk: the picture's x along the keyboard's x, its top away from you, facing up.
+                    Vec3 o{kb.origin[0], kb.origin[1], kb.origin[2]}, X{kb.x[0], kb.x[1], kb.x[2]},
+                        Yk{kb.y[0], kb.y[1], kb.y[2]};
+                    Vec3 Y = Yk * -1.0f, Z = cross(X, Y);
+                    Vec3 c = o + X * (kb_ext.cx() * 0.001f) + Yk * (kb_ext.cy() * 0.001f);
+                    vr::HmdMatrix34_t m{};
+                    const Vec3 ax[3] = {X, Y, Z};
+                    for (int col = 0; col < 3; ++col) {
+                        m.m[0][col] = ax[col].x;
+                        m.m[1][col] = ax[col].y;
+                        m.m[2][col] = ax[col].z;
+                    }
+                    m.m[0][3] = c.x;
+                    m.m[1][3] = c.y;
+                    m.m[2][3] = c.z;
+                    vr::VROverlay()->SetOverlayTransformAbsolute(kb_ov, vr::TrackingUniverseRawAndUncalibrated, &m);
+                }
+                if (!kb_shown) vr::VROverlay()->ShowOverlay(kb_ov);
+                kb_shown = true;
+            } else if (kb_shown) {
+                vr::VROverlay()->HideOverlay(kb_ov);
+                kb_shown = false;
+            }
+            // Open sound keeps the Frame's audio awake: only from when hands come near the keys until a while after.
+            kb_sound.run(kb_shown && Clock::now() - kb_near < std::chrono::seconds(10));
+        }
+        // driver.txt changed (Linux says so at once): new settings, everything drawn again. Started by the driver, quit once there's nothing
         // to show (the driver starts it again when there is).
-        if (Clock::now() - last_cfg_check > std::chrono::seconds(1)) {
+        if (cfg_watch.changed() || (!cfg_watch.ok() && Clock::now() - last_cfg_check > std::chrono::seconds(1))) {
             last_cfg_check = Clock::now();
             if (cfg.reload_if_changed()) {
                 st = resolve(cfg, ov_cli);
+                kb_look = resolve_keyboard(cfg);
+                kb_painter.set_look(kb_look.look);
+                kb_fx.set(kb_look.effect);
+                kb_sound.set(kb_look.sound, kb_look.volume);
+                kb_drawn_lit = -1;  // draw it again
                 have_drawn[0] = have_drawn[1] = false;
                 describe(st);
-                if (from_driver && !st.hand && !st.skeleton) {
-                    vk.DeviceWaitIdle(vk.device);
-                    vr::VR_Shutdown();
-                    return 0;
-                }
+                if (from_driver && !st.hand && !st.skeleton) return leave();
             }
         }
         const bool want_hand = st.hand, want_skel = st.skeleton;
@@ -1416,6 +2084,24 @@ int main(int argc, char** argv) {
         if (st.when == "dashboard") allowed = dash_open;
         else if (st.when != "always") allowed = dash_open || !game;
         allowed = allowed && (want_hand || want_skel);
+
+        const bool passthrough = allowed && want_hand && st.look == "passthrough" && !photo_failed;
+        if (passthrough && !photo_shared) {
+            photo_shared = handphoto::map(handphoto::path(), true);
+            bool ok = photo_shared != nullptr;
+            if (!ok) err = "couldn't make " + handphoto::path();
+            for (auto& hand : photo_tex)
+                for (auto& t : hand) ok = ok && make_photo_texture(vk, rd, t, err);
+            if (!ok) {
+                std::fprintf(stderr, "fht_handview: passthrough hands: %s (drawing the ghost hand instead)\n", err.c_str());
+                photo_failed = true;
+            }
+        }
+        if (passthrough && photo_shared) {
+            photo_shared->around_mm.store(static_cast<uint32_t>(std::lround(st.photo_area_m * 1000)),
+                                          std::memory_order_relaxed);
+            photo_shared->wanted_ns.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+        }
 
         const auto draw_at = Clock::now();
         const float dt_ms = std::min(100.0f, std::chrono::duration<float, std::milli>(draw_at - prev_frame).count());
@@ -1514,6 +2200,28 @@ int main(int argc, char** argv) {
                 cur[s] = last[s];
                 packet_device(cur[s], now_dev);
             }
+            // Passthrough: the newest picture. Without one (the tracker is older, or no camera sees the hand) nothing.
+            bool as_photo = false;
+            if (passthrough && photo_shared && !photo_failed) {
+                const int next = (photo_i[s] + 1) % kPhotoTextures;
+                PhotoTexture& t = photo_tex[s][next];
+                if ((t.user == VK_NULL_HANDLE || vk.WaitForFences(vk.device, 1, &t.user, VK_TRUE, 0) == VK_SUCCESS) &&
+                    photo[s].update(*photo_shared, s, st.photo_brightness)) {
+                    photo[s].copy(static_cast<uint8_t*>(t.mapped));
+                    t.fresh = true;
+                    photo_i[s] = next;
+                    photo_new[s] = true;
+                }
+                const int64_t age = std::chrono::steady_clock::now().time_since_epoch().count() - photo[s].capture_ns();
+                as_photo = photo[s].capture_ns() != 0 && (age < 300'000'000 || last[s].held != 0);
+                if (as_photo != photo_told[s]) {
+                    std::printf("fht_handview: %s hand: %s\n", s ? "right" : "left",
+                                as_photo ? "passthrough" : "no camera picture of it");
+                    std::fflush(stdout);
+                    photo_told[s] = as_photo;
+                }
+            }
+            if (as_photo != photo_drawn[s] || (as_photo && photo_new[s])) have_drawn[s] = false;
             // Nothing changed enough to see (the hand's shape under 0.7 mm, the eyes under 3 mm relative to the hand,
             // which shifts what's drawn by well under a pixel): keep the last picture, moved with the hand, so it
             // still moves every frame.
@@ -1545,7 +2253,17 @@ int main(int argc, char** argv) {
             Vec3 up{0, 1, 0};
             q.y = normalize(up - q.z * dot(up, q.z), {0, 1, 0});
             q.x = cross(q.y, q.z);
-            if (model) fit_quad(cur[s], eyes, q, model->margin, model->cuff);
+            Vec3 J[26];
+            for (int j = 0; j < 26; ++j) J[j] = v3(cur[s].joints[j]);
+            if (as_photo) {
+                // The hand and the area around it; as a circle, around the hand's middle.
+                const float round = hand_photo_view::roundness(st.photo_area_m), r = hand_photo_view::circle_radius(J) + st.photo_area_m;
+                Quad all = q;
+                all.c = hand_photo_view::middle(J);
+                fit_quad(cur[s], eyes, q, 0.018f + st.photo_area_m, 0.045f);
+                q.c = q.c + (all.c - q.c) * round;
+                q.width += (2 * r / 0.95f - q.width) * round;
+            } else if (model) fit_quad(cur[s], eyes, q, model->margin, model->cuff);
             else fit_quad(cur[s], eyes, q);
             // The smallest size that fits; only step down once it fits with room, so it doesn't flicker between two.
             int z = size_i[s];
@@ -1554,14 +2272,16 @@ int main(int argc, char** argv) {
             } else {
                 while (z > 0 && q.width < 0.9f * size_width(z - 1)) --z;
             }
-            q.width = size_width(z);
+            // A hand with a lot around it may need more than the largest: that picture's pixels then get a bit bigger.
+            q.width = as_photo && q.width > size_width(z) ? std::ceil(q.width / 0.02f) * 0.02f : size_width(z);
 
             Slot& sl = slots[s][z][slot_i[s][z]];
             // Keep the previous picture if the GPU still owns this slot. Never overwrite pending commands or buffers.
             if (vk.WaitForFences(vk.device, 1, &sl.fence, VK_TRUE, 0) != VK_SUCCESS) continue;
             slot_i[s][z] = (slot_i[s][z] + 1) % kSlots;
-            if (z != size_i[s]) {
-                size_i[s] = z;
+            size_i[s] = z;
+            if (q.width != overlay_width[s]) {
+                overlay_width[s] = q.width;
                 vr::VROverlay()->SetOverlayWidthInMeters(ov[s], q.width);
             }
             size_sum += q.width;
@@ -1576,9 +2296,21 @@ int main(int argc, char** argv) {
             }
             auto t0 = Clock::now();
             Draw d;
-            if (model) {
-                Vec3 J[26];
-                for (int j = 0; j < 26; ++j) J[j] = v3(cur[s].joints[j]);
+            if (passthrough) {  // the picture, or nothing without one
+                photo_drawn[s] = as_photo;
+                if (as_photo) {
+                    d.photo = &photo_tex[s][photo_i[s]];
+                    std::memcpy(d.color, st.color, sizeof(st.color));
+                    d.look[0] = st.photo_area_m;
+                    d.look[1] = std::clamp(st.photo_area_m * 0.5f, 0.006f, 0.04f);
+                    Vec3 theirs[26];
+                    for (int j = 0; j < 26; ++j) theirs[j] = v3(cur[1 - s].joints[j]);
+                    const Vec3 other = hand_photo_view::middle(theirs);
+                    photo[s].place(J, mid, q.c, q.x, q.y, q.width, st.photo_area_m, photo_drawn[1 - s] && shown[1 - s] ? &other : nullptr);
+                    std::memcpy(sl.photo_p, &photo[s].gpu(), sizeof(hand_photo_view::Gpu));
+                    photo_new[s] = false;
+                }
+            } else if (model) {
                 // Valve's rig follows SteamVR's skeleton as games draw it (no stretching); other models are fitted to
                 // the tracked joints.
                 if (model->mesh[s].rig && st.fit != "joints") {
@@ -1597,13 +2329,18 @@ int main(int argc, char** argv) {
                 // Ghost: faint body, bright outline (hand_ghost_body, hand_ghost_edge). Solid: shaded.
                 d.look[0] = st.ghost_body;
                 d.look[1] = st.ghost_edge;
-                d.look[2] = look == "ghost" ? 0.0f : 1.0f;  // solid and textured: lit, texture x color
+                const bool instead = look == "passthrough";  // it can't be set up here: the ghost
+                d.look[2] = look == "ghost" || instead ? 0.0f : 1.0f;  // solid and textured: lit, texture x color
+                if (instead) {
+                    const float ghost[3] = {0.55f, 0.78f, 1.0f};
+                    std::memcpy(d.color, ghost, sizeof(ghost));
+                }
                 // The outline: white part of the way by default, a chosen color nearly all the way.
                 std::memcpy(d.edge, st.edge, sizeof(st.edge));
                 d.edge[3] = st.edge_set ? 0.9f : 0.6f;
             }
             inst.clear();
-            if (want_hand && !model) hand_model(inst, cur[s], st.color);
+            if (want_hand && !model && !passthrough) hand_model(inst, cur[s], st.color);
             d.under = static_cast<uint32_t>(inst.size());
             if (want_skel) skeleton_markers(inst, cur[s]);
             if (border) {

@@ -31,8 +31,13 @@
 #include "RmlUi_Include_GL3.h"  // glad: declarations only (gl_loader.h, in the renderer, holds the code)
 #include "RmlUi_Renderer_GL3.h"
 #include "settings_ui.h"
+#define STB_TRUETYPE_IMPLEMENTATION
+#include "../keyboard_image.h"
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_PNG
+#include "stb_image.h"
 
 namespace {
 
@@ -155,10 +160,67 @@ int systemctl(const std::vector<std::string>& args) {
 constexpr float kScale = 2.0f;  // texture pixels per dp (as Pyrowave's overlay)
 constexpr int kWidthDp = 960;
 
+// The page's small pictures of the desk keyboard: "?keyboard/THEME/ACCENT/RADIUS" (settings_ui.cpp), drawn by the code that draws
+// the real one, without letters and at half its size. Premultiplied; empty if it isn't one.
+std::vector<Rml::byte> keyboard_picture(const std::string& source, Rml::Vector2i& size) {
+    using namespace fht::keyboardview;
+    char id[32] = {}, accent[32] = {};
+    float radius = 0.2f;
+    if (std::sscanf(source.c_str(), "?keyboard/%31[^/]/%31[^/]/%f", id, accent, &radius) != 3) return {};
+    static KeyboardPainter painter;
+    Look look;
+    look.theme = find_theme(id);
+    char* end = nullptr;
+    if (const unsigned long c = std::strtoul(accent, &end, 16); *end == 0 && std::strlen(accent) == 6)
+        look.theme = with_accent(look.theme, {static_cast<uint8_t>(c >> 16), static_cast<uint8_t>(c >> 8), static_cast<uint8_t>(c)});
+    look.radius = radius;
+    look.opacity = 0.95f;
+    look.labels = false;
+    painter.set_look(look);
+    const std::vector<uint8_t>& px = painter.draw('G', false, 0);
+    // The keys: without the row for words above them.
+    const Extent e = painter.extent();
+    const int w = e.w(), top = static_cast<int>((-50 - e.y0) * kPxPerMm);
+    size = {w / 2, (e.h() - top) / 2};
+    std::vector<Rml::byte> out(static_cast<size_t>(size.x) * size.y * 4);
+    for (int y = 0; y < size.y; ++y)
+        for (int x = 0; x < size.x; ++x) {
+            int sum[4] = {};
+            for (int k = 0; k < 4; ++k) {
+                const uint8_t* p = &px[(static_cast<size_t>(top + y * 2 + k / 2) * w + x * 2 + k % 2) * 4];
+                for (int c = 0; c < 3; ++c) sum[c] += p[c] * p[3];
+                sum[3] += p[3];
+            }
+            Rml::byte* o = &out[(static_cast<size_t>(y) * size.x + x) * 4];
+            for (int c = 0; c < 3; ++c) o[c] = static_cast<Rml::byte>(sum[c] / (4 * 255));
+            o[3] = static_cast<Rml::byte>(sum[3] / 4);
+        }
+    return out;
+}
+
+// RmlUi's own renderer reads only TGA pictures: the guide's are PNG, the keyboard's are drawn here.
+class Renderer : public RenderInterface_GL3 {
+    Rml::TextureHandle LoadTexture(Rml::Vector2i& size, const Rml::String& source) override {
+        if (const std::vector<Rml::byte> keys = keyboard_picture(source, size); !keys.empty()) return GenerateTexture({keys.data(), keys.size()}, size);
+        int n = 0;
+        stbi_uc* px = stbi_load(source.c_str(), &size.x, &size.y, &n, 4);
+        if (!px) {
+            logf("no picture %s", source.c_str());
+            return 0;
+        }
+        const size_t bytes = static_cast<size_t>(size.x) * size.y * 4;
+        for (size_t i = 0; i < bytes; i += 4)  // premultiplied
+            for (int c = 0; c < 3; ++c) px[i + c] = static_cast<stbi_uc>(px[i + c] * px[i + 3] / 255);
+        const Rml::TextureHandle t = GenerateTexture({px, bytes}, size);
+        stbi_image_free(px);
+        return t;
+    }
+};
+
 // RmlUi + the page in a context of the page's width and its tallest tab's height.
 struct Ui {
     System sys;
-    RenderInterface_GL3 ren;
+    Renderer ren;
     Rml::Context* ctx = nullptr;
     std::unique_ptr<Page> page;
     Target target;
@@ -199,7 +261,7 @@ struct Ui {
 
 // Hands have no scroll wheel, so the page scrolls by pressing on it and pulling, like a phone. A press is handed to
 // the page only once it's clear it isn't a drag: on letting go (as a click where it was pressed, so the laser's wobble
-// while pinching doesn't matter), or straight away on the scrollbar or when there's nothing to scroll. A flick keeps
+// while pinching doesn't matter), or straight away on a slider or the scrollbar, or when there's nothing to scroll. A flick keeps
 // the page moving for a moment.
 class DragScroll {
 public:
@@ -217,7 +279,7 @@ public:
         coast_ = 0;
         c->ProcessMouseMove(x, y, 0);
         Rml::ElementDocument* d = c->GetDocument(0);
-        if (!d || max_top(d) <= 0 || on_scrollbar(c->GetHoverElement())) {
+        if (!d || max_top(d) <= 0 || is_pulled(c->GetHoverElement())) {
             c->ProcessMouseButtonDown(0, 0);
             state_ = State::Passed;
             return;
@@ -278,9 +340,9 @@ private:
     static constexpr float kFlickPxS = 300;    // slower than this when let go: no coasting
     static constexpr float kMaxPxS = 6000;
     static float max_top(Rml::ElementDocument* d) { return std::max(0.0f, d->GetScrollHeight() - d->GetClientHeight()); }
-    static bool on_scrollbar(Rml::Element* e) {
+    static bool is_pulled(Rml::Element* e) {  // a slider or the scrollbar
         for (; e; e = e->GetParentNode())
-            if (e->GetTagName().rfind("scrollbar", 0) == 0) return true;
+            if (e->GetTagName().rfind("scrollbar", 0) == 0 || (e->GetTagName() == "input" && e->IsClassSet("range"))) return true;
         return false;
     }
     static bool set_top(Rml::Context* c, float top) {  // false: already at that end

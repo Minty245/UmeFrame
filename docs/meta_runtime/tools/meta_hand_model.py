@@ -8,7 +8,8 @@ defaultProfile.msgpack (`handModel` + `skinnedModel` + `specialVertices`) is the
 pose model: 22 joints (axis, rest position in mm, limits), a 788-vertex skinned mesh with 17 bones, and named special
 vertices (finger tips, palm center). It writes the same layout the umetrack backend loads (src/backends/umetrack/
 ume_geometry.cpp): joints in meters, the tracker's 21 landmarks (5 finger tips, 15 joint centers, palm center) with
-their bone weights, and the 7 rigid wrist points the pose model's wrist output is fitted to.
+their bone weights, the 7 rigid wrist points the pose model's wrist output is fitted to, and the 15 mesh points Meta's
+surface keyboard reads (tip, pad and edge vertex of each digit).
 
 Checked: Meta's generic hand is numerically the same as UmeTrack's published generic hand (joints to 1e-5 mm, axes,
 limits, mesh and skin weights), so this file is a drop-in for the UmeTrack one, built from the firmware instead.
@@ -33,6 +34,11 @@ LANDMARK_JOINTS = [20, 2, 3, 4, 6, 7, 8, 10, 11, 12, 14, 15, 16, 18, 19]
 # Frame (bone) each joint rotates: 255 = none (the joint's rotation is folded into the next one's frame).
 JOINT_FRAME = [255, 2, 3, 4, 255, 5, 6, 7, 255, 8, 9, 10, 255, 11, 12, 13, 255, 14, 15, 16, 255, 0]
 PALM_FRAME = 1
+# Meta's surface keyboard (featurizer v4) reads three mesh points per digit: the tip, pad and edge vertices. Meta's
+# tracker takes them from the profile's specialVertices and falls back to these lists when the profile has none
+# (its defaults; this profile has no fingerEdgeIndices).
+KEYBOARD_DEFAULTS = {'fingerTipIndices': [662, 601, 517, 430, 695], 'fingerPadIndices': [646, 592, 508, 422, 686],
+                     'fingerEdgeIndices': [649, 587, 503, 417, 676]}
 OVR19 = ['WristRoot', 'ForearmStub', 'Thumb0', 'Thumb1', 'Thumb2', 'Thumb3', 'Index1', 'Index2', 'Index3',
          'Middle1', 'Middle2', 'Middle3', 'Ring1', 'Ring2', 'Ring3', 'Pinky0', 'Pinky1', 'Pinky2', 'Pinky3']
 
@@ -75,6 +81,13 @@ def hand_model(profile):
         lm_pos.append(rest[j]); lm_idx.append([f] * 3); lm_w.append([1.0, 0.0, 0.0])
     v = sv['palmCenterIndex']
     lm_pos.append(verts[v]); i, w = vertex_weights(v); lm_idx.append(i); lm_w.append(w)
+    # Surface keyboard points, per digit (thumb..little): tip, pad, edge.
+    lists = {k: sv.get(k, d) for k, d in KEYBOARD_DEFAULTS.items()}
+    kb = []
+    for d in range(5):
+        for k in ('fingerTipIndices', 'fingerPadIndices', 'fingerEdgeIndices'):
+            v = lists[k][d]; i, w = vertex_weights(v)
+            kb.append({'vertex': int(v), 'rest_position': (verts[v] * MM).tolist(), 'bone_indices': i, 'bone_weights': w})
     return {
         'source': "Meta Quest firmware runtime/common/defaultProfile.msgpack (generic hand; Meta's data, keep private)",
         'units': 'metres; left hand; joint angles in radians',
@@ -86,6 +99,7 @@ def hand_model(profile):
         'landmark_rest_bone_weights': lm_w,
         'joint_limits': [[float(j['lowerLimit']), float(j['upperLimit'])] for j in J],
         'wrist_rigid_points': rigid_wrist_points().tolist(),
+        'surface_keyboard_points': kb,
     }
 
 

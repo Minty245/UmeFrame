@@ -57,6 +57,7 @@ public:
         Feed feed;
     };
     std::vector<std::vector<Found>> find_multi(const std::vector<View>& views, float min_score);
+    float brighten = 0;  // brighten_dark (0-1; 0 = off)
     double last_ms = 0;
     // The comparison with the whole model since the last call ("" if none ran), and reset.
     std::string check();

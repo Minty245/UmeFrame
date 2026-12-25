@@ -34,6 +34,7 @@ training_info.json
 *.onnx
 !third_party/mediapipe/*.onnx
 !third_party/mediapipe/*.ncnn.bin
+!third_party/swipe_typing/swipe-model.bin
 *.pt
 *.pth
 *.torch.bin

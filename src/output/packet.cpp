@@ -31,6 +31,17 @@ void fill(wire::Hand& w, const HandFrame& f, uint8_t side) {
 
 }  // namespace
 
+void quiet_hand(wire::Hand& hand) {
+    hand.buttons = 0;
+    hand.gestures = 0;
+    std::memset(hand.pinch, 0, sizeof(hand.pinch));  // packed: no references into it
+    hand.grip = 0;
+    hand.aim.py -= 100;         // starts far below the floor: SteamVR has no laser to draw where you'd see it
+    hand.aim.qw = 0.70710678f;  // -Z turned to -Y
+    hand.aim.qx = -0.70710678f;
+    hand.aim.qy = hand.aim.qz = 0;
+}
+
 wire::Packet make_packet(const HandFrame& left, const HandFrame& right, uint32_t sequence, int64_t timestamp_ns) {
     wire::Packet p;
     std::memset(&p, 0, sizeof(p));

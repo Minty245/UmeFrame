@@ -104,6 +104,28 @@ Joint numbers in that message (OpenXR's hand joints):
 The fit can be adjusted in the Frame's `driver.txt`: `hand_model_palm_mm` (how far the knuckles sit up the fingers),
 `hand_model_finger_width` and `hand_color`.
 
+## Your real hands (passthrough)
+
+**Hand model → Real hands** (`hand_model = passthrough` in the Frame's `driver.txt`) shows your own hands, in black and
+white, instead of a model. To see them in games too, set **Visibility** to **Always**.
+
+How it works: the tracker cuts each hand and what's around it out of the tracking cameras' pictures, about 30 times a
+second, and `fht_handview` shows that picture where your hand is, with no hand model. The picture moves with your hand at the
+display's rate; further from the hand it stays where it was in the room. Nothing in SteamVR is changed, so it shows wherever
+the hand models do.
+
+- **Area around your hands** (`hand_passthrough_area_mm`, 0 to 250) is a slider in the settings. Small areas follow your
+  hand's shape. From about 25 mm the area turns into a circle; from 80 mm it is one, about 65 cm across at the most.
+- Everything is drawn at your hand's distance, so things further back sit a little off. A big circle also covers what's behind
+  it, such as the surface keyboard. With two big circles over each other, each shows its own hand's side.
+- With no recent picture of a hand (300 ms), nothing is drawn for it.
+- `hand_passthrough_brightness` in `driver.txt` adjusts how bright they are; `hand_color` tints them.
+- The pictures stay in the Frame's memory, readable only by your user, and are wiped when it's off. They're never saved
+  or sent.
+
+Code: `src/output/hand_photo_writer.cpp` (tracker), `src/common/hand_photo.h` (handing over), `tools/hand_photo_view.h` and
+`tools/shaders/photo.*` (drawing).
+
 ## Sharing
 
 These files are yours: they stay on your Frame and are never part of this project. Check a model's licence before

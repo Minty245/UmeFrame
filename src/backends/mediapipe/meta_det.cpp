@@ -1,4 +1,5 @@
 #include "backends/mediapipe/meta_det.h"
+#include "backends/brighten.h"
 #include "backends/mediapipe/detector_input.h"
 
 #include <algorithm>
@@ -112,6 +113,7 @@ std::vector<std::vector<MetaDetector::Found>> MetaDetector::find_multi(const std
         float* dst = in_.data.data() + static_cast<size_t>(slot) * kH * kW;
         orientations[slot] = DetectorOrientation::from_name(f.orient);
         sample_detector(img.data, img.width, img.height, img.stride, orientations[slot], dst);
+        if (brighten > 0) fht::brighten(dst, static_cast<size_t>(kH) * kW, brighten);
     }
     if (std::none_of(std::begin(used), std::end(used), [](bool slot) { return slot; })) return out;
     std::vector<Tensor*> outs = {&xy_, &size_, &score_};

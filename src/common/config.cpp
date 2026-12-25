@@ -24,8 +24,8 @@ std::string lower(std::string s) {
 }  // namespace
 
 void Config::parse(const std::string& text) {
-    values_.clear();
-    warnings_.clear();
+    std::map<std::string, std::string> values;
+    std::vector<std::string> warnings;
     std::istringstream in(text);
     std::string line;
     int n = 0;
@@ -42,17 +42,20 @@ void Config::parse(const std::string& text) {
         if (line.empty()) continue;
         size_t eq = line.find('=');
         if (eq == std::string::npos) {
-            warnings_.push_back("line " + std::to_string(n) + ": no '=' in \"" + line + "\"");
+            warnings.push_back("line " + std::to_string(n) + ": no '=' in \"" + line + "\"");
             continue;
         }
         std::string key = trim(line.substr(0, eq));
         std::string value = trim(line.substr(eq + 1));
         if (key.empty()) {
-            warnings_.push_back("line " + std::to_string(n) + ": empty key");
+            warnings.push_back("line " + std::to_string(n) + ": empty key");
             continue;
         }
-        values_[key] = value;  // later lines win
+        values[key] = value;  // later lines win
     }
+    std::lock_guard<std::mutex> l(m_);
+    d_.values = std::move(values);
+    d_.warnings = std::move(warnings);
 }
 
 bool Config::load(const std::filesystem::path& path) {
@@ -61,62 +64,114 @@ bool Config::load(const std::filesystem::path& path) {
     std::stringstream ss;
     ss << f.rdbuf();
     parse(ss.str());
-    path_ = path;
     std::error_code ec;
-    mtime_ = std::filesystem::last_write_time(path, ec);
+    const auto t = std::filesystem::last_write_time(path, ec);
+    std::lock_guard<std::mutex> l(m_);
+    d_.path = path;
+    d_.mtime = t;
     return true;
 }
 
 bool Config::reload_if_changed() {
-    if (path_.empty()) return false;
+    std::filesystem::path path;
+    std::filesystem::file_time_type was;
+    {
+        std::lock_guard<std::mutex> l(m_);
+        path = d_.path;
+        was = d_.mtime;
+    }
+    if (path.empty()) return false;
     std::error_code ec;
-    auto t = std::filesystem::last_write_time(path_, ec);
-    if (ec || t == mtime_) return false;
-    return load(path_);
+    auto t = std::filesystem::last_write_time(path, ec);
+    if (ec || t == was) return false;
+    return load(path);
 }
 
-const std::string* Config::find(const std::string& key) const {
-    requested_.insert(key);
-    auto it = values_.find(key);
-    return it == values_.end() ? nullptr : &it->second;
+Config::Data Config::snapshot() const {
+    std::lock_guard<std::mutex> l(m_);
+    return d_;
+}
+
+Config::Config(const Config& other) : d_(other.snapshot()) {}
+
+Config& Config::operator=(const Config& other) {
+    if (this == &other) return *this;
+    Data copy = other.snapshot();  // never both locks at once
+    std::lock_guard<std::mutex> l(m_);
+    d_ = std::move(copy);
+    return *this;
+}
+
+bool Config::has(const std::string& key) const {
+    std::lock_guard<std::mutex> l(m_);
+    return d_.values.count(key) != 0;
+}
+
+void Config::set(const std::string& key, const std::string& value) {
+    std::lock_guard<std::mutex> l(m_);
+    d_.values[key] = value;
+}
+
+std::vector<std::string> Config::warnings() const {
+    std::lock_guard<std::mutex> l(m_);
+    return d_.warnings;
+}
+
+void Config::note_requested(const Config& other) const {
+    const auto keys = other.snapshot().requested;
+    std::lock_guard<std::mutex> l(m_);
+    d_.requested.insert(keys.begin(), keys.end());
+}
+
+std::optional<std::string> Config::find(const std::string& key) const {
+    std::lock_guard<std::mutex> l(m_);
+    d_.requested.insert(key);
+    auto it = d_.values.find(key);
+    if (it == d_.values.end()) return std::nullopt;
+    return it->second;
+}
+
+void Config::warn(std::string text) const {
+    std::lock_guard<std::mutex> l(m_);
+    d_.warnings.push_back(std::move(text));
 }
 
 double Config::get_double(const std::string& key, double def) const {
-    const std::string* v = find(key);
+    const auto v = find(key);
     if (!v) return def;
     char* end = nullptr;
     double d = std::strtod(v->c_str(), &end);
     if (end == v->c_str() || *end != '\0') {
-        warnings_.push_back(key + ": \"" + *v + "\" is not a number, using " + std::to_string(def));
+        warn(key + ": \"" + *v + "\" is not a number, using " + std::to_string(def));
         return def;
     }
     return d;
 }
 
 int Config::get_int(const std::string& key, int def) const {
-    const std::string* v = find(key);
+    const auto v = find(key);
     if (!v) return def;
     char* end = nullptr;
     long l = std::strtol(v->c_str(), &end, 10);
     if (end == v->c_str() || *end != '\0') {
-        warnings_.push_back(key + ": \"" + *v + "\" is not a whole number, using " + std::to_string(def));
+        warn(key + ": \"" + *v + "\" is not a whole number, using " + std::to_string(def));
         return def;
     }
     return static_cast<int>(l);
 }
 
 bool Config::get_bool(const std::string& key, bool def) const {
-    const std::string* v = find(key);
+    const auto v = find(key);
     if (!v) return def;
     std::string s = lower(*v);
     if (s == "1" || s == "true" || s == "yes" || s == "on") return true;
     if (s == "0" || s == "false" || s == "no" || s == "off") return false;
-    warnings_.push_back(key + ": \"" + *v + "\" is not 0/1, using " + (def ? "1" : "0"));
+    warn(key + ": \"" + *v + "\" is not 0/1, using " + (def ? "1" : "0"));
     return def;
 }
 
 std::string Config::get_string(const std::string& key, const std::string& def) const {
-    const std::string* v = find(key);
+    const auto v = find(key);
     return v ? *v : def;
 }
 
@@ -130,23 +185,27 @@ std::string Config::get_path(const std::string& key, const std::string& def) con
 }
 
 std::vector<std::string> Config::unknown_keys() const {
+    std::lock_guard<std::mutex> l(m_);
     std::vector<std::string> out;
-    for (const auto& [k, v] : values_)
-        if (!requested_.count(k)) out.push_back(k);
+    for (const auto& [k, v] : d_.values)
+        if (!d_.requested.count(k)) out.push_back(k);
     return out;
 }
 
 std::vector<std::string> Config::unreported_unknown_keys() const {
     std::vector<std::string> out;
-    for (const auto& k : unknown_keys())
-        if (reported_.insert("key:" + k).second) out.push_back(k);
+    const auto unknown = unknown_keys();
+    std::lock_guard<std::mutex> l(m_);
+    for (const auto& k : unknown)
+        if (d_.reported.insert("key:" + k).second) out.push_back(k);
     return out;
 }
 
 std::vector<std::string> Config::unreported_warnings() const {
+    std::lock_guard<std::mutex> l(m_);
     std::vector<std::string> out;
-    for (const auto& w : warnings_)
-        if (reported_.insert("warn:" + w).second) out.push_back(w);
+    for (const auto& w : d_.warnings)
+        if (d_.reported.insert("warn:" + w).second) out.push_back(w);
     return out;
 }
 

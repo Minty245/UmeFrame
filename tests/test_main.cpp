@@ -1,11 +1,15 @@
 // Minimal self-contained tests (no framework). Run with ctest.
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <set>
 #include <string>
+#include <thread>
 
 #include "common/udp.h"
 #include "common/active_model.h"
@@ -15,13 +19,26 @@
 #include "gestures/gestures.h"
 #include "gestures/velocity_one_euro.h"
 #include "backends/backend.h"
+#include "backends/brighten.h"
+#include "backends/mediapipe/crop_equalize.h"
 #include "backends/mediapipe/hand_fusion.h"
 #include "backends/umetrack/hand_motion_filter.h"
+#include "backends/umetrack/surface_keyboard.h"
+#include "backends/umetrack/swipe_words.h"
+#include "fht/keyboard_view.h"
+#include "backends/umetrack/auto_correct.h"
+#include "../tools/hand_photo_view.h"
+#define STB_TRUETYPE_IMPLEMENTATION
+#include "../tools/keyboard_effects.h"
+#include "../tools/hand_models/hand_models.h"
+#include "output/hand_photo_writer.h"
+#include "backends/umetrack/surface_touchpad.h"
 #include "backends/umetrack/ume_geometry.h"
 #include "common/camera_model.h"
 #include "common/frame_calibration.h"
 #include "common/json.h"
 #include "camtap/camtap_protocol.h"
+#include "daemon/clip_file.h"
 #include "daemon/frame_sets.h"
 #include "daemon/head_feed.h"
 #include "daemon/media_topology.h"
@@ -34,6 +51,9 @@
 #include "output/pinch_scroll_motion.h"
 #include "output/steamvr_skeleton.h"
 #include "../tools/hand_skin.h"
+#ifdef __linux__
+#include "../tools/file_watch.h"
+#endif
 #include "../tools/settings/conf_file.h"
 
 using namespace fht;
@@ -113,6 +133,34 @@ static void test_config() {
     auto u = d.unreported_unknown_keys();
     CHECK(u.size() == 1 && u[0] == "stand_aside_when_streaming");
     CHECK(d.unreported_unknown_keys().empty());
+}
+
+// The tracker's threads read, copy and reload the settings at the same moment, mostly while starting (it could crash).
+static void test_config_threads() {
+    Config c;
+    c.parse("a = 1\nb = x\n");
+    std::atomic<bool> stop{false}, wrong{false};
+    std::vector<std::thread> threads;
+    for (int n = 0; n < 4; ++n)
+        threads.emplace_back([&, n] {
+            for (int i = 0; !stop; ++i) {
+                if (c.get_int("a", 0) != 1) wrong = true;
+                c.get_int("missing_" + std::to_string(n) + "_" + std::to_string(i % 500), 0);
+                if (i % 20 == 0) {
+                    Config copy = c;
+                    copy.get_int("copy_" + std::to_string(i % 500), 0);
+                    c.note_requested(copy);
+                }
+            }
+        });
+    for (int i = 0; i < 200; ++i) {
+        c.parse("a = 1\nb = x\n");
+        c.unreported_unknown_keys();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    stop = true;
+    for (auto& t : threads) t.join();
+    CHECK(!wrong);
 }
 
 static void test_meta_pinch() {
@@ -1726,6 +1774,15 @@ static void test_thumb_scale() {
     auto c = sk.with_digits({1, 1.5f, 1, 1, 1}).skin(zero, Mat4{});
     CHECK(distance(c[0], a[0]) < 1e-6f);
     CHECK(std::fabs(c[1].x - (0.06f + 0.09f * 1.5f)) < 1e-5f);  // index tip 9 cm past its knuckle -> 13.5 cm
+    // The surface keyboard's points skin and stretch the same way (index tip point = index tip landmark).
+    CHECK(sk.skin_keyboard(zero, Mat4{})[3].x == 0);  // none in this skeleton: zeros
+    sk.has_keyboard_points = true;
+    for (auto& bi : sk.kb_bone_index) bi = {-1, -1, -1};
+    sk.kb_rest[3] = sk.landmark_rest[1];
+    sk.kb_bone_index[3] = {7, -1, -1};
+    sk.kb_bone_weight[3] = {1, 0, 0};
+    CHECK(distance(sk.with_digits({1, 1.5f, 1, 1, 1}).skin_keyboard(zero, Mat4{})[3], c[1]) < 1e-6f);
+    CHECK(distance(sk.scaled(2).skin_keyboard(zero, Mat4{})[3], sk.scaled(2).skin(zero, Mat4{})[1]) < 1e-6f);
 }
 
 static void test_velocity_one_euro() {
@@ -2191,6 +2248,1788 @@ static void test_hand_rig() {
 }
 
 // The settings page edits handtracking.conf / driver.txt in place: values change, comments and layout stay.
+// Surface touchpad: placing it from a flat hand, Meta's input layout (mm, left hand mirrored), the model state, and
+// the gestures (tap = click, slide = move, two-finger tap = right click, two-finger slide = scroll).
+static SurfaceTouchpad::Landmarks flat_hand_room(float desk_y, float tip_mm, bool curled = false, float x0 = 0) {
+    // UmeTrack order, a hand lying flat facing -Z (away from you), meters; fingertips `tip_mm` above the desk.
+    SurfaceTouchpad::Landmarks lm{};
+    auto at = [&](float x, float fwd, float up_mm) { return Vec3{x0 + x, desk_y + up_mm * 0.001f, -0.30f - fwd}; };
+    lm[5] = at(0, 0, 45);
+    lm[20] = at(0, 0.05f, 30);
+    lm[6] = at(-0.035f, 0.035f, 30);
+    lm[7] = at(-0.05f, 0.06f, 22);
+    lm[0] = at(-0.06f, 0.08f, tip_mm);
+    const float xs[4] = {-0.025f, 0, 0.02f, 0.038f};
+    for (int f = 0; f < 4; ++f) {
+        int b = 8 + 3 * f;
+        lm[b] = at(xs[f], 0.09f, 25);
+        lm[b + 1] = at(xs[f], 0.125f, tip_mm + 5);
+        lm[b + 2] = at(xs[f], 0.15f, tip_mm + 2);
+        lm[1 + f] = at(xs[f], 0.17f, curled ? tip_mm - 30 : tip_mm);
+    }
+    return lm;
+}
+
+// Surface keyboard: Meta's placement from two flat hands, featurizer v4 (box, mirroring, Meta's fingertip-in-every-
+// slot), head pitch, the decoder, and the model only running while a hand is on the keyboard.
+static void test_surface_keyboard() {
+    using SK = SurfaceKeyboard;
+    // Facing -Z: index tips 4 cm either side, thumbs 7 cm nearer, little fingers wider. The keyboard's origin: level
+    // with the index tips, between them, and 7 cm - 45.1 mm (G/H from the space bar) towards you.
+    Vec3 idx[2] = {{-0.04f, 0.75f, -0.40f}, {0.04f, 0.75f, -0.40f}};
+    Vec3 th[2] = {{-0.02f, 0.75f, -0.33f}, {0.02f, 0.75f, -0.33f}};
+    Vec3 li[2] = {{-0.11f, 0.76f, -0.39f}, {0.11f, 0.74f, -0.39f}};
+    SK::Board b = SK::place(idx, th, li);
+    CHECK(b.valid && distance(b.x, {1, 0, 0}) < 1e-5f && distance(b.y, {0, 0, 1}) < 1e-5f && distance(b.z, {0, -1, 0}) < 1e-5f);
+    CHECK(distance(b.origin, {0, 0.75f, -0.40f + 0.07f - 0.045125f}) < 1e-5f);
+    {  // turned 90 degrees (facing -X): the axes follow the little fingers
+        auto turn = [](Vec3 p) { return Vec3{p.z, p.y, -p.x}; };
+        Vec3 i2[2] = {turn(idx[0]), turn(idx[1])}, t2[2] = {turn(th[0]), turn(th[1])}, l2[2] = {turn(li[0]), turn(li[1])};
+        SK::Board r = SK::place(i2, t2, l2);
+        CHECK(distance(r.x, turn(b.x)) < 1e-5f && distance(r.y, turn(b.y)) < 1e-5f && distance(r.origin, turn(b.origin)) < 1e-5f);
+    }
+
+    // Featurizer: points in the keyboard frame (mm; z down), the right hand mirrored.
+    KeyboardSettings ks;
+    SK::Points pts{};
+    for (int d = 0; d < 5; ++d)
+        for (int k = 0; k < 3; ++k)  // digit d at x = 20 d mm right of the origin, 10 mm nearer you, 5 mm above the desk
+            pts[3 * d + k] = b.origin + Vec3{0.02f * d + 0.001f * k, 0.005f, 0.01f};
+    float f[SK::kPerHand], fr[SK::kPerHand];
+    CHECK(SK::features(b, pts, false, 0.9f, 0.1f, f));
+    CHECK_NEAR(f[2 + 12 * 2 + 0], 40, 1e-3f); CHECK_NEAR(f[2 + 12 * 2 + 1], 10, 1e-3f); CHECK_NEAR(f[2 + 12 * 2 + 2], -5, 1e-3f);
+    CHECK(f[2 + 12 * 2 + 9] == f[2 + 12 * 2 + 0] && f[2 + 12 * 2 + 3] == f[2 + 12 * 2 + 0]);  // the tip in every slot
+    CHECK(f[0] == 0.9f && f[1] == 0.1f);
+    CHECK(SK::features(b, pts, true, 0.9f, 0.1f, fr));
+    CHECK_NEAR(fr[2 + 12 * 2 + 0], -40, 1e-3f);  // mirrored
+    CHECK(!SK::features(b, pts, false, 0.5f, 0.1f, f) && f[2] == 0 && f[0] == 0);  // unsure hand: zeros
+    SK::Points far = pts;
+    far[3 * 3 + 2] = far[3 * 3 + 2] + Vec3{0, 0, 0.2f};  // ring finger's edge point 20 cm nearer you: outside the box
+    CHECK(!SK::features(b, far, false, 0.9f, 0.1f, f));
+    CHECK(f[2 + 12 * 2] != 0 && f[2 + 12 * 3] == 0 && f[2 + 12 * 4] == 0 && f[1] == 0);  // digits before it kept, as Meta's runtime
+    SK::Points high = pts;
+    for (int k = 0; k < 3; ++k) high[3 + k] = high[3 + k] + Vec3{0, 0, 0.07f};  // index 80 mm nearer you than G/H
+    CHECK(!SK::features(b, high, false, 0.9f, 0.1f, f));
+
+    // Head pitch: level, looking at the keyboard = pi; looking 10 degrees down = pi - 10 degrees.
+    const Vec3 head = b.origin + Vec3{0, 0.4f, 0.3f};
+    Pose level{head, Quat{}};
+    CHECK_NEAR(SK::head_pitch(b, level), 3.14159265f, 1e-3f);
+    float a = -10.0f * 3.14159265f / 180.0f;
+    Pose down{head, Quat{std::cos(a / 2), std::sin(a / 2), 0, 0}};
+    CHECK_NEAR(SK::head_pitch(b, down), 3.14159265f - 10.0f * 3.14159265f / 180.0f, 1e-3f);
+
+    // Decoder (Meta's GreedyDecoder): CTC collapse (A A blank A -> two A), Shift latched with Meta's thresholds and held
+    // down while latched; Alt never goes out (Meta's Day0 layout blocks it).
+    {
+        using K = SK::Key;
+        float v[SK::kKeys], m[SK::kMods * 2];
+        auto frame = [&](SK& k, int sym, float shift_on, float alt_on = -8) {
+            for (float& x : v) x = 0;
+            v[sym] = 10;
+            m[0] = m[2] = 0;
+            m[1] = shift_on;
+            m[3] = alt_on;
+            k.decode(v, m);
+        };
+        SK k;
+        frame(k, 2, -5); frame(k, 2, -5); frame(k, 0, -5); frame(k, 2, -5);  // a a _ a
+        frame(k, 3, 5); frame(k, 0, 0); frame(k, 3, -2.0f);  // Shift on; 0.12 keeps it (off below 0.1)
+        frame(k, 0, -5); frame(k, 4, -5);                    // 0.007: Shift off
+        frame(k, 0, -8, 5); frame(k, 52, -8, 5); frame(k, 0, -8, -5); frame(k, 53, -8, -6);  // Alt+Esc: Esc, then Left
+        auto keys = k.take();
+        CHECK(keys.size() == 9);
+        CHECK(keys[0].kind == K::kTap && keys[0].vk == 'A' && !keys[0].shift && keys[1].vk == 'A');
+        CHECK(keys[2].kind == K::kDown && keys[2].vk == 16 && keys[3].vk == 'B' && keys[3].shift);
+        CHECK(keys[4].vk == 'B' && keys[4].shift && keys[5].kind == K::kUp && keys[5].vk == 16);
+        CHECK(keys[6].vk == 'C' && !keys[6].shift && keys[7].vk == 27 && keys[8].vk == 37);
+        CHECK(k.typed == "aaBBc[esc][left]");
+        CHECK(SK::alphabet()[SK::kKeys - 1] == 40);
+        // A tie with the blank goes to the key (no probability threshold of ours by default)
+        v[0] = 0; for (int i = 1; i < SK::kKeys; ++i) v[i] = -30;
+        v[5] = 0;
+        k.decode(v, m);
+        v[5] = -30; v[0] = 10;
+        k.decode(v, m);
+        keys = k.take();
+        CHECK(keys.size() == 1 && keys[0].vk == 'D');
+
+        SK kp;
+        frame(kp, 2, 5);
+        keys = kp.take();
+        CHECK(keys.size() == 2 && keys[0].kind == K::kDown && keys[1].vk == 'A' && keys[1].shift);
+        kp.lost();  // a held Shift goes up when the hands are gone
+        keys = kp.take();
+        CHECK(keys.size() == 1 && keys[0].kind == K::kUp && keys[0].vk == 16);
+    }
+
+    // Placing it from two flat hands, then the model runs only while a hand is on the keyboard.
+    {
+        SK k;
+        k.configure(ks);
+        int calls = 0;
+        float seen_conf = -1;
+        k.set_runner([&](const float* feat, const float*, float* out, SK::State& st) {
+            ++calls;
+            seen_conf = feat[0];
+            st.k[0] += 1;
+            for (int i = 0; i < SK::kKeys + SK::kMods * 2; ++i) out[i] = 0;
+            out[0] = 5;
+            return true;
+        });
+        SK::Hand hs[2];
+        for (int h = 0; h < 2; ++h) {
+            hs[h].present = true;
+            hs[h].lm = flat_hand_room(0.75f, 8, false, h ? 0.08f : -0.08f);  // a right hand
+            if (h == 0)
+                for (auto& p : hs[h].lm) p.x = -0.16f - p.x;  // mirrored about x = -0.08: a left hand
+            hs[h].confidence = 0.9f;
+            for (int d = 0; d < 5; ++d)
+                for (int j = 0; j < 3; ++j) hs[h].pts[3 * d + j] = hs[h].lm[d];
+        }
+        Pose hp{{0, 1.2f, 0}, Quat{}};
+        int64_t t = 1'000'000'000;
+        for (int i = 0; i < 12; ++i, t += 33'000'000) k.push(t, hs, hp);
+        CHECK(!k.board().valid && calls == 0 && k.rest_check.empty());
+        SK::Hand up[2] = {hs[0], hs[1]};  // the left hand turned palm up: not resting flat, and the log says why
+        for (auto& p : up[0].lm) p = {-0.16f - p.x, 1.5f - p.y, p.z};  // turned over (180 degrees about its length)
+        k.push(t, up, hp);
+        CHECK(k.rest_check.find("backs of hands") != std::string::npos);
+        for (int i = 0; i < 40; ++i, t += 33'000'000) k.push(t, hs, hp);
+        CHECK(k.board().valid && k.placements == 1 && !k.last_event.empty());
+        CHECK(calls > 0 && seen_conf == 0.9f);
+        // A later rest in the same place doesn't move it (nor wipe the model's memory); 3 s somewhere else does.
+        SK::Hand moved[2] = {hs[0], hs[1]};
+        for (auto& h : moved)
+            for (auto& p : h.lm) p = p + Vec3{0.05f, 0, 0};
+        for (int i = 0; i < 60; ++i, t += 33'000'000) k.push(t, hs, hp);
+        CHECK(k.placements == 1);
+        for (int i = 0; i < 60; ++i, t += 33'000'000) k.push(t, moved, hp);  // 2 s: not yet
+        CHECK(k.placements == 1);
+        for (int i = 0; i < 40; ++i, t += 33'000'000) k.push(t, moved, hp);
+        CHECK(k.placements == 2);
+        // Hands lifted off and away: the model stops after idle_ms and starts fresh.
+        SK::Hand away[2] = {hs[0], hs[1]};
+        for (auto& h : away)
+            for (auto& p : h.pts) p = p + Vec3{0, 0.5f, 0};
+        int before = calls;
+        for (int i = 0; i < 60; ++i, t += 33'000'000) k.push(t, away, hp);
+        CHECK(calls > before && calls < before + 40);
+    }
+    // Shift tapped twice quickly, with no key in between, is Caps Lock; slowly, or with a key typed, it isn't.
+    for (int how = 0; how < 4; ++how) {
+        SK k;
+        k.configure(ks);
+        bool shift_on = false;
+        int letter = 0;
+        k.set_runner([&](const float*, const float*, float* out, SK::State&) {
+            for (int i = 0; i < SK::kKeys + SK::kMods * 2; ++i) out[i] = 0;
+            out[letter] = 20;
+            out[SK::kKeys + (shift_on ? 1 : 0)] = 9;
+            out[SK::kKeys + 2] = 9;
+            return true;
+        });
+        k.set_board(b);
+        SK::Hand hs[2];
+        hs[0].present = true;
+        hs[0].confidence = 0.9f;
+        for (Vec3& p : hs[0].pts) p = b.origin;
+        int64_t t = 1'000'000'000;
+        std::string got;
+        auto run = [&](int frames, bool shift, int sym = 0) {
+            shift_on = shift, letter = sym;
+            for (int i = 0; i < frames; ++i, t += 33'000'000) {
+                k.push(t, hs, Pose{{0, 1.2f, 0}, Quat{}});
+                for (const SK::Key& x : k.take()) got += x.vk == 16 ? x.kind == SK::Key::kDown ? "+" : "-" : x.vk == 20 ? "caps" : "a";
+            }
+        };
+        run(5, false);
+        run(how == 1 ? 20 : 5, true);
+        if (how == 2) run(1, true, 2);
+        run(how == 3 ? 20 : 4, false);
+        run(5, true);
+        run(5, false);
+        CHECK(got == (how == 0 ? "+-+-caps" : how == 2 ? "+a-+-" : "+-+-"));
+        if (how) continue;
+        // Near Shift's edge the model names A along with the second tap, or Z right after the first and then instead of
+        // Shift (Minty's recording, 2026-12-25). From a finger that isn't on Shift, Z is Z.
+        got.clear();
+        run(20, false), run(5, true), run(4, false), run(3, true), run(1, true, 2), run(2, true), run(20, false);
+        CHECK(got == "+-+-caps");
+        for (const bool on_shift : {true, false}) {
+            for (Vec3& p : hs[0].pts) p = b.origin + b.x * (on_shift ? -0.092f : -0.076f) + b.y * 0.015f;
+            got.clear();
+            run(20, false), run(3, true), run(1, false), run(1, false, 27), run(4, false), run(1, false, 27), run(20, false);
+            CHECK(got == (on_shift ? "+-caps" : "+-aa"));
+        }
+        // Shift held alone: A isn't meant if the ring finger over it stays higher than the little one on Shift.
+        for (const float higher : {0.003f, 0.0f}) {
+            for (int p = 0; p < 15; ++p)
+                hs[0].pts[p] = b.origin + b.y * (p < 12 ? 0.005f : 0.02f) + b.x * (p < 12 ? -0.08f : -0.092f) - b.z * (p < 12 ? higher : 0);
+            got.clear();
+            run(20, false), run(10, true), run(1, true, 2), run(10, true), run(20, false);
+            CHECK(got == (higher > 0 ? "+-" : "+a-"));
+        }
+    }
+    // Two pats with both hands, then resting, move the keyboard under them however little it is; what they type is dropped.
+    for (int how = 0; how < 7; ++how) {  // 5: the right hand on the touchpad, 6: only resting there
+        SK k;
+        k.configure(ks);
+        k.set_runner([&](const float*, const float*, float* out, SK::State&) {
+            static int n = 0;
+            for (int i = 0; i < SK::kKeys + SK::kMods * 2; ++i) out[i] = 0;
+            out[++n % 2 ? 2 : 0] = 20;  // types A all the time
+            out[SK::kKeys] = out[SK::kKeys + 2] = 9;
+            return true;
+        });
+        int64_t t = 1'000'000'000;
+        int typed = 0;
+        auto run = [&](int frames, float x, float left, float right) {  // mm: to the right, each hand's height
+            for (int i = 0; i < frames; ++i, t += 33'000'000) {
+                SK::Hand hs[2];
+                for (int h = 0; h < 2; ++h) {
+                    hs[h].on_pad = how >= 5 && h == 1 && k.placements;
+                    hs[h].present = !hs[h].on_pad;
+                    hs[h].lm = flat_hand_room(0.75f, 8, false, h ? 0.08f : -0.08f);
+                    if (h == 0)
+                        for (auto& p : hs[h].lm) p.x = -0.16f - p.x;
+                    for (auto& p : hs[h].lm) p = p + Vec3{x, h ? right : left, 0} * 0.001f;
+                    hs[h].confidence = 0.9f;
+                    for (int d = 0; d < 5; ++d)
+                        for (int j = 0; j < 3; ++j) hs[h].pts[3 * d + j] = hs[h].lm[d];
+                }
+                k.push(t, hs, Pose{{0, 1.2f, 0}, Quat{}});
+                typed += static_cast<int>(k.take().size());
+            }
+        };
+        run(40, 0, 0, 0);
+        const Vec3 was = k.board().origin;
+        CHECK(k.placements == 1 && typed > 0);
+        if (how == 6) run(150, 60, 0, 0);
+        const float lift = how == 2 || how == 6 ? 15 : 35, left = how == 3 ? 0 : lift;  // too low; only one hand
+        run(2, 10, left / 2, lift / 2);
+        run(2, 10, left, lift);
+        typed = 0;
+        run(3, 10, 0, 0);
+        if (how == 0) CHECK(typed == 0);
+        if (how == 4) run(40, 10, 0, 0);  // once isn't twice
+        if (how != 1) {
+            run(2, 10, left / 2, lift / 2);
+            run(2, 10, left, lift);
+        }
+        run(25, 10, 0, 0);
+        const float moved = distance(k.board().origin, was) * 1000;
+        CHECK(how == 0 || how == 5 ? k.placements == 2 && std::fabs(moved - 10) < 1 : k.placements == 1 && moved < 1);
+    }
+}
+
+// The touchpad section's places: clear of every key, and the hand view reads back where the tracker put it.
+static void test_touchpad_place() {
+    using namespace fht::keyboardview;
+    for (Place p : {Place::Below, Place::Right, Place::Left, Place::Alone}) {
+        const Area a = touchpad_area(p);
+        for (const Key& k : kKeys)
+            if (p != Place::Alone)
+                CHECK(std::fabs(k.x - a.x) >= (k.w + a.w) / 2 || std::fabs(k.y - a.y) >= (k.h + a.h) / 2);
+        for (int bits = 0; bits < 16; ++bits) CHECK(place_of(static_cast<uint8_t>(bits | place_bits(p))) == p);
+    }
+    CHECK(touchpad_area(Place::Right).x > 0 && touchpad_area(Place::Left).x < 0 && touchpad_area(Place::Below).y > 0);
+}
+
+// Passthrough hands: the tracker's cut-out picture of a hand, and the hand view lining the hand up with it.
+static void test_hand_photo() {
+    using namespace fht::handphoto;
+    // A camera at the head looking ahead, one 6 cm to the right of it, and one looking away.
+    CameraRig rig;
+    const Quat ahead{0, 1, 0, 0};  // camera y down, z forward; head y up, -z forward
+    for (int i = 0; i < 3; ++i) {
+        CameraCalibration c;
+        c.width = 1056, c.height = 800;
+        c.calibrated = true;
+        c.kb4 = {400, 400, 527.5, 399.5, {0.02, -0.01, 0.002, 0}};
+        c.head_from_camera = {{0.06f * i, 0, 0}, i == 2 ? Quat{1, 0, 0, 0} : ahead};
+        rig.cameras.push_back(c);
+    }
+    std::vector<std::vector<uint8_t>> px(3, std::vector<uint8_t>(1056 * 800, 40));
+    auto input = [&] {
+        BackendInput in;
+        for (int i = 0; i < 3; ++i) {
+            CameraFrame f;
+            f.camera_index = i, f.timestamp_ns = 1000 + i, f.width = f.stride = 1056, f.height = 800, f.data = px[i].data();
+            in.frames.push_back(f);
+        }
+        return in;
+    };
+    auto photo = std::make_unique<Photo>();
+    for (float distance : {0.45f, 0.15f}) {  // at arm's length: as taken; up close: at half or a third of the size
+        const HandState hand = make_synthetic_hand(Side::Right, {{0.02f, 0, -distance}, {0.7071f, 0.7071f, 0, 0}}, {}, 1);
+        const Vec3 tip = hand.pos(Joint::IndexTip);
+        for (int i = 0; i < 2; ++i) {  // a bright spot at the index fingertip
+            double u, v;
+            CHECK(rig.cameras[i].kb4.project(transform(inverse(rig.cameras[i].head_from_camera), tip), u, v));
+            for (int y = -4; y <= 4; ++y)
+                for (int x = -4; x <= 4; ++x) px[i][(std::lround(v) + y) * 1056 + std::lround(u) + x] = 250;
+        }
+        int primary = -1;
+        CHECK(HandPhotoWriter::cut(rig, input(), hand, primary, *photo));
+        CHECK(primary == 0 && photo->view[0].valid && photo->view[1].valid && photo->capture_ns == 1000);
+        for (const View& w : photo->view) {
+            const float* c = w.camera_from_head;
+            const Vec3 q = transform(Pose{{c[0], c[1], c[2]}, {c[3], c[4], c[5], c[6]}}, tip);
+            KB4 k{w.f[0], w.f[1], w.f[2], w.f[3], {w.k[0], w.k[1], w.k[2], w.k[3]}};
+            double u, v;
+            CHECK(k.project(q, u, v));
+            CHECK(u > 1 && v > 1 && u < kSize - 2 && v < kSize - 2 && w.px[std::lround(v) * kSize + std::lround(u)] > 200);
+        }
+        for (auto& p : px) std::fill(p.begin(), p.end(), uint8_t{40});
+    }
+    // With more around the hand wanted, the cut-out has room for it: 6 cm to the side of the index fingertip.
+    for (float around : {0.0f, 0.08f}) {
+        const HandState hand = make_synthetic_hand(Side::Right, {{0.02f, 0, -0.45f}, {0.7071f, 0.7071f, 0, 0}}, {}, 1);
+        int primary = -1;
+        CHECK(HandPhotoWriter::cut(rig, input(), hand, primary, *photo, around));
+        const View& w = photo->view[0];
+        float hi = -1e9f, reach = 0;
+        for (int j = 0; j < kJoints; ++j) {
+            const float* c = w.camera_from_head;
+            const Vec3 q = transform(Pose{{c[0], c[1], c[2]}, {c[3], c[4], c[5], c[6]}}, hand.joints[j].pose.position);
+            double u, v;
+            KB4 k{w.f[0], w.f[1], w.f[2], w.f[3], {w.k[0], w.k[1], w.k[2], w.k[3]}};
+            CHECK(k.project(q, u, v));
+            if (u > hi) hi = static_cast<float>(u), reach = w.f[0] * (0.01f + around) / q.z;
+        }
+        CHECK(hi + reach < kSize);
+    }
+    // Behind you: no camera has it.
+    int primary = -1;
+    CHECK(!HandPhotoWriter::cut(rig, input(), make_synthetic_hand(Side::Left, {{0, 0.6f, 0}, {}}, {}, 1), primary, *photo));
+
+    // Handing over: only new pictures, the newest one, and none while one is being written.
+    auto shared = std::make_unique<Shared>();
+    auto got = std::make_unique<Photo>();
+    uint32_t seen = 0;
+    CHECK(!get(*shared, 0, seen, *got) && newest_ns(*shared, 0) == 0);
+    for (int i = 1; i <= 5; ++i) photo->capture_ns = i, put(*shared, 0, *photo);
+    CHECK(newest_ns(*shared, 0) == 5 && get(*shared, 0, seen, *got) && got->capture_ns == 5 && !get(*shared, 0, seen, *got));
+    CHECK(!get(*shared, 1, seen, *got));
+    shared->hand[0].slot[(5 - 1) % kSlots].seq.fetch_add(1);
+    seen = 0;
+    CHECK(!get(*shared, 0, seen, *got));
+
+    // Shown as it is, in the texture's two halves; the hand evened out to the same brightness whatever the light.
+    const HandState hand = make_synthetic_hand(Side::Right, {{0.02f, 0, -0.35f}, {0.7071f, 0.7071f, 0, 0}}, {}, 1);
+    primary = -1;
+    BackendInput in = input();
+    in.head = {{0.3f, 1.5f, -0.2f}, Quat{0.5f, 0.5f, -0.5f, 0.5f}};
+    in.head_valid = true;
+    CHECK(HandPhotoWriter::cut(rig, in, hand, primary, *photo) && photo->head_known);
+    photo->capture_ns = 1;
+    namespace view = hand_photo_view;
+    std::vector<uint8_t> texture(size_t(view::kAtlasW) * view::kAtlasH);
+    view::PhotoHand::copy(*photo, texture.data());
+    CHECK(texture[size_t(100) * view::kAtlasW + 90] == photo->view[0].px[100 * kSize + 90] &&
+          texture[size_t(100) * view::kAtlasW + kSize + 90] == photo->view[1].px[100 * kSize + 90]);
+    auto light = [&](uint8_t v) {
+        for (View& w : photo->view) std::memset(w.px, v, sizeof(w.px));
+        view::PhotoHand h;
+        h.ready(*photo, 1);
+        return v * h.gpu().view[0].look[0];
+    };
+    CHECK(std::fabs(light(60) - light(120)) < 0.5f && light(120) > 80 && light(120) < 130);
+
+    // It goes along: the hand moved and turned since. Each joint, seen from between the eyes, is where it is, and
+    // directions turn back into the picture's.
+    view::PhotoHand moved;
+    moved.ready(*photo, 1);
+    const Pose since{{0.05f, -0.02f, 0.03f}, Quat{0.5f, 0.5f, -0.5f, 0.5f}};
+    Vec3 now[26];
+    auto place = [&](const Pose& by, float area) {
+        for (int j = 0; j < 26; ++j) now[j] = transform(by, hand.joints[j].pose.position);
+        const Vec3 mid = by.position, middle = view::middle(now), z = normalize(mid - middle, {0, 0, 1});
+        const Vec3 y = normalize(cross(z, {1, 0.2f, 0.1f}), {0, 1, 0}), x = cross(y, z);
+        moved.place(now, mid, middle, x, y, 0.4f, area, nullptr);
+        const view::Gpu& g = moved.gpu();
+        for (int j = 1; j < 26; ++j) {
+            const Vec3 on = middle + x * g.on[j][0] + y * g.on[j][1], back = mid + (on - mid) * g.on[j][2];
+            CHECK(distance(back, now[j]) < 1e-4f && g.on[j][3] > 0.003f);
+            const Vec3 d = now[j] - now[1];
+            const Vec3 turned{g.turn[0] * d.x + g.turn[4] * d.y + g.turn[8] * d.z, g.turn[1] * d.x + g.turn[5] * d.y + g.turn[9] * d.z,
+                              g.turn[2] * d.x + g.turn[6] * d.y + g.turn[10] * d.z};
+            CHECK(distance(turned, hand.joints[j].pose.position - hand.joints[1].pose.position) < 1e-4f);
+        }
+        return g;
+    };
+    // The room stays put: known only when the head pose fits where the hand is.
+    CHECK(place(since, 0.01f).room[15] == 0);
+    const view::Gpu g = place(in.head, 0.2f);
+    CHECK(g.room[15] == 1);
+    const Vec3 p = now[8], was{g.room[0] * p.x + g.room[4] * p.y + g.room[8] * p.z + g.room[12],
+                               g.room[1] * p.x + g.room[5] * p.y + g.room[9] * p.z + g.room[13],
+                               g.room[2] * p.x + g.room[6] * p.y + g.room[10] * p.z + g.room[14]};
+    CHECK(distance(was, hand.joints[8].pose.position) < 1e-4f);
+    // The hand's shape when small, a circle around its middle when big, more and more so in between.
+    CHECK(g.circle[3] == 1 && std::fabs(g.circle[0]) < 1e-4f && std::fabs(g.circle[1]) < 1e-4f && g.circle[2] > 0.05f);
+    CHECK(place(in.head, 0.01f).circle[3] == 0 && view::roundness(0.04f) > 0.05f && view::roundness(0.04f) < view::roundness(0.06f));
+}
+
+// The surface keyboard's picture: every theme, only what changed is drawn again, and what key presses do to it.
+static void test_keyboard_look() {
+    using namespace fht::keyboardview;
+    std::set<std::string> ids;
+    int groups[4] = {};
+    for (const Theme& t : kThemes) ids.insert(t.id), ++groups[static_cast<int>(t.group)];
+    CHECK(ids.size() == std::size(kThemes) && std::string(find_theme("no such").id) == "steam");
+    for (int n : groups) CHECK(n > 0 && n <= 12);  // a page of the settings app, without scrolling
+    CHECK(shape_radius("auto", find_theme("terminal")) < 0.1f && shape_radius("round", find_theme("terminal")) == 0.5f);
+
+    std::ifstream ttf(FHT_TEST_DATA "/../../tools/settings/assets/fonts/Inter-Medium.ttf", std::ios::binary);
+    const std::vector<uint8_t> font{std::istreambuf_iterator<char>(ttf), std::istreambuf_iterator<char>()};
+    // Drawn on what was there or from nothing: the same, and nothing changed outside changed().
+    // With the touchpad (and its button), the small keyboard on it, and that without the big one.
+    const uint8_t pads[] = {1 | 64 | place_bits(Place::Right), 1 | 64 | 128 | place_bits(Place::Right), 1 | 64 | 128 | place_bits(Place::Alone)};
+    for (int i = 0; i < 12; ++i) {
+        const char* id = std::array{"steam", "glass", "volcano", "gingerbread"}[i % 4];
+        const uint8_t there = pads[i / 4];
+        const int on = there & 128 ? kOnSmall : 0;
+        Look look;
+        look.theme = find_theme(id);
+        KeyboardPainter kept;
+        CHECK(kept.load_font(font));
+        kept.set_look(look);
+        std::vector<uint8_t> before = kept.draw(0, false, there);
+        struct Step {
+            int lit;
+            bool shift;
+            uint8_t pad;
+            std::vector<KeyboardPainter::TrailPoint> trail;
+            std::vector<Tint> tints;
+        };
+        const Step steps[] = {{'G' + on, false, 0, {}, {}},
+                              {0, false, 0, {}, {{'G' + on, 0.6f, 0}, {13 + on, 0.4f, 0}}},
+                              {32 + on, false, 6, {}, {{'A' + on, 0, 1}, {32 + on, 0, 0.5f}}},
+                              {0, true, 0, {}, {{'A' + on, 0, 0.3f}}},
+                              {0, true, 0, {{-40, 10, 1}, {0, -20, 0.8f}, {30, 5, 0.5f}}, {}},
+                              {0, false, 0, {}, {}}};
+        for (const Step& s : steps) {
+            const uint8_t pad = static_cast<uint8_t>(there | s.pad);
+            const std::vector<uint8_t> now = kept.draw(s.lit, s.shift, pad, false, s.trail, false, {}, s.tints);
+            KeyboardPainter fresh;
+            fresh.load_font(font);
+            fresh.set_look(look);
+            CHECK(now == fresh.draw(s.lit, s.shift, pad, false, s.trail, false, {}, s.tints));
+            const auto c = kept.changed();
+            const int w = kept.extent().w(), h = kept.extent().h();
+            bool outside = false;
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x)
+                    if (x < c.x0 || x >= c.x1 || y < c.y0 || y >= c.y1)
+                        outside = outside || std::memcmp(&now[(size_t(y) * w + x) * 4], &before[(size_t(y) * w + x) * 4], 4) != 0;
+            CHECK(!outside);
+            CHECK(now != before);
+            before = now;
+        }
+    }
+
+    KeyEffects fx;
+    auto at = [&](int vk, double t) {
+        for (const Tint& i : fx.tints(t))
+            if (i.vk == vk) return i.fade + i.heat;
+        return 0.0f;
+    };
+    fx.press('A', 0);
+    CHECK(fx.tints(0.1).empty() && fx.rings(0.1).empty());  // off
+    // Fade: full while it's drawn as pressed, gone a while after.
+    fx.set(Effect::Fade);
+    for (double t = 1; t < 1.25; t += 0.01) fx.update('A', false, t);
+    CHECK(at('A', 1.25) > 0.9f && at('A', 1.7) < 0.5f && at('A', 1.7) > 0.2f);
+    fx.update(0, false, 4);
+    CHECK(fx.tints(4).empty());
+    // Heat: more with every press, less with time.
+    fx.set(Effect::Heat);
+    fx.press('E', 10);
+    const float once = at('E', 10);
+    fx.press('E', 10.2);
+    CHECK(once > 0.5f && at('E', 10.2) > once && at('E', 11) < at('E', 10.2) && at('E', 11) > 0.2f);
+    fx.press(37, 10.2);  // an arrow: not drawn
+    CHECK(fx.tints(10.2).size() == 1);
+    // Ripple: outwards, slower and slower, fainter, then gone. Never more than the shader takes.
+    fx.set(Effect::Ripple);
+    CHECK(fx.tints(10.2).empty());
+    fx.press(32, 20);
+    const auto r1 = fx.rings(20.4), r2 = fx.rings(20.8), r3 = fx.rings(21.2);
+    CHECK(r1.size() == 1 && r2.size() == 1 && r3.size() == 1);
+    CHECK(r2[0].radius - r1[0].radius > r3[0].radius - r2[0].radius && r3[0].radius > r2[0].radius && r3[0].strength < r1[0].strength);
+    CHECK(std::fabs(r1[0].y - 38) < 0.1f);  // the middle of the space bar as it's drawn
+    CHECK(fx.rings(22.5).empty());
+    for (int i = 0; i < 30; ++i) fx.press('A' + i % 26, 30 + i * 0.01);
+    CHECK(fx.rings(30.5).size() == KeyEffects::kRings);
+    // On the small keyboard it's that one's key, and none of the big one's are there when it's on its own.
+    fx.set(Effect::Off);
+    fx.set(Effect::Ripple);
+    const uint8_t alone = 1 | 64 | 128 | place_bits(Place::Alone);
+    fx.press('A', 35, alone);
+    CHECK(fx.rings(35.3).empty());
+    fx.press('A' + kOnSmall, 35, alone);
+    const Area pad = touchpad_area(Place::Alone);
+    CHECK(fx.rings(35.3).size() == 1 && std::fabs(fx.rings(35.3)[0].x - pad.x) < pad.w / 2 && std::fabs(fx.rings(35.3)[0].y - pad.y) < pad.h / 2);
+    // A swipe clears it at once, and nothing starts until it's over.
+    for (Effect e : {Effect::Fade, Effect::Ripple, Effect::Heat}) {
+        fx.set(Effect::Off);
+        fx.set(e);
+        fx.update('A', false, 40);
+        fx.press('A', 40);
+        fx.update('A', false, 40.2);
+        CHECK(!fx.tints(40.2).empty() || !fx.rings(40.2).empty());
+        fx.update('A', true, 40.3);
+        fx.update('A', true, 40.5);
+        fx.press('B', 40.5);
+        CHECK(fx.tints(40.5).empty() && fx.rings(40.5).empty());
+        fx.update(0, false, 40.6);
+        fx.press('B', 40.6);
+        fx.update('B', false, 40.7);
+        CHECK(!fx.tints(40.7).empty() || !fx.rings(40.7).empty());
+    }
+}
+
+// Autocorrect: what a text box shows after typing. In the text typed, '<' is Backspace, '~' the left arrow, '|' a click.
+static void test_autocorrect() {
+    using K = SurfaceKeyboard::Key;
+    struct Box {
+        fht::AutoCorrect ac;
+        std::string text;
+        int64_t t = 1'000'000'000;
+        bool shift = false;
+        std::set<int> down;
+        bool ok = true;
+        Box() {
+            std::string e;
+            ok = ac.load(FHT_WORDS, e);
+        }
+        static std::pair<int, bool> key(char c) {
+            if (c >= 'a' && c <= 'z') return {c - 'a' + 'A', false};
+            if (c >= 'A' && c <= 'Z') return {c, true};
+            if (c >= '0' && c <= '9') return {c, false};
+            switch (c) {
+                case ' ': return {32, false};
+                case '<': return {8, false};
+                case '~': return {37, false};
+                case '\n': return {13, false};
+                case '\'': return {222, false};
+                case '"': return {222, true};
+                case '.': return {190, false};
+                case ',': return {188, false};
+                case '?': return {191, true};
+                case '!': return {'1', true};
+                case '/': return {191, false};
+                case '@': return {'2', true};
+            }
+            return {0, false};
+        }
+        // As a text box does (the arrows aside): a key already down doesn't type again.
+        void show(const std::vector<K>& keys) {
+            for (const K& k : keys) {
+                if (k.vk == 16) {
+                    ok = ok && shift == (k.kind == K::kUp);
+                    shift = k.kind == K::kDown;
+                    continue;
+                }
+                if (k.kind == K::kUp) {
+                    ok = ok && down.erase(k.vk) == 1;
+                    continue;
+                }
+                if (down.count(k.vk)) continue;
+                if (k.kind == K::kDown) down.insert(k.vk);
+                if (k.vk == 8) {
+                    if (!text.empty()) text.pop_back();
+                    continue;
+                }
+                for (char c = ' '; c <= '~'; ++c)
+                    if (c != '<' && c != '~' && key(c).first == k.vk && key(c).second == shift) text += c;
+                if (k.vk == 13) text += '\n';
+            }
+        }
+        void press(K k) { show(ac.feed(t, {k})); }
+        const std::string& type(const std::string& s, bool held = false) {
+            for (char c : s) {
+                t += 120'000'000;
+                if (c == '|') {
+                    ac.moved();
+                    continue;
+                }
+                const auto [vk, sh] = key(c);
+                if (sh != shift) press(K{sh ? K::kDown : K::kUp, 16});
+                press(K{held ? K::kDown : K::kTap, vk, sh});
+                t += 90'000'000;
+                if (held) press(K{K::kUp, vk});
+            }
+            return text;
+        }
+    };
+    struct Case {
+        const char *typed, *shows;
+    };
+    const Case cases[] = {
+        {"hllo thsi is a tset ", "hello this is a test "},
+        {"helo, im hree! ", "hello, I'm here! "},
+        {"i dont knwo ", "I don't know "},
+        {"Hllo Hllo ", "Hello Hllo "},                  // a capital inside a sentence: a name
+        {"ok.\nHllo ", "ok.\nHello "},
+        {"\"hllo\" ", "\"hello\" "},
+        {"inthe ", "in the "},
+        {"hllo", "hllo"},                               // no space yet
+        {"hllo\n", "hllo\n"},                           // Enter may have sent it
+        {"LOL sooo umeframe daltons ", "LOL sooo umeframe daltons "},
+        {"tset@exampel.com pasword1 a/hllo ", "tset@exampel.com pasword1 a/hllo "},
+        {"hllo <", "hllo "},                            // put back...
+        {"hllo <hllo ", "hllo hllo "},                  // ...and left alone from then on
+        {"hllo, <", "hllo, "},
+        {"hllo <<<<<", "h"},
+        {"hllo <<<lo ", "hlllo "},                      // back into a word: only the user knows
+        {"hllo a<<<<ko ", "helko "},
+        {"wor|ds hllo ", "words hello "},               // a click in the middle of a word
+        {"|teh hllo ", "teh hello "},                   // short, right after a click: maybe inside another word
+        {"|hllo ", "hello "},
+    };
+    for (bool held : {false, true})
+        for (const Case& c : cases) {
+            Box b;
+            const std::string got = b.type(c.typed, held);
+            if (got != c.shows) std::printf("  autocorrect: \"%s\" shows \"%s\", not \"%s\"\n", c.typed, got.c_str(), c.shows);
+            CHECK(got == c.shows && b.ok && b.down.empty());
+        }
+    // After an arrow key the word at hand is left alone, the next one isn't.
+    Box a;
+    a.type("hllo~");
+    CHECK(a.type("hllo ").find("hello") == std::string::npos && a.type("hllo ").find("hello") != std::string::npos);
+    // Shift still down from the next capital: the fix isn't in capitals, and Shift is down again after it.
+    Box s;
+    s.type("hllo");
+    s.press(K{K::kDown, 16});
+    s.press(K{K::kTap, 32, true});
+    CHECK(s.text == "hello" && s.shift);  // Shift+Space: the box above types only a plain one
+    // A letter still down when Space comes, as with surface_keyboard_hold = all: let go, so the fix can type it.
+    Box h;
+    h.type("hll");
+    h.press(K{K::kDown, 'O'});
+    h.type(" ");
+    h.press(K{K::kUp, 'O'});
+    CHECK(h.text == "hello " && h.ok && h.down.empty());
+    // One that was down long enough to repeat: nobody knows how often.
+    Box r;
+    r.type("hll");
+    r.press(K{K::kDown, 'O'});
+    r.t += 400'000'000;
+    r.type(" ");
+    CHECK(r.text == "hllo ");
+    // Backspace that put a word back and stays down goes on to delete.
+    Box u;
+    u.type("hllo ");
+    u.press(K{K::kDown, 8});
+    CHECK(u.text == "hllo " && u.down.empty());
+    u.t += 600'000'000;
+    u.show(u.ac.feed(u.t, {}));
+    CHECK(u.text == "hllo" && u.down.count(8) == 1);
+    u.press(K{K::kUp, 8});
+    CHECK(u.down.empty() && u.ok);
+    // Space began a swipe: the space goes, and so does its fix; the word can be fixed again later.
+    Box p;
+    p.type("hllo ");
+    CHECK(p.text == "hello ");
+    K back{K::kTap, 8};
+    back.untype = true;
+    p.press(back);
+    CHECK(p.text == "hllo" && p.ok);
+    p.type("| ");
+    CHECK(p.type("hllo ").find("hello") != std::string::npos);
+    // The words a user adds, and what the model saw: it held E nearly as likely as the W typed.
+    Box w;
+    w.ac.leave_alone("Hllo, minty");
+    CHECK(w.type("hllo ") == "hllo ");
+    std::vector<fht::AutoCorrect::Near> odds(4);
+    for (int i = 0; i < 4; ++i) odds[i]["hwrw"[i] - 'a'] = 0.95f;
+    const std::string plain = w.ac.best("hwrw", odds);
+    odds[1]['e' - 'a'] = odds[3]['e' - 'a'] = 0.4f;
+    odds[1]['w' - 'a'] = odds[3]['w' - 'a'] = 0.5f;
+    CHECK(plain.empty() && w.ac.best("hwrw", odds) == "here");
+    // Other words to choose from right after the space: what was typed and the next guesses, or guesses it wasn't sure of.
+    Box c;
+    c.type("Hllo, ");
+    CHECK(c.text == "Hello, " && c.ac.others().size() >= 2 && c.ac.others()[0] == "Hllo");
+    const std::string next = c.ac.others()[1];
+    c.show(c.ac.choose(1));
+    CHECK(c.text == next + ", " && c.ac.others()[1] == "Hello");
+    CHECK(c.type("<") == "Hllo, " && c.ac.others().empty());  // Backspace still puts back what was typed
+    Box d;
+    d.type("teh ");
+    d.show(d.ac.choose(0));
+    CHECK(d.text == "teh " && d.type("teh ") == "teh teh ");  // chosen: left alone from then on
+    CHECK(d.ac.others().empty() && d.ac.choose(0).empty());
+    CHECK(d.type("wierd ") == "teh teh wierd " && !d.ac.others().empty());  // not sure: only offered
+    const std::string guess = d.ac.others()[0];
+    d.show(d.ac.choose(0));
+    CHECK(d.text == "teh teh " + guess + " " && d.ac.others()[0] == "wierd");
+    CHECK(d.type("a").back() == 'a' && d.ac.others().empty() && d.ok && d.down.empty());
+    fht::AutoCorrect none;
+    std::string e;
+    CHECK(!none.load("/nonexistent", e) && !e.empty() && !none.loaded());
+}
+
+// The small keyboard on the touchpad: its button, words, taps and Backspace.
+static void test_small_keyboard() {
+    using SK = SurfaceKeyboard;
+    using namespace fht::keyboardview;
+    int runs = 0;
+    for (Place place : {Place::Right, Place::Left, Place::Below, Place::Alone}) {
+        SK k;
+        k.configure(KeyboardSettings{});
+        k.set_runner([&](const float*, const float*, float* o, SK::State&) { return ++runs, std::fill_n(o, SK::kKeys + 4, 0.0f), true; });
+        k.set_pad(place);
+        std::vector<SK::Tip> path;
+        k.set_word_reader([&](const std::vector<SK::Tip>& p) { return path = p, std::vector<std::string>{"pat", "put"}; });
+        SK::Board b;
+        b.valid = true;
+        b.origin = {0, 0.75f, 0}, b.x = {1, 0, 0}, b.y = {0, 0, 1}, b.z = {0, -1, 0};
+        k.set_board(b);
+        SK::Hand h[2];
+        SK::Hand& hand = h[place == Place::Left ? 0 : 1];
+        if (place == Place::Alone) {  // the other hand beside it
+            h[0].present = true;
+            h[0].confidence = 0.9f;
+            for (Vec3& p : h[0].pts) p = {-0.1f, 0.74f, 0};
+            for (Vec3& p : h[0].lm) p = {-0.1f, 0.74f, 0};
+            CHECK(k.hand_at(h[0].lm, false));
+            for (Vec3& p : h[0].lm) p.x = -0.2f;
+            CHECK(!k.hand_at(h[0].lm, false));  // free to point the laser
+        }
+        if (place == Place::Right) {  // on Enter the middle finger is over the touchpad: still typing
+            SK::Landmarks lm{};
+            auto at = [&](float index, float middle, float middle_down) {
+                lm[1] = {index * 0.001f, 0.76f, 0}, lm[2] = {middle * 0.001f, 0.76f - middle_down * 0.001f, -0.01f};
+                return k.over_keys(lm);
+            };
+            CHECK(at(135, 165, 0) && !at(165, 190, 0) && !at(145, 165, 10) && at(60, 85, 0));
+        }
+        int64_t t = 1'000'000'000;
+        std::string out;
+        auto frame = [&](float x, float y, float z, int touch) {  // the index finger, where it is on the small keyboard
+            const Area a = on_pad(place, {x, y, 0, 0});
+            hand.on_pad = true;
+            hand.touch = touch;
+            for (int p = 0; p < 15; ++p) hand.pts[p] = {(a.x + (p / 3 - 1) * 15) * 1e-3f, 0.75f - (p / 3 == 1 ? z : -30) * 1e-3f, a.y * 1e-3f};
+            for (int i = 0; i < 21; ++i) hand.lm[i] = hand.pts[i % 15];
+            k.push(t += 30'000'000, h, Pose{}, place == Place::Alone);  // there it's never run
+            const std::vector<SK::Key> keys = k.take();
+            k.sent(keys);
+            for (const SK::Key& e : keys)
+                if (e.kind != SK::Key::kUp) out += e.vk == 8 ? "<" : e.vk == 32 ? "_" : e.vk == 16 ? "" : std::string(1, static_cast<char>(e.vk));
+        };
+        auto lift = [&](float x, float y) {
+            for (int i = 0; i < 8; ++i) frame(x, y, -20, 0);
+            return std::exchange(out, "");
+        };
+        auto tap = [&](float x, float y) {
+            for (int i = 0; i < 4; ++i) frame(x, y, 0, 1);
+            return lift(x, y);
+        };
+        const float px = 80.75f, ax = -85.5f, tx = -14.25f;  // P, A, T
+        CHECK(k.has_small() && !k.small() && tap(ax, 0).empty() && !k.small());  // still the touchpad
+        CHECK(tap(-85, -38).empty() && k.small());
+        CHECK(tap(ax, 0) == "A" && tap(0, 38) == "_" && tap(65, 19) == "<");
+        auto swipe = [&](bool breaks) {
+            for (int i = 0; i < 4; ++i) frame(px, -19, 0, 1);
+            for (int i = 0; i <= 20; ++i) frame(px + (ax - px) * i / 20, -19 + 19 * i / 20.0f, 0, breaks && (i == 9 || i == 10) ? 0 : 1);
+            for (int i = 0; i <= 10; ++i) frame(ax + (tx - ax) * i / 10, -19 * i / 10.0f, 0, 1);
+            CHECK(k.swiping() && std::fabs(k.on_desk(k.swiping()->back().mm).x - on_pad(place, {tx, 0, 0, 0}).x) < 0.1f);
+            return lift(tx, -19);
+        };
+        CHECK(swipe(false) == "P<_PAT");
+        CHECK(std::fabs(path.front().mm.x - px) < 0.1f && std::fabs(path.back().mm.x - tx) < 0.1f && std::fabs(path.back().mm.y + 19) < 0.1f);
+        CHECK(swipe(true) == "P<_PAT");  // the touch breaking off for two frames
+        const Area word = small_suggestion_area(0);
+        CHECK(tap(word.x, word.y) == "<<<PUT" && tap(word.x + word.w, word.y).empty());
+        CHECK(tap(65, 19) == "<<<<");  // the word and its space
+        CHECK(tap(-85, -38).empty() && !k.small() && tap(ax, 0).empty());
+    }
+    CHECK(runs == 0);  // Meta's keyboard model isn't needed for it
+}
+
+// Held keys: down while the fingertip that typed them stays on the desk, and always let go in the end.
+static void test_keyboard_hold() {
+    using SK = SurfaceKeyboard;
+    using K = SK::Key;
+    KeyboardSettings ks;
+    CHECK(fht::parse_hold("Backspace, space arrows", ks) && !ks.hold_all && ks.hold == (std::vector<int>{8, 32, 37, 38, 39, 40}));
+    CHECK(fht::parse_hold("off", ks) && ks.hold.empty() && fht::parse_hold("all", ks) && ks.hold_all);
+    CHECK(!fht::parse_hold("enter, wasd", ks) && ks.hold == std::vector<int>{13} && !ks.hold_all);
+
+    struct Rig {
+        SK k;
+        int sym = 0;       // what the model says this frame
+        int64_t t = 1'000'000'000;
+        SK::Board b;
+        SK::Hand h[2];
+        Vec3 tip[2][5];    // mm in the keyboard's frame, z up here
+        explicit Rig(const char* hold) {
+            KeyboardSettings s;
+            fht::parse_hold(hold, s);
+            k.configure(s);
+            k.set_runner([this](const float*, const float*, float* out, SK::State&) {
+                std::fill_n(out, SK::kKeys + 4, 0.0f);
+                out[sym] = 10;
+                out[SK::kKeys] = out[SK::kKeys + 2] = 10;  // no Shift, no Alt
+                return true;
+            });
+            b.valid = true;
+            b.origin = {0, 0.75f, -0.4f};
+            b.x = {1, 0, 0}; b.y = {0, 0, 1}; b.z = {0, -1, 0};
+            k.set_board(b);
+            for (int s2 = 0; s2 < 2; ++s2) {
+                h[s2].present = true;
+                h[s2].confidence = 0.9f;
+                for (int d = 0; d < 5; ++d) tip[s2][d] = {(s2 ? 1.0f : -1.0f) * (10.0f + 19 * d), d ? 0.0f : 45.0f, 15};
+            }
+        }
+        std::string frame(int s = 0) {  // "+8" down, "-8" up, "8" a tap
+            sym = s;
+            for (int s2 = 0; s2 < 2; ++s2)
+                for (int p = 0; p < 15; ++p) {
+                    Vec3 v = tip[s2][p / 3];
+                    h[s2].pts[p] = b.origin + Vec3{v.x, v.z, v.y} * 0.001f;
+                }
+            k.push(t, h, Pose{});
+            t += 30'000'000;
+            return keys();
+        }
+        std::string keys() {
+            std::string r;
+            for (const K& x : k.take()) r += (x.kind == K::kDown ? "+" : x.kind == K::kUp ? "-" : "") + std::to_string(x.vk) + " ";
+            return r;
+        }
+    };
+    auto sym_of = [](int vk) {
+        for (int i = 0; i < SK::kKeys; ++i) if (SK::alphabet()[i] == vk) return i;
+        return 0;
+    };
+    const int bksp = sym_of(8), a = sym_of('A'), w = sym_of('W'), d = sym_of('D'), right = sym_of(39);
+    auto press_bksp = [&](Rig& r) {  // the right little finger reaches up to Backspace
+        r.frame();
+        r.tip[1][4] = {135, -38, 0};
+        r.frame();
+        return r.frame(bksp);  // named a frame after it landed
+    };
+    {
+        Rig r("backspace, enter, arrows");
+        CHECK(press_bksp(r) == "+8 ");
+        for (int i = 0; i < 40; ++i) { r.tip[1][4].z = i % 2 ? 3.0f : -2.0f; CHECK(r.frame() == ""); }  // wobbling 5 mm: held
+        r.tip[1][4].z = 12;
+        CHECK(r.frame() == "" && r.frame() == "-8 ");  // up for two frames: not a glitch
+        CHECK(r.frame() == "");
+        r.tip[0][4] = {-85, 0, 0};
+        r.frame();
+        CHECK(r.frame(a) == "65 ");  // letters stay taps
+    }
+    {  // held for 20 s while the tracking wanders: noise of a few mm, a spike now and then, a slow drift of 6 mm up
+        Rig r("backspace");
+        CHECK(press_bksp(r) == "+8 ");
+        unsigned seed = 7;
+        auto noise = [&](float mm) { seed = seed * 1103515245u + 12345u; return ((seed >> 16 & 1023) / 511.5f - 1) * mm; };
+        std::string out;
+        for (int i = 0; i < 660; ++i) {
+            r.tip[1][4].z = 6.0f * static_cast<float>(i) / 660 + noise(3) + (i % 90 == 50 ? 11.0f : i % 90 == 70 ? -9.0f : 0.0f);
+            out += r.frame();
+        }
+        CHECK(out == "" && r.k.held_vk() == 8);
+        r.tip[1][4].z = 20;
+        out = r.frame() + r.frame();
+        CHECK(out == "-8 " && r.k.held_vk() == 0 && r.k.last_release.find("lifted") != std::string::npos);
+    }
+    {  // lifted slowly: let go in the end
+        Rig r("backspace");
+        CHECK(press_bksp(r) == "+8 ");
+        std::string out;
+        for (int i = 0; i < 60; ++i) { r.tip[1][4].z = 0.4f * static_cast<float>(i); out += r.frame(); }
+        CHECK(out == "-8 ");
+    }
+    {  // a quick tap, over before the model names it
+        Rig r("backspace");
+        r.frame();
+        r.tip[1][4] = {135, -38, 0};
+        r.frame();
+        r.tip[1][4].z = 15;
+        CHECK(r.frame(bksp) == "8 ");
+    }
+    {  // typed again, typing something else, sliding away
+        Rig r("backspace");
+        CHECK(press_bksp(r) == "+8 ");
+        r.frame();
+        CHECK(r.frame(bksp) == "-8 +8 ");
+        CHECK(r.frame(a) == "-8 65 ");
+        r.frame();
+        CHECK(r.frame(bksp) == "+8 ");
+        r.tip[1][4].y -= 30;  // sideways, it's a swipe
+        CHECK(r.frame() == "" && r.frame() == "-8 ");
+    }
+    {  // the hand goes: let go after 100 ms; both gone, or the keyboard moved: at once
+        Rig r("backspace");
+        CHECK(press_bksp(r) == "+8 ");
+        r.h[1].present = false;
+        CHECK(r.frame() == "" && r.frame() == "" && r.frame() == "");
+        CHECK(r.frame() == "-8 ");
+        Rig r2("backspace");
+        press_bksp(r2);
+        r2.k.lost();
+        CHECK(r2.keys() == "-8 ");
+        Rig r3("backspace");
+        press_bksp(r3);
+        r3.k.set_board(r3.b);
+        CHECK(r3.keys() == "-8 ");
+    }
+    {  // arrows (their place isn't known): the right hand's finger that came down
+        Rig r("arrows");
+        r.frame();
+        r.tip[1][3] = {170, 40, 0};
+        r.frame();
+        CHECK(r.frame(right) == "+39 ");
+        r.tip[1][3].z = 15;
+        CHECK(r.frame() == "" && r.frame() == "-39 ");
+    }
+    {  // an arrow pressed by a finger that was still sliding in: held where it ends up
+        Rig r("arrows");
+        r.frame();
+        r.tip[1][3] = {130, 40, 0};
+        r.frame();
+        r.tip[1][3] = {165, 40, -1};
+        CHECK(r.frame(right) == "+39 ");
+        for (int i = 0; i < 20; ++i) CHECK(r.frame() == "");
+    }
+    {  // the keyboard moved to the desk's height with a key down: still held, and lifting still lets go
+        Rig r("backspace");
+        CHECK(press_bksp(r) == "+8 ");
+        r.k.shift_height(12);
+        for (int i = 0; i < 10; ++i) CHECK(r.frame() == "");
+        r.tip[1][4].z = 14;
+        CHECK(r.frame() == "" && r.frame() == "-8 ");
+    }
+    {  // games: W and D together, each let go by its own finger
+        Rig r("all");
+        r.frame();
+        r.tip[0][3] = {-71, -19, 0};
+        r.frame();
+        CHECK(r.frame(w) == "+87 ");
+        r.tip[0][1] = {-47, 0, 0};
+        r.frame();
+        CHECK(r.frame(d) == "+68 ");
+        r.tip[0][3].z = 15;
+        CHECK(r.frame() == "" && r.frame() == "-87 ");
+        r.tip[0][1].z = 15;
+        CHECK(r.frame() == "" && r.frame() == "-68 ");
+        CHECK(r.frame(sym_of(32)) == "32 ");  // Space is a tap even so (a resting thumb held it down)
+        KeyboardSettings both;
+        CHECK(fht::parse_hold("all, space", both) && both.hold_all && both.hold == std::vector<int>{32});
+    }
+    {  // off
+        Rig r("off");
+        CHECK(press_bksp(r) == "8 ");
+    }
+}
+
+// Keeping the keyboard at the desk's height.
+static void test_keyboard_desk() {
+    using SK = SurfaceKeyboard;
+    constexpr float desk = 0.75f;
+    auto two = [](float tips_y, bool curled, SK::Hand h[2], float aside = 0) {  // both hands, fingertips at this height; curled: home row
+        for (int s = 0; s < 2; ++s) {
+            h[s].present = true;
+            h[s].confidence = 0.9f;
+            h[s].lm = flat_hand_room(tips_y, 0, false, s ? 0.10f : -0.10f);
+            if (s == 0)  // a left hand is the mirror image
+                for (Vec3& p : h[s].lm) p.x = -0.10f - (p.x + 0.10f);
+            if (curled)
+                for (int f = 0; f < 4; ++f) h[s].lm[9 + 3 * f].y += 0.025f;
+            for (Vec3& p : h[s].lm) p.x += aside;  // not a long rest, which would place it again
+            for (int p = 0; p < 15; ++p) h[s].pts[p] = h[s].lm[p / 3];
+        }
+    };
+    struct Rig {
+        SK k;
+        SK::Hand h[2];
+        int64_t t = 1'000'000'000;
+        Rig() {
+            k.set_runner([](const float*, const float*, float* out, SK::State&) { std::fill_n(out, SK::kKeys + 4, 0.0f); out[0] = 10; return true; });
+        }
+        void frame() {
+            for (int s = 0; s < 2; ++s) k.watch_desk(t, s, h[s].lm);
+            k.push(t, h, Pose{});
+            t += 28'000'000;
+        }
+        float y() const { return k.board().origin.y * 1000; }
+    };
+    // Where the fingertips press is the desk: the keyboard follows, up and down, and stays there after two odd ones.
+    for (float off : {12.0f, -8.0f}) {
+        Rig r;
+        for (int i = 0; i < 45; ++i) { two(desk + 0.007f, false, r.h); r.frame(); }
+        const float y = r.y();
+        r.k.shift_height(off);
+        bool press = false;
+        r.k.set_runner([&](const float*, const float*, float* out, SK::State&) {
+            std::fill_n(out, SK::kKeys + 4, 0.0f);
+            out[press ? 1 : 0] = 10;  // Space
+            return true;
+        });
+        auto type = [&](int n, float at) {
+            for (int i = 0; i < n * 14; ++i) {
+                two(at + (i % 14 < 5 ? 0.0f : 0.012f), true, r.h, i / 14 % 2 * 0.02f);
+                press = i % 14 == 3;
+                r.frame();
+            }
+        };
+        type(20, desk + 0.007f);
+        CHECK(std::fabs(r.y() - y) < 4.1f && r.k.placements == 1);
+        const float settled = r.y();
+        type(2, desk - 0.015f);
+        type(20, desk + 0.007f);
+        CHECK(r.y() == settled);
+    }
+    {  // a hand on each thigh, level and flat: too far apart for a keyboard
+        Rig r;
+        for (int i = 0; i < 90; ++i) {
+            two(desk + 0.007f, false, r.h);
+            const float more = 0.17f - length(r.h[0].lm[0] - r.h[1].lm[0]);
+            for (Vec3& p : r.h[1].lm) p.x += more;
+            r.frame();
+        }
+        CHECK(!r.k.board().valid && r.k.rest_check.find("thumbs 170 mm apart (<= 150)") != std::string::npos);
+        for (int i = 0; i < 45; ++i) { two(desk + 0.007f, false, r.h); r.frame(); }
+        CHECK(r.k.board().valid);
+    }
+    {  // hands coming down slowly, still flat: placed on the desk, not on the way
+        Rig r;
+        for (int i = 0; i < 130; ++i) { two(desk + 0.007f + std::max(0.0f, 0.040f - 0.0006f * i), false, r.h); r.frame(); }
+        CHECK(r.k.board().valid && std::fabs(r.y() - 757) < 3);
+        CHECK(r.k.placements == 1);
+    }
+    {  // hovering 20 mm over the desk for a second places it too high; typing pulls it down
+        Rig r;
+        for (int i = 0; i < 45; ++i) { two(desk + 0.027f, false, r.h); r.frame(); }
+        CHECK(r.k.board().valid && std::fabs(r.y() - 777) < 1);
+        for (int i = 0; i < 200; ++i) { two(desk + (i % 9 < 5 ? 0.004f : 0.016f), true, r.h); r.frame(); }
+        CHECK(r.y() > 750 && r.y() < 763);
+        CHECK(r.k.placements == 1);
+        const float y = r.y();
+        for (int i = 0; i < 300; ++i) { two(desk + (i % 9 < 5 ? 0.004f : 0.016f), true, r.h); r.frame(); }
+        CHECK(r.y() == y);  // and stays
+    }
+    {  // placed right: typing, curled rests, odd wrong poses, hovering and hands under the desk leave it alone
+        Rig r;
+        for (int i = 0; i < 45; ++i) { two(desk + 0.007f, false, r.h); r.frame(); }
+        const float y = r.y();
+        for (int i = 0; i < 400; ++i) { two(desk + (i % 40 == 7 ? -0.02f : i % 9 < 5 ? 0.001f : 0.016f), true, r.h); r.frame(); }
+        for (int i = 0; i < 200; ++i) { two(desk + 0.002f, true, r.h); r.frame(); }
+        for (int i = 0; i < 200; ++i) { two(desk + 0.060f, true, r.h, i / 40 % 2 * 0.02f); r.frame(); }
+        for (int i = 0; i < 200; ++i) { two(desk - 0.080f, true, r.h, i / 40 % 2 * 0.02f); r.frame(); }
+        CHECK(r.y() == y);
+        // Too low by 12 mm: resting flat for a second lifts it, without placing it again.
+        r.k.shift_height(12);
+        for (int i = 0; i < 45; ++i) { two(desk + 0.007f, false, r.h); r.frame(); }
+        CHECK(std::fabs(r.y() - y) < 1 && r.k.placements == 1);
+        // Flat hands tracked 17 mm higher than typing ones (the Frame, 2026-12-22): once typing has shown where the desk
+        // is, they don't pull the keyboard up again.
+        Rig q;
+        for (int i = 0; i < 45; ++i) { two(desk + 0.022f, false, q.h); q.frame(); }
+        for (int i = 0; i < 200; ++i) { two(desk + (i % 9 < 5 ? 0.0f : 0.016f), true, q.h); q.frame(); }
+        const float typing = q.y();
+        CHECK(typing < 760);
+        for (int i = 0; i < 60; ++i) { two(desk + 0.022f, false, q.h); q.frame(); }
+        CHECK(q.y() == typing && q.k.placements == 1);
+        // At the keyboard (typing, hovering just above, on the touchpad beside it) or not: raised, off the desk's edge.
+        auto at = [&](float up, float aside, float back, bool was) {
+            SK::Landmarks lm = r.h[0].lm;
+            two(r.k.board().origin.y + up, true, r.h);
+            lm = r.h[0].lm;
+            for (Vec3& p : lm) p = p + Vec3{aside, 0, back};
+            return r.k.hand_at(lm, was);
+        };
+        CHECK(at(0, 0, 0, false) && at(0.04f, 0, 0, false) && at(0, 0.30f, 0, false));
+        CHECK(!at(0.12f, 0, 0, true) && !at(0, 0.60f, 0, true) && !at(0, 0, 0.25f, true));
+        CHECK(!at(0.075f, 0, 0, false) && at(0.075f, 0, 0, true));  // a little slack on the way out
+    }
+}
+
+// Pressing Space or Backspace and sliding: the text cursor moves, words are highlighted.
+static void test_keyboard_swipes() {
+    using SK = SurfaceKeyboard;
+    struct Rig {
+        SK k;
+        SK::Hand h[2];
+        int64_t t = 1'000'000'000;
+        int types = 0;  // the key code the model names now
+        std::string out;
+        explicit Rig(const KeyboardSettings& s = {}) {
+            k.configure(s);
+            k.set_runner([this](const float*, const float*, float* o, SK::State&) {
+                std::fill_n(o, SK::kKeys + 4, 0.0f);
+                for (int i = 0; i < SK::kKeys; ++i)
+                    if (SK::alphabet()[i] == types) o[i] = 10;
+                o[SK::kKeys] = o[SK::kKeys + 2] = 10;  // Shift and Alt off
+                return true;
+            });
+            SK::Board b;
+            b.valid = true;
+            b.origin = {0, 0.75f, 0}, b.x = {1, 0, 0}, b.y = {0, 0, 1}, b.z = {0, -1, 0};
+            k.set_board(b);
+        }
+        void frame(float x, float y, float z) {  // the right thumb, mm on the keyboard; the other fingers above it
+            h[1].present = true;
+            h[1].confidence = 0.9f;
+            for (int p = 0; p < 15; ++p) h[1].pts[p] = {(x + (p < 3 ? 0 : 30.0f)) * 1e-3f, 0.75f - (p < 3 ? z : -60.0f) * 1e-3f, y * 1e-3f};
+            for (int i = 0; i < 21; ++i) h[1].lm[i] = h[1].pts[i % 15];
+            k.push(t, h, Pose{});
+            t += 30'000'000;
+            const std::vector<SK::Key> keys = k.take();
+            k.sent(keys);
+            for (const SK::Key& e : keys) {
+                const char* n = e.vk == 8 ? "B" : e.vk == 32 ? "_" : e.vk == 37 ? "<" : e.vk == 39 ? ">" : e.vk == 17 ? "C" : e.vk == 16 ? "S" : "a";
+                out += std::string(e.kind == SK::Key::kDown ? "+" : e.kind == SK::Key::kUp ? "-" : "") + n;
+            }
+        }
+        void press(int vk, float x, float y) {
+            for (int i = 0; i < 8; ++i) frame(x, y, -20);
+            for (int i = 0; i < 3; ++i) frame(x, y, 0);
+            types = vk;
+            frame(x, y, 0);
+            types = 0;
+            for (int i = 0; i < 6; ++i) frame(x, y, 0);
+        }
+        void slide(float x0, float x1, float y, float mm_s, float z = 0) {
+            const int n = std::max(1, static_cast<int>(std::fabs(x1 - x0) / (mm_s * 0.03f)));
+            for (int i = 1; i <= n; ++i) frame(x0 + (x1 - x0) * i / n, y, z);
+        }
+        void lift(float x, float y) {
+            for (int i = 1; i < 8; ++i) frame(x - 4.0f * i, y, -6.0f * i);  // off to the side, as thumbs do
+        }
+        std::string take() {
+            std::string s;
+            s.swap(out);
+            return s;
+        }
+    };
+    auto count = [](const std::string& s, char c) { return std::count(s.begin(), s.end(), c); };
+    {  // along the space bar and back: the Space is taken back, and lifting moves nothing
+        Rig r;
+        r.press(32, 0, 40);
+        CHECK(r.take() == "_");
+        r.slide(0, 50, 40, 90);
+        std::string s = r.take();
+        CHECK(s[0] == 'B' && count(s, '>') >= 7 && count(s, '>') <= 10 && !count(s, '<'));
+        CHECK(r.k.held_vk() == 32);
+        const auto there = count(s, '>');
+        r.slide(50, 20, 40, 90);
+        s = r.take();
+        CHECK(count(s, '<') >= 9 && count(s, '<') <= 10 && !count(s, '>') && there > 0);
+        r.lift(20, 40);
+        CHECK(r.take().empty() && r.k.held_vk() == 0);
+        r.press('A', 0, 0);  // and typing goes on
+        CHECK(r.take() == "a");
+    }
+    {  // far enough to start, but it ends there: the cursor hasn't moved, so it was a Space
+        Rig r;
+        r.press(32, 0, 40);
+        r.slide(0, 23, 40, 200);
+        r.frame(24, 40, 0);
+        CHECK(r.k.held_vk() == 32);
+        r.lift(24, 40);
+        CHECK(r.take() == "_");
+    }
+    {  // Backspace tapped, the finger already lifting on its way back: nothing is highlighted
+        Rig r;
+        r.press(8, 137, -38);
+        r.frame(137, -38, 7);
+        for (float x : {131.0f, 122.0f, 115.0f, 107.0f, 98.0f}) r.frame(x, -36, -2);
+        CHECK(r.take() == "+B-B");
+    }
+    {  // one frame far off is a glitch
+        Rig r;
+        r.press(32, 0, 40);
+        r.frame(40, 40, 0);
+        r.frame(0, 40, 0);
+        CHECK(r.take() == "_");
+    }
+    {  // not a swipe: a slow drift, a short slide, a thumb leaving the bar, a lifted one
+        Rig r;
+        r.press(32, 0, 40);
+        r.slide(0, 45, 40, 7);
+        CHECK(r.take() == "_");
+        Rig q;
+        q.press(32, 0, 40);
+        q.slide(0, 17, 40, 100);
+        CHECK(q.take() == "_");
+        Rig u;
+        u.press(32, 0, 40);
+        for (int i = 1; i <= 10; ++i) u.frame(3.0f * i, 40 - 2.5f * i, 0);
+        CHECK(u.take() == "_");
+        Rig w;
+        w.press(32, 0, 40);
+        w.slide(0, 40, 40, 100, -15);
+        CHECK(w.take() == "_");
+    }
+    {  // Backspace: goes up, then a word per 12 mm; back again, fewer; back at the start, none
+        Rig r;
+        r.press(8, 137, -38);
+        CHECK(r.take() == "+B");
+        r.slide(137, 95, -38, 100);
+        std::string s = r.take();
+        CHECK(s == "-B+C+S<-S-C+C+S<-S-C+C+S<-S-C");
+        r.types = 187;  // passing over the number row types nothing
+        r.frame(97, -38, 0);
+        r.types = 0;
+        CHECK(count(r.take(), 'a') == 0);
+        r.slide(97, 137, -38, 100);
+        s = r.take();
+        CHECK(s.size() > 1 && s.back() == '>' && s[s.size() - 2] == 'C');  // a plain right arrow drops the highlight
+        r.press(8, 137, -38);  // sliding right isn't a swipe
+        r.take();
+        r.slide(137, 158, -38, 100);
+        CHECK(count(r.take(), 'C') == 0);
+    }
+    {  // a word: typed on lifting, a space between two, Backspace takes the last one back
+        Rig r;
+        std::string next = "it's", other;
+        size_t points = 0;
+        r.k.set_word_reader([&](const std::vector<SK::Tip>& p) {
+            points = p.size();
+            std::vector<std::string> words;
+            for (const std::string& w : {next, other})
+                if (!w.empty()) words.push_back(w);
+            return words;
+        });
+        auto swipe = [&](float to) {
+            r.press('A', -80, 0);
+            r.slide(-80, to, 0, 200);
+            const std::string before = r.take();
+            CHECK((r.k.swiping() != nullptr) == (to == 0));  // the trail: only once it's long enough for a word
+            CHECK(to != 0 || std::fabs(r.k.swiping()->back().mm.x - to) < 8);
+            r.lift(to, 0);
+            CHECK(!r.k.swiping());
+            return before;
+        };
+        CHECK(swipe(0) == "a");  // its first letter shows meanwhile
+        CHECK(r.take() == "Baaaa" && points > 10);
+        next = "i'm";
+        CHECK(swipe(0) == "a");
+        CHECK(r.take() == "B_+Sa-Saa");
+        r.press(8, 137, -38);
+        CHECK(r.take() == "BBBB");
+        r.press('A', -80, 0);  // typed after a swiped word: no space, so an s can be added
+        r.lift(-80, 0);
+        CHECK(r.take() == "a");
+        CHECK(swipe(0) == "a" && r.take()[1] == '_');  // ...but one before the next swiped word
+        r.k.cursor_moved();
+        CHECK(swipe(0) == "a" && r.take()[1] != '_');  // elsewhere: who knows what's before it
+        // Corrected by hand, back to the space before it: that's enough space.
+        CHECK(swipe(0) == "a" && r.take() == "B_+Sa-Saa");
+        r.press('A', -80, 0);
+        for (int i = 0; i < 4; ++i) r.press(8, 137, -38), r.lift(137, -38);
+        r.take();
+        CHECK(swipe(0) == "a" && r.take()[1] != '_');
+        r.press(32, 0, 40);  // and after a space
+        r.lift(0, 40);
+        r.take();
+        CHECK(swipe(0) == "a" && r.take()[1] != '_');
+        CHECK(swipe(-50) == "a" && r.take().empty());  // too short
+        next.clear();
+        CHECK(swipe(0) == "a" && r.take().empty());  // no word fits: the letter stays
+        next = "at";
+        auto named = [&](float to) {  // the model names another key on the way
+            r.press('A', -80, 0);
+            r.slide(-80, -40, 0, 300);
+            r.types = 'D';
+            r.frame(-40, 0, 0);
+            r.types = 0;
+            r.slide(-40, to, 0, 300);
+            r.lift(to, 0);
+            return r.take();
+        };
+        CHECK(named(-15) == "aa");    // a short slide to it: typing
+        CHECK(named(60) == "aB_aa");  // going on: a word turns there
+        r.k.cursor_moved();
+        r.press('A', -80, 0);  // the tracked height wanders; it isn't a lift
+        r.slide(-80, -40, 0, 200, -4);
+        r.slide(-40, 0, 0, 200, -11);
+        r.slide(0, 40, 0, 200, 2);
+        CHECK(r.take() == "a" && r.k.swiping());
+        r.lift(40, 0);
+        CHECK(r.take() == "Baa" && r.k.suggestions().empty());
+        // Other words it may have been, above the keys: a tap swaps the word, another swaps it back.
+        other = "ate";
+        CHECK(swipe(0) == "a" && r.take() == "B_aa");
+        CHECK(r.k.suggestions() == std::vector<std::string>{"ate"});
+        const auto cell = keyboardview::suggestion_area(0);
+        auto tap = [&](float x) {
+            for (int i = 0; i < 8; ++i) r.frame(x, cell.y, -20);
+            r.types = '5';  // what Meta's model makes of it
+            for (int i = 0; i < 6; ++i) r.frame(x, cell.y, 0);
+            r.types = 0;
+            for (int i = 0; i < 8; ++i) r.frame(x, cell.y, -20);
+            return r.take();
+        };
+        CHECK(tap(cell.x) == "BBaaa" && r.k.suggestions() == std::vector<std::string>{"at"});
+        CHECK(tap(cell.x + cell.w) == "");  // nothing there
+        CHECK(tap(cell.x) == "BBBaa");
+        r.press(8, 137, -38);
+        CHECK(r.take() == "BBB" && r.k.suggestions().empty());  // the word and its space
+        r.k.offer({"teh", "ten"});  // autocorrect's: only says which
+        CHECK(tap(cell.x + cell.w) == "" && r.k.picked() == 1 && r.k.picked() == -1);
+    }
+    {  // switched off, or every key can be held
+        KeyboardSettings off;
+        off.swipe_space = false;
+        Rig r(off);
+        r.press(32, 0, 40);
+        r.slide(0, 50, 40, 90);
+        CHECK(r.take() == "_");
+        KeyboardSettings all;
+        all.hold_all = true;
+        Rig q(all);
+        q.press(32, 0, 40);
+        q.slide(0, 50, 40, 90);
+        CHECK(q.take() == "_");
+    }
+}
+
+// A word traced over the keys: which one, and how it's typed.
+static void test_swiped_words() {
+    SwipeWords w;
+    std::string e;
+    CHECK(!w.load("/nonexistent", FHT_WORDS, "", e) && !e.empty() && !w.loaded());
+    CHECK(w.load(FHT_SWIPE_MODEL, FHT_WORDS, "Lumince, minty", e) && w.loaded());
+    auto trace = [](const std::string& word) {  // from key to key at 200 mm/s, a little off
+        std::vector<SwipeWords::Point> p;
+        float ms = 0;
+        for (char c : word)
+            for (const keyboardview::Key& k : keyboardview::kKeys) {
+                if (k.vk != c - 'a' + 'A') continue;
+                const SwipeWords::Point to{k.x + (k.vk % 3 - 1) * 3.0f, k.y + (k.vk % 5 - 2) * 2.0f, 0};
+                const SwipeWords::Point from = p.empty() ? to : p.back();
+                const int n = std::max(1, static_cast<int>(std::hypot(to.x - from.x, to.y - from.y) / 6));
+                for (int i = 1; i <= n; ++i) p.push_back({from.x + (to.x - from.x) * i / n, from.y + (to.y - from.y) * i / n, ms += 30});
+            }
+        return p;
+    };
+    for (const char* word : {"the", "hello", "keyboard", "quick", "steam", "typing", "because", "lumince", "tomorrow"}) {
+        const auto got = w.read(trace(word));
+        if (got.empty() || got[0] != word) std::printf("  swiped \"%s\", read \"%s\"\n", word, got.empty() ? "" : got[0].c_str());
+        CHECK(!got.empty() && got[0] == word);
+    }
+    const auto dont = w.read(trace("dont"));
+    CHECK(!dont.empty() && dont[0] == "don't");
+    CHECK(w.read({}).empty() && w.read({{0, 0, 0}}).empty());
+}
+
+// A hand typing on the desk: tracked and drawn as ever, but it points and pinches nothing.
+static void test_quiet_hand() {
+    HandFrame f;
+    f.hand = flat_hand(Side::Right, {0.1f, -0.3f, -0.4f}, 0);
+    f.pinch[0] = 1;
+    f.grip = 1;
+    f.buttons = wire::kIndexPinch | wire::kGrip;
+    f.gestures = wire::kThumbTap;
+    wire::Packet p = make_packet({}, f, 1, 1);
+    const wire::Hand was = p.hands[1];
+    quiet_hand(p.hands[1]);
+    const wire::Hand& h = p.hands[1];
+    CHECK(h.tracked && !h.buttons && !h.gestures && h.pinch[0] == 0 && h.grip == 0);
+    const Vec3 dir = rotate(Quat{h.aim.qw, h.aim.qx, h.aim.qy, h.aim.qz}, {0, 0, -1});
+    CHECK(dir.y < -0.999f);
+    CHECK(h.aim.px == was.aim.px && h.aim.py < was.aim.py - 50);  // out of sight under the floor
+    CHECK(std::memcmp(h.joints, was.joints, sizeof(h.joints)) == 0);
+}
+
+#ifdef __linux__
+// A settings change is seen at once, also when the file is replaced (as the settings page saves).
+static void test_file_watch() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("fht_watch_" + std::to_string(::getpid()));
+    fs::create_directories(dir);
+    { std::ofstream(dir / "driver.txt") << "a = 1\n"; }
+    FileWatch w(dir / "driver.txt");
+    CHECK(w.ok() && !w.changed());
+    { std::ofstream(dir / "other.txt") << "x\n"; }
+    CHECK(!w.changed());
+    { std::ofstream(dir / "driver.txt") << "a = 2\n"; }
+    CHECK(w.changed() && !w.changed());
+    { std::ofstream(dir / "driver.tmp") << "a = 3\n"; }
+    fs::rename(dir / "driver.tmp", dir / "driver.txt");
+    CHECK(w.changed() && !w.changed());
+    fs::remove_all(dir);
+}
+#endif
+
+static void test_surface_touchpad() {
+    TouchpadSettings ts;
+    // Input row: landmarks in the touchpad's frame (mm), confidence, hand scale, features.
+    SurfaceTouchpad::Surface surf;  // the desk's top, below the palm center
+    surf.valid = true;
+    surf.origin = {flat_hand_room(0.75f, 8)[20].x, 0.751f, flat_hand_room(0.75f, 8)[20].z};
+    surf.x = {1, 0, 0}, surf.y = {0, 0, -1}, surf.z = {0, 1, 0};
+    float f128[128];
+    for (int i = 0; i < 128; ++i) f128[i] = 0.01f * i;
+    float in[SurfaceTouchpad::kInput], inl[SurfaceTouchpad::kInput];
+    SurfaceTouchpad::Landmarks lm = flat_hand_room(0.75f, 20);
+    SurfaceTouchpad::features(surf, lm, false, 0.9f, f128, in);
+    SurfaceTouchpad::features(surf, lm, true, 0.9f, nullptr, inl);
+    CHECK(std::fabs(in[3 * 1 + 2] + 19) < 0.01f);                   // index tip 19 mm above the desk: z points down
+    CHECK(std::fabs(in[3 * 1 + 1] + 120) < 0.01f);                  // 12 cm ahead of the palm center: y towards you
+    CHECK(std::fabs(in[3 * 1 + 0] + 25) < 0.01f && std::fabs(inl[3] - 25) < 0.01f);  // left hand: x mirrored
+    CHECK(in[63] == 0.9f && in[64] == 1.0f && in[65 + 5] == f128[5] && inl[65 + 5] == 0);
+
+    // Once it's placed the runner sees each frame near the desk, and the state carries over.
+    SurfaceTouchpad tp;
+    tp.configure(ts);
+    int calls = 0;
+    float conf_seen = -1;
+    tp.set_runner([&](const float* x, float* out, SurfaceTouchpad::State& st) {
+        ++calls;
+        conf_seen = x[63];
+        st.k[0] += 1;  // shows whether the state came back
+        for (int i = 0; i < 20; ++i) out[i] = 0;
+        out[5] = st.k[0] > 100 ? 0.9f : 0.1f;  // index contact
+        return true;
+    });
+    int64_t t = 1'000'000'000;
+    for (int i = 0; i < 60; ++i, t += 33'000'000) tp.push(t, flat_hand_room(0.75f, 8), 0.8f, f128);
+    CHECK(!tp.surface().valid && calls == 0);  // resting doesn't place it: the keyboard does
+    tp.set_surface(surf);
+    tp.push(t, flat_hand_room(0.75f, 8), 0.8f, f128);
+    CHECK(calls == 1 && conf_seen == 0.8f);
+    int before = calls;
+    for (int i = 0; i < 5; ++i, t += 33'000'000) tp.push(t, flat_hand_room(0.75f, 20), 0.8f, f128);
+    CHECK(calls == before + 5);
+    tp.push(t, flat_hand_room(0.75f + 0.5f, 20), 0.8f, f128);  // hand lifted far off the desk: not run
+    CHECK(calls == before + 5 && !tp.running());
+    auto beside = [&](float mm) {  // on the desk, that far to the right of it
+        SurfaceTouchpad::Landmarks l = flat_hand_room(0.75f, 20);
+        for (Vec3& p : l) p.x += mm * 0.001f;
+        tp.push(t, l, 0.8f, f128);
+        return tp.running();
+    };
+    CHECK(beside(200) && calls == before + 6 && !beside(350) && calls == before + 6);  // resting elsewhere on the desk: not run
+    // The model's axes both ways: its contact and its speed (y towards you, mm/s) come back as a touch that moves the
+    // pointer right and up; a finger the model calls lifted touches nothing, however low it's tracked.
+    {
+        SurfaceTouchpad g;
+        TouchpadSettings fixed = ts;
+        fixed.steady_mm_s = 0;
+        fixed.smooth_ms = 0;
+        g.configure(fixed);
+        float contact = 0.95f;
+        g.set_runner([&](const float*, float* out, SurfaceTouchpad::State&) {
+            std::fill_n(out, 20, 0.0f);
+            out[5] = contact, out[6] = 100, out[7] = -50;
+            return true;
+        });
+        g.set_surface(surf);
+        for (int i = 0; i <= 20; ++i) g.push(1'000'000'000 + i * 30'000'000LL, flat_hand_room(0.75f, 8), 0.8f, f128);
+        const SurfaceTouchpad::Mouse m = g.take();  // 0.6 s: 60 mm right, 30 mm away, the hand's own landmarks still
+        CHECK(std::abs(m.dx - 60 * ts.gain) <= 1 && std::abs(m.dy + 30 * ts.gain) <= 1 && m.left.empty());
+        contact = 0.02f;
+        for (int i = 21; i <= 30; ++i) g.push(1'000'000'000 + i * 30'000'000LL, flat_hand_room(0.75f, 2), 0.8f, f128);
+        CHECK(!g.touching[1] && !g.take().any());
+    }
+
+    // Steadying and gliding, at the default settings: the model's speeds in, pointer pixels and 120ths of wheel steps out.
+    {
+        struct Pad {
+            SurfaceTouchpad g;
+            int64_t u = 1'000'000'000;
+            int x = 0, wheel = 0, clicks = 0;
+            int64_t dt = 30'000'000;
+            Pad() { g.configure(TouchpadSettings{}); }
+            void run(int frames, float index, float middle, float vx, float vy) {
+                for (int i = 0; i < frames; ++i, u += dt) {
+                    g.gesture(u, {0, index, middle, 0}, {{{0, 0}, {vx, vy}, {vx, vy}, {0, 0}}});
+                    const SurfaceTouchpad::Mouse m = g.take(u);
+                    x += m.dx, wheel += m.wheel, clicks += m.left_clicks + m.right_clicks;
+                }
+            }
+        };
+        const float gain = TouchpadSettings{}.gain;
+        Pad p;  // slide, then rest with a tremor of 2 mm/s: the pointer stays put
+        p.run(20, 1, 0, 120, 0);
+        CHECK(p.x > 0.9f * 72 * gain && p.x < 72 * gain);
+        p.run(5, 1, 0, 0, 0);
+        p.x = 0;
+        p.run(33, 1, 0, 2, 0);
+        CHECK(p.x <= 2);
+        p.run(20, 0, 0, 0, 0);  // lifted from rest: no glide
+        CHECK(p.x <= 2 && !p.g.gliding() && p.clicks == 0);
+        p.run(10, 1, 0, 150, 0);  // a flick: rolls on, slower and slower, about 150 mm/s x 0.3 s further
+        p.x = 0;
+        p.run(10, 0, 0, 0, 0);
+        const int first = p.x;
+        p.run(60, 0, 0, 0, 0);
+        CHECK(first > 0.5f * p.x && p.x > 0.8f * 45 * gain && p.x < 45 * gain && !p.g.gliding());
+        p.run(10, 1, 0, 150, 0);  // touching stops it, and that tap isn't a click; the next one is
+        p.run(3, 0, 0, 0, 0);
+        CHECK(p.g.gliding());
+        p.x = 0;
+        p.run(4, 1, 0, 0, 0);
+        p.run(3, 0, 0, 0, 0);
+        CHECK(p.x == 0 && p.clicks == 0 && !p.g.gliding());
+        p.run(4, 1, 0, 0, 0);
+        p.run(1, 0, 0, 0, 0);
+        CHECK(p.clicks == 1);
+        {  // coming off: a finger that had stopped rolls a little; that's undone, so a tap lands where the pointer was
+            Pad a;
+            a.run(10, 1, 0, 100, 0);
+            a.run(10, 1, 0, 0, 0);
+            const int aimed = a.x;
+            a.run(3, 1, 0, 20, 0);
+            CHECK(a.x > aimed + 5);
+            a.run(10, 0, 0, 0, 0);
+            CHECK(std::abs(a.x - aimed) <= 1 && a.clicks == 0);
+            a.run(3, 1, 0, 40, 0);  // a hard tap rocks 3.6 mm and back: still a click, at the same spot
+            a.run(3, 1, 0, -35, 0);
+            a.run(1, 0, 0, 0, 0);
+            CHECK(std::abs(a.x - aimed) <= 1 && a.clicks == 1);
+            a.run(20, 0, 0, 0, 0);
+            a.run(3, 1, 0, 60, 0);  // a quick nudge isn't a tap, and a finger still moving keeps all of it
+            a.run(10, 0, 0, 0, 0);
+            CHECK(a.x > aimed + 35 && a.clicks == 1);
+        }
+        for (int64_t dt : {30'000'000, 16'000'000}) {  // the same at 60 Hz, and when it comes off quicker
+            Pad a;
+            a.dt = dt;
+            a.run(static_cast<int>(300'000'000 / dt), 1, 0, 100, 0);
+            a.run(static_cast<int>(300'000'000 / dt), 1, 0, 0, 0);
+            const int aimed = a.x;
+            a.run(static_cast<int>(120'000'000 / dt), 1, 0, 35, 0);
+            CHECK(a.x > aimed + 15);
+            a.run(10, 0, 0, 0, 0);
+            CHECK(std::abs(a.x - aimed) <= 1 && a.clicks == 0);
+        }
+        {  // slow motion whose speed wobbles from frame to frame moves the pointer more evenly than the finger
+            float wobble[2];
+            for (int on = 0; on < 2; ++on) {
+                Pad a;
+                TouchpadSettings t;
+                t.smooth_ms = on ? 150 : 0;
+                a.g.configure(t);
+                a.run(20, 1, 0, 20, 0);
+                int step[2] = {0, 0};
+                for (int i = 0; i < 40; ++i) {
+                    const int before = a.x;
+                    a.run(1, 1, 0, i % 2 ? 12 : 28, 0);
+                    step[i % 2] += a.x - before;
+                }
+                wobble[on] = static_cast<float>(step[0] - step[1]) / static_cast<float>(step[0] + step[1]);
+            }
+            CHECK(wobble[1] < 0.6f * wobble[0]);
+        }
+        {  // the middle finger alone points, taps and flicks just as the index finger does
+            Pad a[2];
+            for (int k = 0; k < 2; ++k) {
+                const float index = k == 0, middle = k == 1;
+                a[k].run(10, index, middle, 100, 0);
+                a[k].run(5, index, middle, 0, 0);
+                a[k].run(5, 0, 0, 0, 0);
+                a[k].run(4, index, middle, 0, 0);
+                a[k].run(20, 0, 0, 0, 0);
+                a[k].run(10, index, middle, 150, 0);
+                a[k].run(60, 0, 0, 0, 0);
+            }
+            CHECK(a[1].x > 300 && a[1].clicks == 1 && a[1].wheel == 0 && a[1].x == a[0].x && a[0].clicks == 1);
+            // After scrolling, a finger that stays down longer doesn't point until it's been up.
+            a[1].run(10, 1, 1, 0, 0);
+            const int x = a[1].x;
+            a[1].run(10, 0, 1, 100, 0);
+            CHECK(a[1].x == x);
+            a[1].run(3, 0, 0, 0, 0);
+            a[1].run(10, 0, 1, 100, 0);
+            CHECK(a[1].x > x + 100);
+        }
+        Pad s;  // two fingers: the page rolls on, also when they leave one after the other; the pointer never moves
+        s.run(10, 1, 1, 0, 120);
+        s.wheel = 0;
+        s.run(1, 0, 1, 0, 0);
+        s.run(80, 0, 0, 0, 0);
+        const float slow = 120 * 0.5f / TouchpadSettings{}.scroll_mm * 120;  // 120 mm/s x 0.5 s, in 120ths of a step
+        CHECK(s.wheel > 0.8f * slow && s.wheel < slow && s.x == 0 && s.clicks == 0);
+        Pad quick;  // twice as fast a flick: more than twice as far
+        quick.run(10, 1, 1, 0, 240);
+        quick.wheel = 0;
+        quick.run(80, 0, 0, 0, 0);
+        CHECK(quick.wheel > 2.5f * s.wheel && quick.wheel < 5 * s.wheel);
+        Pad mac;  // natural_scroll: the other way, the glide too
+        TouchpadSettings natural;
+        natural.natural_scroll = true;
+        mac.g.configure(natural);
+        mac.run(10, 1, 1, 0, 120);
+        const int slid = mac.wheel;
+        mac.run(1, 0, 1, 0, 0);
+        mac.run(80, 0, 0, 0, 0);
+        CHECK(slid < 0 && mac.wheel - slid == -s.wheel);
+    }
+
+    // Gestures, without steadying, smoothing and gliding: each frame's motion in, in mm
+    ts.steady_mm_s = 0;
+    ts.smooth_ms = 0;
+    ts.tap_mm = 6;
+    ts.glide_ms = ts.scroll_glide_ms = 0;
+    auto frame = [](SurfaceTouchpad& g, int64_t ts2, float index, float middle, float x = 0, float y = 0) {
+        const std::array<float, 2> v{x / 0.033f, y / 0.033f};
+        g.gesture(ts2, {0, index, middle, 0}, {{{0, 0}, v, v, {0, 0}}});
+    };
+    {  // tap: a short touch, barely moving -> one click, no pointer motion
+        SurfaceTouchpad g;
+        g.configure(ts);
+        int64_t u = 0;
+        for (int i = 0; i < 4; ++i, u += 33'000'000) frame(g, u, 0.9f, 0, 0.3f);
+        frame(g, u, 0.1f, 0);
+        SurfaceTouchpad::Mouse m = g.take();
+        CHECK(m.left_clicks == 1 && m.left == "d" && m.right_clicks == 0 && m.dx == 0 && m.dy == 0);
+        frame(g, u + 100'000'000, 0.1f, 0);
+        CHECK(!g.take().any());  // could still become a drag
+        frame(g, u + 300'000'000, 0.1f, 0);
+        CHECK(g.take().left == "u");
+    }
+    {  // drag_ms = 0: a click at once
+        TouchpadSettings now = ts;
+        now.drag_ms = 0;
+        SurfaceTouchpad g;
+        g.configure(now);
+        frame(g, 0, 0.9f, 0);
+        frame(g, 33'000'000, 0.1f, 0);
+        CHECK(g.take().left == "du");
+    }
+    {  // tap, touch again and slide: drags with the button down until the finger lifts; a double tap: two clicks
+        for (int how = 0; how < 5; ++how) {
+            SurfaceTouchpad g;
+            g.configure(ts);
+            int64_t u = 0;
+            auto step = [&](float pi, float pm, float x) { frame(g, u, pi, pm, x); u += 33'000'000; };
+            step(0.9f, 0, 0); step(0.9f, 0, 0); step(0.1f, 0, 0); step(0.1f, 0, 0);
+            CHECK(g.take().left == "d");
+            if (how == 0) {
+                step(0.9f, 0, 0); step(0.1f, 0, 0);
+                CHECK(g.take().left == "ud");
+                for (int i = 0; i < 10; ++i) step(0.1f, 0, 0);
+                CHECK(g.take().left == "u");
+                continue;
+            }
+            for (int i = 0; i < 20; ++i) step(0.9f, 0, 1);
+            SurfaceTouchpad::Mouse m = g.take();
+            CHECK(m.left.empty() && m.dx == static_cast<int>(19 * ts.gain));
+            if (how == 1) step(0.1f, 0, 0);
+            if (how == 2) step(0.9f, 0.9f, 0);  // a second finger: scrolling
+            if (how == 3) g.lost();
+            if (how == 4) g.end_gesture();  // off the pad, or a guessed frame
+            CHECK(g.take().left == "u");
+        }
+    }
+    {  // slide right and away: pointer right and up, no click
+        SurfaceTouchpad g;
+        g.configure(ts);
+        int64_t u = 1'000'000'000;
+        for (int i = 0; i < 20; ++i, u += 33'000'000) frame(g, u, 0.9f, 0, 1, 0.5f);
+        frame(g, u, 0.1f, 0);
+        SurfaceTouchpad::Mouse m = g.take();
+        CHECK(m.left_clicks == 0 && std::abs(m.dx - 19 * ts.gain) <= 1 && std::abs(m.dy + 9.5f * ts.gain) <= 1);
+    }
+    {  // two-finger tap -> right click
+        SurfaceTouchpad g;
+        g.configure(ts);
+        int64_t u = 0;
+        for (int i = 0; i < 4; ++i, u += 33'000'000) frame(g, u, 0.9f, 0.9f);
+        frame(g, u, 0.1f, 0.1f);
+        SurfaceTouchpad::Mouse m = g.take();
+        CHECK(m.right_clicks == 1 && m.left_clicks == 0);
+    }
+    {  // taps with two and three fingers, landing and leaving a frame apart
+        struct {
+            std::vector<std::array<float, 4>> down;  // thumb, index, middle, ring
+            int right, middle;
+        } taps[] = {
+            {{{0, 1, 1, 0}, {0, 1, 1, 0}, {0, 1, 1, 0}}, 1, 0},
+            {{{0, 1, 0, 0}, {0, 1, 1, 0}, {0, 1, 1, 0}, {0, 0, 1, 0}}, 1, 0},
+            {{{0, 1, 1, 1}, {0, 1, 1, 1}, {0, 1, 1, 1}}, 0, 1},
+            {{{0, 0, 1, 0}, {0, 1, 1, 0}, {0, 1, 1, 1}, {0, 1, 1, 1}, {0, 1, 0, 0}}, 0, 1},
+            {{{0, 1, 0, 0}, {0, 1, 0, 1}, {0, 1, 1, 1}, {0, 1, 1, 1}, {0, 0, 1, 1}}, 0, 1},
+            {{{0, 0, 1, 0}, {0, 0, 1, 0}, {0, 1, 1, 0}, {0, 1, 1, 0}, {0, 0, 1, 0}, {0, 0, 1, 0}}, 1, 0},  // middle first and last
+            {{{0, 1, 1, 0}, {0, 1, 1, 0}, {0, 1, 1, 0}, {0, 1, 1, 1}}, 1, 0},                 // the ring finger only brushes it
+            {{{0, 1, 0, 0}, {0, 1, 0, 0}, {0, 1, 0, 0}, {0, 1, 0, 0}, {0, 1, 1, 1}}, 0, 0},   // joined late: not a tap
+        };
+        for (const auto& tap : taps) {
+            SurfaceTouchpad g;
+            g.configure(TouchpadSettings{});
+            int64_t u = 1'000'000'000;
+            for (const auto& p : tap.down) g.gesture(u, p, {}), u += 30'000'000;
+            for (int i = 0; i < 20; ++i, u += 30'000'000) g.gesture(u, {}, {});
+            const SurfaceTouchpad::Mouse m = g.take(u);
+            CHECK(m.right_clicks == tap.right && m.middle_clicks == tap.middle && m.left_clicks == 0 && !m.dx && !m.wheel);
+        }
+    }
+    {  // two fingers slide 30 mm away from you -> scroll up (30 - 6 mm held back) / 6 mm = 4 steps
+        SurfaceTouchpad g;
+        TouchpadSettings six = ts;
+        six.scroll_mm = 6;
+        g.configure(six);
+        int64_t u = 1'000'000'000;
+        for (int i = 0; i <= 30; ++i, u += 33'000'000) frame(g, u, 0.9f, 0.9f, 0, 1);
+        frame(g, u, 0.1f, 0.1f);
+        SurfaceTouchpad::Mouse m = g.take();
+        CHECK(std::abs(m.wheel - 4 * 120) <= 1 && m.right_clicks == 0 && m.dx == 0);
+    }
+    {  // scrolling, the model unsure of the middle finger for a frame: goes on
+        SurfaceTouchpad g;
+        g.configure(ts);
+        int64_t u = 0;
+        for (int i = 0; i <= 40; ++i, u += 33'000'000) frame(g, u, 0.9f, i % 12 == 5 ? 0.1f : 0.9f, 0, 1);
+        CHECK(g.take().wheel / 120 >= 4);
+    }
+    {  // as a section of the keyboard: the keyboard's frame (x right, y towards you, z down) -> the touchpad's (z up,
+       // y away from you), centered 108 mm towards you from G/H and the desk offset below the fingertips
+        auto near = [](float x, float y) { return std::fabs(x - y) < 1e-4f; };
+        Vec3 o{0.1f, 0.75f, -0.3f}, kx{1, 0, 0}, ky{0, 0, 1}, kz{0, -1, 0};
+        SurfaceTouchpad::Surface p = SurfaceTouchpad::on_keyboard(o, kx, ky, kz, 0, 108, 7);
+        CHECK(p.valid && near(p.z.y, 1) && near(p.y.z, -1) && near(p.x.x, 1));
+        CHECK(near(p.origin.x, 0.1f) && near(p.origin.y, 0.743f) && near(p.origin.z, -0.192f));
+        CHECK(near(length(cross(p.y, p.z) - p.x), 0));  // still right-handed
+        Vec3 tip = p.origin + Vec3{0.05f, 0.012f, 0.03f};  // 50 mm right, 12 mm up, 30 mm towards you
+        CHECK(SurfaceTouchpad::over(p, tip, 110, 68, 0, 50));
+        CHECK(!SurfaceTouchpad::over(p, tip + Vec3{0.01f, 0, 0}, 110, 68, 0, 50));   // past the right edge...
+        CHECK(SurfaceTouchpad::over(p, tip + Vec3{0.01f, 0, 0}, 110, 68, 20, 50));   // ...within the slack
+        CHECK(!SurfaceTouchpad::over(p, tip + Vec3{0, 0.05f, 0}, 110, 68, 0, 50));   // lifted 62 mm
+        SurfaceTouchpad g;
+        g.configure(ts);
+        g.set_runner([](const float*, float* out, SurfaceTouchpad::State&) { std::fill_n(out, 20, 0.0f); return true; });
+        g.set_surface(p);
+        g.push(61 * 33'000'000LL, flat_hand_room(0.75f, 8), 0.9f, nullptr);
+        CHECK(g.runs == 1);
+        // Off the pad: the model still runs and keeps its memory, but a finger down does nothing until it's on the pad.
+        float memory = 0;
+        g.set_runner([&](const float*, float* out, SurfaceTouchpad::State& st) {
+            memory = st.k[0] += 1;
+            std::fill_n(out, 20, 0.0f);
+            out[5] = 0.9f;
+            return true;
+        });
+        g.set_surface(p);
+        int64_t u = 62 * 33'000'000LL;
+        for (int i = 0; i < 20; ++i, u += 33'000'000) g.push(u, flat_hand_room(0.75f, 8, false, 0.002f * i), 0.9f, nullptr, nullptr, false);
+        CHECK(g.running() && memory == 20 && !g.touching[1] && !g.take().any());
+        g.push(u, flat_hand_room(0.75f, 8), 0.9f, nullptr);
+        CHECK(memory == 21 && g.touching[1]);
+        g.end_gesture();  // a guessed frame: lets go without a click, memory kept
+        CHECK(!g.touching[1] && !g.take().any());
+        g.push(u + 33'000'000, flat_hand_room(0.75f, 8), 0.9f, nullptr);
+        CHECK(memory == 22);
+        g.lost();
+        CHECK(!g.running());
+        g.push(u + 66'000'000, flat_hand_room(0.75f, 8), 0.9f, nullptr);
+        CHECK(memory == 1);  // the hand was gone: a fresh start
+    }
+}
+
 static void test_conf_file() {
     using namespace fht::settings;
     namespace fs = std::filesystem;
@@ -2614,12 +4453,157 @@ static void test_display_velocity() {
     }
 }
 
+// A clip gives back what the tracker got: cameras, head poses and every pixel (rows without their padding).
+static void test_clip_round_trip() {
+    char dir[] = "/tmp/fht_clip_XXXXXX";
+    CHECK(mkdtemp(dir) != nullptr);
+    const char* old = std::getenv("XDG_RUNTIME_DIR");
+    const std::string before = old ? old : "", path = std::string(dir) + "/test.clip";
+    setenv("XDG_RUNTIME_DIR", dir, 1);
+    CameraRig rig;
+    rig.cameras.resize(2);
+    for (int c = 0; c < 2; ++c) {
+        rig.cameras[c].name = c ? "slam_right" : "slam_left";
+        rig.cameras[c].width = 8, rig.cameras[c].height = 4, rig.cameras[c].calibrated = true;
+        rig.cameras[c].kb4.fx = 400 + c;
+        rig.cameras[c].head_from_camera.position = {0.05f * c, 0, 0};
+    }
+    {
+        std::ofstream(clip::request_path()) << "0.5 " << path << "\n";
+        ClipRecorder rec;
+        std::vector<uint8_t> px(2 * 10 * 4);
+        std::string note;
+        for (int i = 0; i < 40; ++i) {  // starts at the 10th set (looks for a request now and then), 0.5 s = 15 sets at 34 ms
+            BackendInput in;
+            in.head_valid = in.motion_valid = true;
+            in.head.position = {0, static_cast<float>(i), 0};
+            for (int c = 0; c < 2; ++c) {
+                uint8_t* p = px.data() + c * 40;
+                for (int k = 0; k < 40; ++k) p[k] = k % 10 < 8 ? static_cast<uint8_t>(i + k + c) : 255;  // 2 bytes padding a row
+                CameraFrame f;
+                f.camera_index = c, f.width = 8, f.height = 4, f.stride = 10, f.data = p;
+                f.timestamp_ns = 1 + i * 34'000'000LL;
+                in.frames.push_back(f);
+            }
+            note = rec.add(rig, in);
+            if (note.find("saved") != std::string::npos) break;
+        }
+        CHECK(note.find("clip: 15 camera moments") == 0);
+    }
+    CameraRig back;
+    ClipReader reader;
+    std::string err;
+    CHECK(reader.open(path, back, err));
+    CHECK(back.cameras.size() == 2 && back.cameras[1].name == "slam_right" && back.cameras[1].kb4.fx == 401 && back.cameras[1].calibrated);
+    BackendInput in;
+    int sets = 0;
+    bool same = true;
+    while (reader.next(in)) {
+        const int i = 9 + sets++;
+        same &= in.head_valid && in.head.position.y == i && in.frames.size() == 2;
+        for (const auto& f : in.frames)
+            for (int y = 0; y < 4; ++y)
+                for (int x = 0; x < 8; ++x) same &= f.data[y * f.stride + x] == static_cast<uint8_t>(i + y * 10 + x + f.camera_index);
+    }
+    CHECK(sets == 15 && same);
+    old ? setenv("XDG_RUNTIME_DIR", before.c_str(), 1) : unsetenv("XDG_RUNTIME_DIR");
+    std::remove(path.c_str());
+    rmdir(dir);
+}
+
+// By ppeau (UmeFrame #22).
+static void test_crop_equalize() {
+    using mediapipe::equalize_gray;
+    const int n = 224;
+    std::vector<uint8_t> flat(n * n, 77), g(n * n), g0;
+    equalize_gray(flat.data(), n);
+    uint8_t f0 = flat[0];
+    bool same = true;
+    for (uint8_t v : flat) same &= v == f0;
+    CHECK(same);  // a flat picture stays flat (no noise blown up into structure)
+    // A dim, low-contrast texture (50-70) next to a bright striped patch: the blob's contrast must grow, the order of
+    // grey levels inside a tile must stay, and nothing may depend on the bright patch's exact level.
+    auto scene = [&](int bright) {
+        for (int y = 0; y < n; ++y)
+            for (int x = 0; x < n; ++x) {
+                int v = 50 + (x * 3 + y * 5) % 21;
+                if (x > 150) v = (y / 6) % 2 ? bright : 40;
+                g[y * n + x] = static_cast<uint8_t>(v);
+            }
+    };
+    auto spread = [&](const std::vector<uint8_t>& im) {
+        int lo = 255, hi = 0;
+        for (int y = 60; y < 110; ++y)
+            for (int x = 20; x < 100; ++x) { lo = std::min<int>(lo, im[y * n + x]); hi = std::max<int>(hi, im[y * n + x]); }
+        return hi - lo;
+    };
+    scene(250);
+    g0 = g;
+    CHECK(spread(g0) == 20);
+    equalize_gray(g.data(), n);
+    CHECK(spread(g) >= 40);  // at least twice the contrast on the dim part
+    bool order = true;
+    for (int y = 60; y < 110; ++y)
+        for (int x = 21; x < 100; ++x) {
+            int d0 = g0[y * n + x] - g0[y * n + x - 1], d1 = g[y * n + x] - g[y * n + x - 1];
+            order &= d0 > 0 ? d1 >= 0 : d0 < 0 ? d1 <= 0 : true;
+        }
+    CHECK(order);
+    std::vector<uint8_t> a = g;
+    scene(200);
+    equalize_gray(g.data(), n);
+    int diff = 0;
+    for (int y = 60; y < 110; ++y)
+        for (int x = 20; x < 60; ++x) diff = std::max(diff, std::abs(a[y * n + x] - g[y * n + x]));
+    CHECK(diff == 0);  // far from the patch: the same whether it's saturated or not
+    std::vector<uint8_t> odd(10 * 10, 5);
+    equalize_gray(odd.data(), 10);  // not a multiple of the grid: left alone
+    CHECK(odd[0] == 5 && odd[99] == 5);
+    std::vector<float> t(n * n * 3);
+    for (int i = 0; i < n * n; ++i) t[3 * i] = t[3 * i + 1] = t[3 * i + 2] = g0[i] / 255.0f;
+    mediapipe::equalize_tensor(t.data(), n);
+    scene(250);
+    equalize_gray(g.data(), n);
+    bool tensor_ok = true;
+    for (int i = 0; i < n * n; ++i) tensor_ok &= std::fabs(t[3 * i] * 255.0f - g[i]) < 0.01f && t[3 * i] == t[3 * i + 2];
+    CHECK(tensor_ok);
+}
+
+// brighten_dark: dark pictures up to the target, at most 4x, bright ones untouched.
+static void test_brighten() {
+    std::vector<float> a = {0.1f, 0.1f, 0.2f, 0.0f}, b = {0.5f, 0.7f}, c = {0.01f, 0.03f}, d = {0, 0};
+    brighten(a.data(), a.size(), 0.2f);
+    CHECK(std::fabs(a[0] - 0.2f) < 1e-6f && std::fabs(a[2] - 0.4f) < 1e-6f && a[3] == 0);
+    brighten(b.data(), b.size(), 0.2f);
+    CHECK(b[0] == 0.5f && b[1] == 0.7f);
+    brighten(c.data(), c.size(), 0.4f);
+    CHECK(std::fabs(c[0] - 0.04f) < 1e-6f && std::fabs(c[1] - 0.12f) < 1e-6f);
+    brighten(d.data(), d.size(), 0.4f);
+    CHECK(d[0] == 0 && d[1] == 0);
+}
+
 int main() {
     test_local_ipv4();
     test_conf_file();
+    test_keyboard_hold();
+    test_touchpad_place();
+    test_autocorrect();
+    test_hand_photo();
+    test_keyboard_look();
+    test_keyboard_desk();
+    test_quiet_hand();
+#ifdef __linux__
+    test_file_watch();
+#endif
+    test_surface_touchpad();
+    test_surface_keyboard();
+    test_small_keyboard();
+    test_keyboard_swipes();
+    test_swiped_words();
     test_pick_pc();
     test_two_hand_pinch();
     test_config();
+    test_config_threads();
     test_tracking_model();
     test_pinch();
     test_meta_pinch();
@@ -2674,6 +4658,9 @@ int main() {
     test_hand_model_glb();
     test_hand_rig();
     test_camtap_stride();
+    test_clip_round_trip();
+    test_crop_equalize();
+    test_brighten();
     if (g_failed) {
         std::printf("%d check(s) failed\n", g_failed);
         return 1;

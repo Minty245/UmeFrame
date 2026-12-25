@@ -79,6 +79,7 @@ struct BackendMotionSample {
 struct BackendOutput {
     std::array<bool, 2> held_sample{};
     std::array<std::optional<BackendMotionSample>, 2> motion;
+    std::array<bool, 2> at_surface{};  // the hand is typing or pointing on the desk: no laser, no pinches from it
     std::array<HandState, 2> hands;   // [0] left, [1] right, joints in the HMD frame
     std::vector<HandState> recovery_candidates;  // internal finder results, in rank order
     // Direct finder boxes whose landmark check failed. The pose model must still confirm them.
@@ -92,6 +93,8 @@ public:
     // Load models; false + message on failure (e.g. model files missing).
     virtual bool init(const CameraRig& rig, const Config& config, std::string& error) = 0;
     virtual BackendOutput process(const BackendInput& in) = 0;
+    // The cameras have stopped (SteamVR restarting, the headset asleep): let go of anything held down for the user.
+    virtual void no_frames() {}
     // Hint for the power plan: true when no hand is being tracked (daemon lowers the frame rate).
     virtual bool idle() const = 0;
 };

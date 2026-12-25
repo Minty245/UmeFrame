@@ -14,10 +14,13 @@ PC games streamed to the Frame with Steam Link.
 - **Pinch to click**: point with the laser and pinch to click, in the SteamVR dashboard and in games.
 - **Controller and hand switching**: pick up a Frame controller and it takes over that hand; put it down and your
   hand takes over again, one hand at a time.
-- **Gestures**: open the dashboard, recenter and toggle passthrough without a controller.
+- **Gestures**: open the dashboard, scroll, recenter and toggle passthrough without a controller.
+- **A keyboard and touchpad on your desk** (with Meta's models): rest your hands on the desk and type, swipe words or
+  move the pointer. [More below](#desk-keyboard-and-touchpad).
 - **A hand you can see**: a hand model drawn over your real hand in the dashboard and SteamVR Home. Use the default
   see-through hand, Valve's glove, The Lab's robot hands (from your own copy), or [your own `.glb`](docs/HAND_MODELS.md).
-- **UmeFrame** in SteamVR Settings on the Frame, with **Tracking**, **Hand model**, and **Gestures** tabs.
+- **Your real hands** instead of a model: cut out of the tracking cameras' pictures, in black and white.
+- **Settings on the Frame**: a page in SteamVR Settings, and the **UmeFrame** app with a picture guide to every gesture.
 
 ## Where it works
 
@@ -68,7 +71,7 @@ UmeFrame doesn't ship any hand tracking model of its own. The installer builds o
 | Models | What they are | Notes |
 |---|---|---|
 | **UmeTrack** (default) | Meta's public research model, [facebookresearch/UmeTrack](https://github.com/facebookresearch/UmeTrack) | Downloaded from Meta's GitHub and built on your PC. CC BY-NC 4.0: non-commercial use only. Always installed, as the fallback. |
-| **Meta's Quest 3 models** | The models Meta's Quest 3 uses | The best tracking, plus thumb swipes and taps. Built on your PC from Quest 3 firmware *you* provide. Nothing of Meta's is in this repo or its downloads. |
+| **Meta's Quest 3 models** | The models Meta's Quest 3 uses | The best tracking, plus thumb swipes and taps, and the desk keyboard and touchpad. Built on your PC from Quest 3 firmware *you* provide. Nothing of Meta's is in this repo or its downloads. |
 
 ## Requirements
 
@@ -100,18 +103,17 @@ In a terminal on the Frame (Desktop Mode's Konsole, or SSH from any computer), t
 Frame part and installs it:
 
 ```bash
-cd ~ && curl -fLO https://github.com/Minty245/UmeFrame/releases/latest/download/frame_install.sh \
-  && curl -fLO https://github.com/Minty245/UmeFrame/releases/latest/download/fht-frame.tar.gz \
-  && bash frame_install.sh install-prebuilt fht-frame.tar.gz; rm -f fht-frame.tar.gz
+cd ~ && curl -fLO https://github.com/Minty245/UmeFrame/releases/latest/download/frame_install.sh && curl -fLO https://github.com/Minty245/UmeFrame/releases/latest/download/fht-frame.tar.gz && bash frame_install.sh install-prebuilt fht-frame.tar.gz; rm -f fht-frame.tar.gz
 ```
 
-Then restart SteamVR on the Frame (or add `--restart-steamvr` to the last line). It keeps your settings and the
+It's one line: copy all of it. Then restart SteamVR on the Frame (or add `--restart-steamvr` right after
+`fht-frame.tar.gz`, before the `;`). It keeps your settings and the
 models you have, so it's the quick way to **update**.
 
 **No PC at all?** The models can be built on the Frame itself, in a few minutes: measured on a Frame, downloads
 included, UmeTrack's took about 1.5 minutes. It needs about 1 GB of downloads the first
 time and ~1.3 GB of space for the build tools. (With a PC, the PC installer does the same and also sets up hands in
-PC games.) The installer offers it on a first install, or add an option to the last line:
+PC games.) The installer offers it on a first install, or add an option in the same place:
 
 - `--build-models umetrack`: UmeTrack's models, from Meta's public release.
 - `--build-models meta --firmware <your firmware archive's base URL>`: Meta's Quest 3 models from firmware you
@@ -134,21 +136,62 @@ Steam Link still need the PC installer.
 | Open palm towards you, pinch and keep holding | Recenter (like holding the Steam button: let go once the indicator is ready) |
 | Both open palms towards you, pinch both, hold still a moment | Toggle passthrough |
 | Thumb swipes (Meta's models) | Scroll |
+| Tap your thumb on the side of your index finger (Meta's models) | Click |
+
+The same with pictures, and only what you have turned on: open **UmeFrame** from your apps on the Frame and pick **Guide**.
 
 **Controllers**: just pick one up. That hand switches to the controller as soon as it moves in your hand, and back
 to your hand a second or two after you put it down and your hand is in view.
+
+### Desk keyboard and touchpad
+
+New, and still experimental. They need **Meta's models**, a hand model that isn't **Off**, and a desk or table.
+
+Rest both hands flat on the desk for a moment and the keyboard appears under them. What you type goes to the Frame as from
+a real keyboard. While your hands are on it they don't point or pinch: lift one about 10 cm (4 in) to get its laser back.
+
+| On the keyboard | What it does |
+|---|---|
+| Pat the desk twice with both hands, then leave them there | Moves the keyboard under them |
+| Press a word's first letter, slide over the others, lift | Types the word (English). Wrong one? Tap another above the keys, or Backspace |
+| Tap Shift twice | Caps Lock |
+| Keep your finger on Backspace, Enter or an arrow | Repeats it |
+| Press the space bar and slide along it | Moves the text cursor |
+| Press Backspace and slide left | Highlights words, to erase or type over |
+
+The **touchpad** is off at first. Turn it on in the **Keyboard** tab, beside the keys, below them, or on
+its own if your desk is small:
+
+| On the touchpad | What it does |
+|---|---|
+| Slide one finger | Moves the pointer |
+| Tap with one, two or three fingers | Click, right click, middle click |
+| Tap, then touch again and slide | Drags |
+| Slide two fingers | Scrolls |
+| Tap "abc" in its corner | Turns it into a small keyboard to swipe words on with one hand. The same corner turns it back |
+
+The **Keyboard** tab is in the **UmeFrame** app (not in SteamVR Settings). It also has themes, colors, key sounds, how
+see-through the keys are, and **Autocorrect** (off at first). Autocorrect can't tell when you're typing a password, so leave
+it off for those.
+
+**Updating from 1.2.0 or older?** Meta's models have to be built once more to add the keyboard. The installer notices and
+offers it: say yes and give it your firmware again. Said no? Run it again any time.
+
+### Settings
 
 On the Frame, open **SteamVR Settings → UmeFrame** in the dashboard.
 
 Navigate between the different sections of the settings page by selecting it from the "Tab" select box at the top of the page.
 
 - **Tracking** - Enable/disable UmeFrame, select a model to use, or tweak tracking parameters.
-- **Hand model** - All settings related to how & when your hands are rendered.
+- **Hand model** - All settings related to how & when your hands are rendered. **Real hands** shows your own hands, with a
+  slider for how much around them you see.
 - **Gestures** - Behavioral tweaks for hand tracking - customize the dashboard, recenter and passthrough gestures, and more.
 
 Most changes apply immediately. Some will ask for confirmation, allowing you to undo the change.
 
-You may also open the standalone **UmeFrame** settings UI from the system dashboard's "+" menu.
+You may also open the standalone **UmeFrame** app from the system dashboard's "+" menu. It has the same settings, plus the
+**Keyboard** and **Guide** tabs.
 
 **Tracking → Tracking frequency** sets how often the cameras capture your hands. Higher frequencies make tracking
 smoother, quicker and use more battery. Will ask for confirmation first.
@@ -182,7 +225,9 @@ predicted hand motion. Frame and PC each default to 50%. At 0%, hands still move
 | Problem | Try |
 |---|---|
 | No hands on the Frame | In **SteamVR Settings → UmeFrame → Tracking**, check **Hand tracking**. Check the tracker's log: `journalctl --user -u fht-trackerd -f` on the Frame. |
+| UmeFrame says "Tracker not running" | Restart the headset (a full restart, not sleep). If it says "No hand models installed", run the [on-headset installer](#installing-or-updating-from-the-frame-itself-no-pc) again and press Enter when it offers to build them. |
 | No hands in PC games | Look in SteamVR's `vrserver.txt` on the PC for lines starting `[fht]`. `[fht] listening on UDP` means the driver loaded; if hands never arrive, check your firewall allows SteamVR on UDP 27870. |
+| The desk keyboard doesn't appear | It needs Meta's models, built with 1.3.0 or newer ([how](#desk-keyboard-and-touchpad)), and a hand model that isn't **Off**. Rest both hands flat and side by side, where the headset sees them. |
 | Babble Frame Runtime loses the PC after a few minutes of streaming | Update Babble Frame Runtime and SteamVR: both have fixed it. |
 | A controller doesn't reach the PC while streaming | Steam Link only shares controllers that are on when streaming starts: turn them on first. Or set **While streaming from a PC, prioritize** to **Controllers** under **Gestures**: controllers can then join any time, but the Frame's own windows need a controller while streaming. |
 | Hands drop out | Light helps: very dark or very bright rooms make tracking harder. Keep your hands in front of you, not low at your sides. |
@@ -205,6 +250,9 @@ It stands on other people's work:
 - **Meta**: [UmeTrack](https://github.com/facebookresearch/UmeTrack) (CC BY-NC 4.0, built on your PC, not shipped), and
   the Quest 3 hand tracking models (built on your PC from your own firmware, not shipped).
 - **Google**: [MediaPipe Hands](https://github.com/google-ai-edge/mediapipe) models (Apache-2.0).
+- **Destin Moss**: the model and word search for swiped words, from [Swipe Keyboard](https://github.com/itsdestin/swipe-keyboard) (MIT).
+- **Wolf Garbe**: [SymSpell](https://github.com/wolfgarbe/SymSpell)'s English word list (MIT), for autocorrect.
+- [BetterFrameKeyboard](https://github.com/hardwaresteam/BetterFrameKeyboard) (MIT): the color themes for the desk keyboard.
 - **Ultraleap**: the GenericHand model (Apache-2.0).
 - **Valve**: the glove model from the SteamVR Unity Plugin (BSD-3-Clause) and the OpenVR SDK headers (BSD-3-Clause).
 - [ONNX Runtime](https://github.com/microsoft/onnxruntime) (MIT), [ncnn](https://github.com/Tencent/ncnn) (BSD-3-Clause),

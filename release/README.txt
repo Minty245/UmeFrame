@@ -36,7 +36,8 @@ Install
   others, a few hundred MB). Each build takes a few minutes and every file is checked against the tested build
   (sha256). The models are kept on this PC (Windows: %LOCALAPPDATA%\frame-hand-tracking, Linux:
   ~/.local/share/frame-hand-tracking-installer), so later updates reuse them (--rebuild to build again). Meta's hold
-  Meta's weights: keep them to yourself.
+  Meta's weights: keep them to yourself. Meta models from before 1.3.0 don't have the desk keyboard: the installer
+  offers to build them again to add it.
 
   On this PC it installs the SteamVR driver PC games get the hands through (Windows:
   %LOCALAPPDATA%\FrameHandTracking\driver\fht, Linux: ~/.local/share/frame-hand-tracking/driver/fht), registers it

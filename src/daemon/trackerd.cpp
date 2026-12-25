@@ -43,7 +43,9 @@
 #include "daemon/auto_camera_rate.h"
 #include "daemon/playtime_profile.h"
 #include "daemon/camtap_source.h"
+#include "output/hand_photo_writer.h"
 #include "daemon/frame_sets.h"
+#include "daemon/clip_file.h"
 #include "daemon/det_recorder.h"
 #include "daemon/head_feed.h"
 #include "daemon/media_topology.h"
@@ -371,8 +373,11 @@ int main(int argc, char** argv) {
     std::atomic<bool> backend_ready{false};
     std::atomic<Clock::duration::rep> last_hand_measurement[2]{};
     CameraRig rig_used;
+    HandPhotoWriter photos(handphoto::path());  // hand_model = passthrough (tracking thread only)
+    bool photos_wanted = false;
     std::set<int> mismatched_cameras;
     DetRecorder det_rec;
+    ClipRecorder clip_rec;
     Clock::time_point first_partial{};
     // Choppiness check: how evenly packets go out, and how evenly spaced the camera captures behind them are.
     std::mutex pace_m;
@@ -413,6 +418,7 @@ int main(int argc, char** argv) {
         uint8_t held_seen = 0, pc_ctl_seen = 0;
         bool streaming_seen = false;
         RoomViewGate game_input;
+        bool at_surface[2] = {false, false};
         bool room_view = false;
         auto poll_room_view = [&](bool idle) {
             bool active = suppress_in_room_view && room_view_log.poll();
@@ -440,6 +446,8 @@ int main(int argc, char** argv) {
         std::vector<ImagePtr> set;
         std::vector<std::string> set_roles;
         std::vector<std::pair<int, int>> set_dimensions;
+        Clock::time_point frames_at = Clock::now();
+        bool frames_stopped = false;
         while (!g_stop) {
             if (proc_cfg_changed.exchange(false)) {
                 std::lock_guard<std::mutex> l(proc_cfg_m);
@@ -458,6 +466,10 @@ int main(int argc, char** argv) {
                 if (!box.fresh) {
                     lk.unlock();
                     if (!g_stop) poll_room_view(true);
+                    if (backend_ready && !frames_stopped && Clock::now() - frames_at > std::chrono::milliseconds(300)) {
+                        frames_stopped = true;
+                        backend->no_frames();
+                    }
                     continue;
                 }
                 set.swap(box.set);
@@ -466,6 +478,8 @@ int main(int argc, char** argv) {
                     set_dimensions.swap(box.dimensions);
                 }
                 box.fresh = false;
+                frames_at = Clock::now();
+                frames_stopped = false;
             }
             if (!backend_ready) {
                 CameraRig r;
@@ -607,10 +621,17 @@ int main(int argc, char** argv) {
                                 std::chrono::steady_clock::now().time_since_epoch()).count() - in.frames[0].timestamp_ns / 1000;
                 if (a > 0 && a < 2'000'000) arrive_us_total += a;
             }
+            if (std::string cl = clip_rec.add(rig_used, in); !cl.empty()) log("%s", cl.c_str());
             cpu_watch.start();
             BackendOutput o = backend->process(in);
             for (int k = 0; k < 2; ++k)
                 if (in.paused & (1 << k)) o.hands[k].tracked = false;  // every backend, even ones that ignore it
+            {  // hand_model = passthrough: fht_handview draws your hands from these very pictures
+                const bool wanted = photos.write(rig_used, in, o, std::chrono::steady_clock::now().time_since_epoch().count());
+                if (wanted != photos_wanted) log(wanted ? "passthrough hands: giving the hand view pictures of your hands"
+                                                        : "passthrough hands: off, pictures wiped");
+                photos_wanted = wanted;
+            }
             const auto measured_at = t0.time_since_epoch().count();
             for (int k = 0; k < 2; ++k) {
                 const auto& hand = o.hands[k];
@@ -788,6 +809,14 @@ int main(int argc, char** argv) {
             if (room_view) p.flags |= wire::kRoomView;
             const uint8_t measured_sides = (o.hands[0].predicted ? 0 : 1) | (o.hands[1].predicted ? 0 : 2);
             game_input.filter(p, measured_sides);
+            for (int k = 0; k < 2; ++k) {
+                if (o.at_surface[k] != at_surface[k]) {
+                    at_surface[k] = o.at_surface[k];
+                    log("%s hand %s", k ? "right" : "left",
+                        at_surface[k] ? "at the surface keyboard: its laser and pinches are off" : "off the surface keyboard");
+                }
+                if (at_surface[k] && in.head_valid && p.hands[k].tracked) quiet_hand(p.hands[k]);
+            }
             out.send(p, upsampler);
             ++processed;
             {

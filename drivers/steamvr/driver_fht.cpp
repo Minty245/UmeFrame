@@ -1700,8 +1700,13 @@ private:
         cfg_.get_double("hand_model_finger_width", 100);
         cfg_.get_double("hand_ghost_body", 0.10);
         cfg_.get_double("hand_ghost_edge", 0.85);
+        cfg_.get_double("hand_passthrough_brightness", 100);
+        cfg_.get_double("hand_passthrough_area_mm", 10);
         cfg_.get_int("hand_model_fade_ms", 150);
         cfg_.get_double("hand_model_hold_opacity", 0.35);
+        for (const char* k : {"theme", "key_color", "accent_color", "text_color", "panel_color", "opacity", "idle_opacity",
+                              "key_shape", "effect", "outline", "label_size", "trail_ms", "sound", "volume"})
+            cfg_.get_string(std::string("keyboard_") + k, "");
         return on_frame_ && m != "off";
     }
 

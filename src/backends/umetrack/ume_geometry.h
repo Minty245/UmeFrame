@@ -17,6 +17,9 @@ namespace fht::umetrack {
 
 constexpr int kJoints = 22;     // 20 finger joints (4 per digit, thumb first) + 2 wrist (unused, always 0)
 constexpr int kLandmarks = 21;  // UmeTrack order: 5 tips, wrist, thumb 2, index 3, middle 3, ring 3, pinky 3, palm
+// Meta's surface keyboard reads three mesh points per digit (thumb..little): its tip, pad and edge vertices, in that
+// order (hand_model.json "surface_keyboard_points", written by meta_hand_model.py from Meta's hand mesh).
+constexpr int kKeyboardPoints = 15;
 constexpr int kCropSize = 96;
 
 // 4x4 transform, row-major, may include a mirror.
@@ -43,6 +46,11 @@ struct HandSkeleton {
     std::array<std::array<float, 3>, kLandmarks> bone_weight{};
     std::array<std::array<float, 2>, kJoints> limits{};
     std::array<Vec3, 7> wrist_rigid_points{};      // what the network's wrist output is fitted to
+    // Surface keyboard points (optional: older hand_model.json files don't have them), skinned like the landmarks.
+    bool has_keyboard_points = false;
+    std::array<Vec3, kKeyboardPoints> kb_rest{};
+    std::array<std::array<int, 3>, kKeyboardPoints> kb_bone_index{};
+    std::array<std::array<float, 3>, kKeyboardPoints> kb_bone_weight{};
     float scale = 1.0f;
 
     bool load(const std::string& path, std::string& error);
@@ -56,6 +64,8 @@ struct HandSkeleton {
     HandSkeleton with_digits(const std::array<float, 5>& k) const;
     // Landmarks (UmeTrack order) for joint angles (radians) and a wrist transform.
     std::array<Vec3, kLandmarks> skin(const std::array<float, kJoints>& angles, const Mat4& wrist) const;
+    // The surface keyboard points for the same pose (zeros without has_keyboard_points).
+    std::array<Vec3, kKeyboardPoints> skin_keyboard(const std::array<float, kJoints>& angles, const Mat4& wrist) const;
     std::array<float, kJoints> neutral_angles() const;  // halfway between the joint limits
     // Thumb base (CMC): the first thumb joint's pivot, which only depends on the wrist.
     Vec3 thumb_base(const Mat4& wrist) const { return wrist.apply(rest[0]); }

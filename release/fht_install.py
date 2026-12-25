@@ -192,18 +192,34 @@ def run_on_frame(target, command):
 
 # ------------------------------------------------------------------ Meta's models
 def frame_meta_state(target):
-    """Meta's models on the Frame: 'ncnn' (split for ncnn), 'onnx' (installed before ncnn: the slower way), 'none'."""
+    """Meta's models on the Frame, and whether the desk keyboard's (new in 1.3.0) are with them: 'ncnn' (split for
+    ncnn), 'onnx' (installed before ncnn: the slower way), 'none' or 'unknown'; True / False."""
     ssh, _ = ssh_tools()
     d = '~/.local/share/frame-hand-tracking/models/umetrack'
     probe = (f'if ls {d}/fwdpe_*.onnx >/dev/null 2>&1; then '
-             f'[ -f {d}/fwdpe_backbone.table ] && echo ncnn || echo onnx; else echo none; fi')
+             f'[ -f {d}/fwdpe_backbone.table ] && echo ncnn || echo onnx; else echo none; fi; '
+             f'ls {d}/skb_v*.onnx >/dev/null 2>&1 && echo keyboard || echo no-keyboard')
     r = subprocess.run([ssh, *ssh_opts(), target, probe], stdin=subprocess.DEVNULL, capture_output=True, text=True)
     out = (r.stdout or '').strip().splitlines()
-    return out[-1] if r.returncode == 0 and out and out[-1] in ('ncnn', 'onnx', 'none') else 'unknown'
+    if r.returncode != 0 or len(out) < 2 or out[-2] not in ('ncnn', 'onnx', 'none'): return 'unknown', False
+    return out[-2], out[-1] == 'keyboard'
 
 
 def have_meta_build():
     return os.path.isfile(os.path.join(META_STAGE, 'fwdpe_1view_int8.onnx'))
+
+
+def meta_build_has_keyboard():
+    return have_meta_build() and any(f.startswith('skb_v') for f in os.listdir(META_STAGE))
+
+
+def last_archive():
+    """The firmware archive Meta's models were built from on this PC the last time, or ''."""
+    try:
+        with open(os.path.join(META_STAGE, 'BUILT'), encoding='utf-8') as f: last = f.read().split()[-1]
+    except (OSError, IndexError):
+        return ''
+    return last if last.startswith(('http://', 'https://')) and not is_single_file(last) else ''
 
 
 def build_python():
@@ -233,7 +249,9 @@ def is_single_file(f):
     return not f.startswith(('http://', 'https://')) or f.lower().split('?')[0].endswith('.zip')
 
 
-def build_meta(firmware, ask):
+def build_meta(firmware, optional=False):
+    """Builds Meta's models into META_STAGE. An earlier build there stays until the new one is done; optional: a failure
+    is only reported (returns False), as the Frame has working models already."""
     py = build_python()
     args = []
     archive = None
@@ -247,14 +265,19 @@ def build_meta(firmware, ask):
         else:
             if archive: fail(f'Only one archive URL at a time (got {archive} and {f})')
             archive = f; args += ['--archive', f]
-    if os.path.isdir(META_STAGE): shutil.rmtree(META_STAGE)
+    new = META_STAGE + '-new'
+    if os.path.isdir(new): shutil.rmtree(new)
     say('Building Meta\'s models from your firmware (a few minutes)')
-    r = subprocess.run([py, os.path.join(TOOLS, 'fetch_and_build.py'), *args, '--out', META_WORK, '--stage', META_STAGE],
+    r = subprocess.run([py, os.path.join(TOOLS, 'fetch_and_build.py'), *args, '--out', META_WORK, '--stage', new],
                        env={**os.environ, 'PYTHONWARNINGS': os.environ.get('PYTHONWARNINGS', 'ignore')})  # torch's export notes
-    if r.returncode != 0 or not have_meta_build():
-        fail(f'Building Meta\'s models failed (see above). Downloads are kept in {META_WORK}, so a retry is quicker.')
-    with open(os.path.join(META_STAGE, 'BUILT'), 'w') as f:
+    if r.returncode != 0 or not os.path.isfile(os.path.join(new, 'fwdpe_1view_int8.onnx')):
+        (say if optional else fail)(f'Building Meta\'s models failed (see above). Downloads are kept in {META_WORK}, so a retry is quicker.')
+        return False
+    with open(os.path.join(new, 'BUILT'), 'w') as f:
         f.write(datetime.datetime.now().strftime('%Y-%m-%d %H:%M') + ' ' + ' '.join(firmware) + '\n')
+    if os.path.isdir(META_STAGE): shutil.rmtree(META_STAGE)
+    os.rename(new, META_STAGE)
+    return True
 
 
 def umetrack_recipe():
@@ -300,15 +323,19 @@ def pack_umetrack():
     return tmp
 
 
-def ask_firmware(ask):
+def ask_firmware(ask, optional=False):
+    """optional: Enter with no address to offer backs out (returns [])."""
     say('Meta\'s models are built from Quest 3 firmware you provide (nothing of Meta\'s comes with this release).')
     say("Give the BASE URL of your firmware archive (its main address). The installer selects the build and "
         "fetches only the required parts.")
     for _ in range(3):
-        ans = ask.text('Firmware archive base URL').strip().strip('"')
+        ans = ask.text('Firmware archive base URL' + (' (Enter: the one from last time)' if last_archive() else
+                                                      ' (Enter: skip)' if optional else ''), last_archive()).strip().strip('"')
+        if not ans and optional: return []
         if not ans: fail('No firmware archive given')
         if not is_single_file(ans): return [ans]
         say("That looks like a single firmware file. Use --firmware-zip for OTA zips, or enter the archive's base URL.")
+    if optional: return []
     fail('No firmware archive base URL given')
 
 
@@ -784,7 +811,9 @@ def main():
     # ---- questions first, so the rest can run on its own
     # An update on a Frame that already runs Meta's models keeps them by default (Enter / --yes used to switch it
     # back to UmeTrack on every update, Minty 2026-12-11).
-    has_meta = not (a.firmware or a.firmware_zip) and frame_meta_state(target) in ('ncnn', 'onnx')
+    frame_state, frame_keyboard = 'unknown', False
+    if not (a.firmware or a.firmware_zip): frame_state, frame_keyboard = frame_meta_state(target)
+    has_meta = frame_state in ('ncnn', 'onnx')
     models = a.models or ask.choice(
         'Which hand tracking models?',
         [('umetrack', 'UmeTrack (Meta\'s public model, built here from their GitHub release; non-commercial license)'),
@@ -798,8 +827,20 @@ def main():
             fail(f'--firmware takes your firmware archive\'s BASE URL (its main address), not one firmware '
                  f'file ({f}). Use --firmware-zip for an OTA zip.')
     firmware += ['zip:' + p.strip().strip('"') for f in a.firmware_zip for p in f.split(',') if p.strip()]
-    if models == 'meta':
-        if not firmware and not a.rebuild and have_meta_build() and ask.enabled:
+    # Meta's models from before 1.3.0 have no desk keyboard, and an update keeps or reuses them: offer it once here. The
+    # Frame's choice of models stays as it is ('keep'); no, or a failed build, and it keeps the models it has.
+    add_keyboard = no_keyboard = False
+    keeps_old = models == 'keep' and has_meta and not frame_keyboard
+    if keeps_old and meta_build_has_keyboard():
+        add_keyboard = True  # built here before, just never copied to this Frame
+    elif keeps_old or (models == 'meta' and have_meta_build() and not meta_build_has_keyboard() and not firmware and not a.rebuild):
+        no_keyboard = True
+        if ask.enabled and ask.yes('New: a keyboard and touchpad on your desk. Your Meta models are from before it came '
+                                   'in. Build them again from your firmware to add it? (a few minutes)'):
+            firmware = ask_firmware(ask, optional=True)
+            add_keyboard = bool(firmware)
+    if models == 'meta' and not add_keyboard:
+        if not firmware and not a.rebuild and not no_keyboard and have_meta_build() and ask.enabled:
             a.rebuild = not ask.yes('Use Meta\'s models built on an earlier run? (No = build them again from firmware)')
         if (a.rebuild or not have_meta_build()) and not firmware:
             firmware = ask_firmware(ask) if ask.enabled else []
@@ -844,7 +885,7 @@ def main():
     if models == 'keep':
         # Keeping the models, but Meta's on the Frame may predate ncnn (they then run ~3x slower to find hands, and
         # nothing in this run would fix it): offer the split from the copy built here, without changing the models.
-        state = frame_meta_state(target)
+        state = 'none' if add_keyboard else frame_state  # (new ones on their way)
         if state == 'onnx' and have_meta_build():
             if ask.yes('Meta\'s models on the Frame run the slower way (no ncnn copy; installed before it came in). '
                        'Make the faster copy from the models built on this PC? (a few seconds; nothing is rebuilt and '
@@ -857,14 +898,29 @@ def main():
         elif state == 'onnx':
             report.append('Meta\'s models on the Frame run the slower way (no ncnn copy) and this PC has no build of '
                           'them: run this again and pick Meta\'s models (with your firmware) to add it')
-    if models == 'meta':
-        if firmware or a.rebuild or not have_meta_build():
-            build_meta(firmware, ask)
+    if add_keyboard and firmware and not build_meta(firmware, optional=True):
+        report.append('Desk keyboard: not added, building Meta\'s models again failed (see above). Everything else works '
+                      'as before; run this again to retry')
+        no_keyboard = add_keyboard = False
+        firmware = []  # Meta's models chosen: the ones built before
+    if models == 'meta' or add_keyboard:
+        if add_keyboard: pass
+        elif firmware or a.rebuild or not have_meta_build():
+            build_meta(firmware)
         else:
             built = open(os.path.join(META_STAGE, 'BUILT')).read().split(' ', 2)[:2] if os.path.isfile(
                 os.path.join(META_STAGE, 'BUILT')) else ['earlier']
             say(f'Using Meta\'s models built {" ".join(built)} ({META_STAGE}; --rebuild to build again)')
         meta_tar = pack_meta(); files.append(meta_tar)
+        if meta_build_has_keyboard():
+            no_keyboard = False
+            if add_keyboard: report.append('Desk keyboard: added. Rest both hands flat on your desk and it appears under them')
+        elif firmware or a.rebuild:
+            no_keyboard = False
+            report.append('Desk keyboard: not there, the firmware you gave doesn\'t have its models')
+    if no_keyboard:
+        report.append('Desk keyboard: not there, your Meta models are from before it came in. To add it, run this again '
+                      'and say yes to building them again')
     hand_name = hand_glb = None
     if lab_kind in ('lite', 'full'):
         hand_name, hand_glb = lab_hands(lab_kind, lab)

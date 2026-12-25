@@ -40,6 +40,17 @@ HEADERS=/opt/steamvr/tools/hellovr_vulkan_linux/src/openvr/headers
 say() { printf '\033[1;36m[fht]\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31m[fht] %s\033[0m\n' "$*" >&2; exit 1; }
 
+# The tracker and SteamVR run as the user's background services. Some terminals on the Frame don't point at them
+# ("Failed to connect to user scope bus", UmeFrame #35), so look where they normally are. services=0: still out of
+# reach, and the install then ends by asking for a restart of the headset, which starts everything.
+services=1
+services_reachable() { timeout 10 systemctl --user show-environment >/dev/null 2>&1; }
+if ! services_reachable; then
+    export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+    unset DBUS_SESSION_BUS_ADDRESS
+    services_reachable || services=0
+fi
+
 find_vrpathreg() {
     for c in /opt/steamvr/bin/vrpathreg.sh /opt/steamvr/bin/linuxarm64/vrpathreg \
              "$HOME/.local/share/Steam/steamapps/common/SteamVR/bin/vrpathreg.sh"; do
@@ -82,7 +93,7 @@ camtap_on() {
     existing=$(echo "$existing" | tr ' ' '\n' | grep -v 'libfht_camtap.so' | tr '\n' ' ')
     mkdir -p "$DROPIN_DIR"
     printf '[Service]\nEnvironment="LD_PRELOAD=%s"\n' "$(echo "$CAMTAP_LIB $existing" | xargs)" > "$DROPIN"
-    systemctl --user daemon-reload
+    systemctl --user daemon-reload 2>/dev/null || true
     say "camtap ON ($DROPIN). Takes effect when SteamVR restarts."
 }
 
@@ -285,8 +296,28 @@ install|install-prebuilt)
         say "This Frame has no UmeTrack or Meta models yet."
         say "UmeTrack's models can be built here: a couple of minutes and ~1 GB of downloads the first time."
         say "(Meta's: run again with --build-models meta --firmware <your archive's base URL>.)"
-        read -r -p "[fht] Build UmeTrack's models on the Frame now? [y/N] " a || a=""
-        case "$a" in [yY]*) build_models=umetrack; [ -n "$models" ] || models=umetrack ;; esac
+        read -r -p "[fht] Build UmeTrack's models on the Frame now? Hand tracking needs them. [Y/n] " a || a=n
+        case "${a:-y}" in [yY]*) build_models=umetrack; [ -n "$models" ] || models=umetrack ;; esac
+    fi
+    # Meta's models from before 1.3.0 have no desk keyboard, and updates keep them: offer to build them again. Built in
+    # a subshell: if it fails, the install goes on with the models that are here.
+    keyboard_offer=0
+    if [ -z "$build_models$ume_tar$meta_tar$models" ] && [ -t 0 ] && [ "$camtap" = ask ] && [ ${#firmware_args[@]} -eq 0 ] &&
+        [ -f "$MODELS_DIR/umetrack/fwdpe_1view_int8.onnx" ] && ! ls "$MODELS_DIR"/umetrack/skb_v*.onnx >/dev/null 2>&1; then
+        keyboard_offer=1
+        say "New: a keyboard and touchpad on your desk. Your Meta models are from before it came in."
+        say "To add it, give your firmware archive's base URL and they're built again (a few minutes, ~1 GB the first time)."
+        read -r -p "[fht] Firmware archive base URL (Enter: skip): " a || a=""
+        case "$a" in
+            "") ;;
+            http://*.zip|https://*.zip) say "That's a single file: use --build-models meta --firmware-zip <zip> for those. Skipped." ;;
+            http://*|https://*)
+                firmware_args=(--archive "$a")
+                if (build_models_here meta); then
+                    ume_tar="$MBCACHE/fht-umetrack-models.tar.gz"; meta_tar="$MBCACHE/fht-meta-models.tar.gz"
+                else say "The desk keyboard wasn't added (see above). Going on with the models you have."; fi ;;
+            *) say "That isn't a web address (https://...). Skipped." ;;
+        esac
     fi
     [ -z "$build_models" ] || build_models_here "$build_models"
 
@@ -317,6 +348,7 @@ install|install-prebuilt)
         tar -xzf "$meta_tar" -C "$MODELS_DIR/umetrack" || die "Couldn't unpack $meta_tar"
         chmod 600 "$MODELS_DIR"/umetrack/fwdpe_*.onnx "$MODELS_DIR"/umetrack/fwdpe_backbone.* "$MODELS_DIR"/umetrack/det_v81*.onnx \
             "$MODELS_DIR"/umetrack/det_v81_backbone.* "$MODELS_DIR"/umetrack/mg_v32*.onnx \
+            "$MODELS_DIR"/umetrack/stp_v*.onnx "$MODELS_DIR"/umetrack/skb_v*.onnx \
             2>/dev/null || true
         rm -f "$meta_tar"
         say "Meta's models installed in $MODELS_DIR/umetrack"
@@ -371,7 +403,7 @@ install|install-prebuilt)
     mkdir -p "$ROOT/driver" "$ROOT/bin"
     rm -rf "$DRIVER"; cp -r "$BUILD/fht" "$DRIVER"
     cp "$BUILD/fht_fakehand" "$BUILD/fht_calib_show" "$ROOT/bin/"
-    for t in fht_mediapipe_offline fht_umetrack_bench fht_umetrack_check fht_vrsetting; do
+    for t in fht_mediapipe_offline fht_umetrack_bench fht_umetrack_check fht_clip_replay fht_vrsetting; do
         [ -f "$BUILD/$t" ] && cp "$BUILD/$t" "$ROOT/bin/"
     done
     if [ -f "$BUILD/fht_camtest" ]; then
@@ -391,14 +423,26 @@ install|install-prebuilt)
     fi
     if [ -f "$BUILD/fht-trackerd" ]; then
         # Rename into place so a running daemon keeps its copy; the service picks up the new one on restart.
+        if [ -f "$SRC/third_party/symspell/words_en.txt" ]; then  # the surface keyboard's autocorrect list
+            rm -rf "$ROOT/share/autocorrect"; mkdir -p "$ROOT/share"; cp -r "$SRC/third_party/symspell" "$ROOT/share/autocorrect"
+        fi
+        if [ -d "$SRC/third_party/swipe_typing" ]; then  # ...and its model for swiped words
+            rm -rf "$ROOT/share/swipe_typing"; mkdir -p "$ROOT/share"; cp -r "$SRC/third_party/swipe_typing" "$ROOT/share/"
+        fi
         cp "$BUILD/fht-trackerd" "$ROOT/bin/.fht-trackerd.new" && mv -f "$ROOT/bin/.fht-trackerd.new" "$ROOT/bin/fht-trackerd"
         mkdir -p "$HOME/.config/systemd/user"
         cp "$SRC/installer/systemd/fht-trackerd.service" "$HOME/.config/systemd/user/"
         systemctl --user daemon-reload 2>/dev/null || true
         # Start with the headset from now on (disarm with enabled = 0 in handtracking.conf, or
         # systemctl --user disable --now fht-trackerd to stop it starting).
-        systemctl --user enable fht-trackerd 2>/dev/null || say "Couldn't enable fht-trackerd; start it yourself"
-        if systemctl --user is-active --quiet fht-trackerd 2>/dev/null; then
+        if [ $services = 0 ]; then  # what enable does, by hand: a restart of the headset then starts it
+            mkdir -p "$HOME/.config/systemd/user/default.target.wants"
+            ln -sfn ../fht-trackerd.service "$HOME/.config/systemd/user/default.target.wants/fht-trackerd.service"
+        else
+            systemctl --user enable fht-trackerd 2>/dev/null || say "Couldn't enable fht-trackerd; start it yourself"
+        fi
+        if [ $services = 0 ]; then :
+        elif systemctl --user is-active --quiet fht-trackerd 2>/dev/null; then
             systemctl --user restart fht-trackerd && say "Restarted fht-trackerd"
         else
             systemctl --user start fht-trackerd && say "Started fht-trackerd (it now starts with the headset)"
@@ -428,7 +472,7 @@ DESKTOP
         say "Standalone settings app: UmeFrame in your apps (or run $ROOT/bin/fht_settings)"
     fi
     if [ -f "$SRC/tools/frame_cams.sh" ]; then
-        for t in frame_cams.sh fast_hands.sh camera_switch.sh frame_cam4_test.sh frame_calib_probe.sh; do
+        for t in frame_cams.sh fast_hands.sh camera_switch.sh frame_cam4_test.sh frame_calib_probe.sh record_clip.sh; do
             [ -f "$SRC/tools/$t" ] && install -m 755 "$SRC/tools/$t" "$ROOT/bin/$t"
         done
     fi
@@ -455,6 +499,13 @@ DESKTOP
     if grep -qE "$re_idle" "$CONF/handtracking.conf"; then
         sed -i -E "s/$re_idle/\\1# \\2  (old default; the tracker now picks 100 ms with ncnn, 200 without)/" "$CONF/handtracking.conf"
         say "handtracking.conf: idle_search_ms = 200 (the old default) commented out; the tracker picks 100 or 200 ms"
+    fi
+    # umetrack_doubt_unc = 0.017 (the default up to 1.2.0) is too strict for Meta's models: hands lying flat on a desk, at the
+    # desk keyboard, went unsure every few seconds. auto = the right limit for the models in use (2026-12-20).
+    re_doubt='^([[:space:]]*umetrack_doubt_unc[[:space:]]*=[[:space:]]*)0\.017[[:space:]]*$'
+    if grep -qE "$re_doubt" "$CONF/handtracking.conf"; then
+        sed -i -E "s/$re_doubt/\\1auto/" "$CONF/handtracking.conf"
+        say "handtracking.conf: umetrack_doubt_unc 0.017 -> auto (the old default; hands flat on a desk stay tracked)"
     fi
     # bfr_compat: removed 2026-12-07 (fixed upstream in Steam Link and Babble Frame Runtime): commented out.
     re_bfr='^([[:space:]]*)(bfr_compat[[:space:]]*=.*)$'
@@ -502,7 +553,8 @@ DESKTOP
     # The camera tap (docs/CAMTAP.md): hand tracking gets its camera frames through it. It loads into SteamVR's
     # camera service, so it's the user's call: asked here (Enter = yes), or --camtap / --no-camtap.
     if [ -f "$DROPIN" ]; then
-        say "Camera tap: already on"
+        if grep -qs libfht_camtap.so /proc/[0-9]*/maps; then say "Camera tap: already on"
+        else say "Camera tap: set up, and on once SteamVR restarts"; fi
     else
         ans=""
         case "$camtap" in
@@ -526,7 +578,15 @@ DESKTOP
     [ $prebuilt = 1 ] && rm -rf "$ROOT/.bundle"
     say "Installed. Driver: $DRIVER"
     say "Test: $ROOT/bin/fht_fakehand 127.0.0.1 --mode dashboard"
-    [ "$restart" = 1 ] && restart_steamvr || say "Restart SteamVR on the Frame to load the driver."
+    ls "$MODELS_DIR"/umetrack/*_1view*.onnx >/dev/null 2>&1 ||
+        say "NO HAND MODELS INSTALLED: hand tracking won't work yet. Run this again with --build-models umetrack at the end."
+    if [ $keyboard_offer = 1 ] && ! ls "$MODELS_DIR"/umetrack/skb_v*.onnx >/dev/null 2>&1; then
+        say "The desk keyboard isn't there yet. To add it later: run this again with --build-models meta --firmware <your archive's base URL>."
+    fi
+    if [ $services = 0 ]; then
+        say "ALMOST DONE: restart your headset to start hand tracking (a full restart, not sleep)."
+    elif [ "$restart" = 1 ]; then restart_steamvr
+    else say "Restart SteamVR on the Frame to load the driver."; fi
     ;;
 clock-off)
     # Removes the CPU-clock helper an earlier version installed with clock-on (no longer used).

@@ -14,6 +14,10 @@ struct HandFrame {
     uint8_t gestures = 0;           // wire::Gestures
 };
 
+// A hand typing on the desk isn't a pointer: its pinches, buttons and gestures go, and its laser starts far below the
+// floor and points down (room space), so it hovers and clicks nothing and isn't seen.
+void quiet_hand(wire::Hand& hand);
+
 wire::Packet make_packet(const HandFrame& left, const HandFrame& right, uint32_t sequence, int64_t timestamp_ns);
 
 // The packet as it goes on the network (wire::kCompactVersion): 1400 bytes, one network packet. Joint positions are

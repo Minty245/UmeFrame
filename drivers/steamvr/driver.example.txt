@@ -186,7 +186,8 @@ skeleton_blend = 0
 # Your hands drawn while no game draws its own: fht_handview, which the Frame's driver starts with SteamVR (its output:
 # ~/.local/share/frame-hand-tracking/bin/fht_handview.log). Applies live. Ignored on the PC.
 # ghost = see-through with a bright outline, solid = matte, capsules = rounded segments, glove / glove_slim = Valve's
-# VR glove from SteamVR's samples (textured), off = none; or your own rigged hand (glTF binary, Valve's or Ultraleap's
+# VR glove from SteamVR's samples (textured), passthrough = your own hands, from the tracking cameras' pictures (black
+# and white, as the cameras see), off = none; or your own rigged hand (glTF binary, Valve's or Ultraleap's
 # bone names) in ~/.config/frame-hand-tracking/hands/<name>.glb, e.g. lab_hands (tools/extract_lab_hands.py pulls
 # The Lab's robot hands out of your own copy of The Lab).
 hand_model = ghost
@@ -216,6 +217,42 @@ hand_model_finger_width = 100
 # The ghost look: how visible its body is, and how bright it gets towards the outline (0-1 each; applies live).
 hand_ghost_body = 0.10
 hand_ghost_edge = 0.85
+# The passthrough look (applies live): how bright your hands are (30-300 %; they're evened out to the same brightness in
+# any light), and how much is shown around them, in mm past the hand's edge (0-250): small follows your hand's shape, from
+# about 25 it turns into a circle, at 80 it is one. hand_color tints them. To see them in games too, set hand_model_when =
+# always. The pictures stay in the Frame's memory: they're never saved or sent.
+hand_passthrough_brightness = 100
+hand_passthrough_area_mm = 10
+
+# --- Surface keyboard's look (the Frame) ------------------------------------------------------------------------------
+# How fht_handview draws the desk keyboard (surface_keyboard = 1 in handtracking.conf). Applies live. Ignored on the PC.
+# Themes (the UmeFrame app's Keyboard tab has pictures of them):
+#   dark     steam (like SteamVR's own keyboard), midnight, slate, umeframe, classic, contrast, terminal, amber, gold
+#   color    ocean, violet, forest, sunset, rose, synthwave, blueprint, coffee, ember, gingerbread, halloween
+#   light    light, retro, cherry, matcha, lavender, arctic
+#   special  glass, rainbow, volcano, fingers (a color for each finger)
+keyboard_theme = steam
+# Your own colors over the theme's, as RRGGBB, or auto: the keys, Enter and pressed keys, the letters, the panel.
+keyboard_key_color = auto
+keyboard_accent_color = auto
+keyboard_text_color = auto
+keyboard_panel_color = auto
+# How solid the keys and panel are (10-100 %), and what's left of that a few seconds after your hands leave (0-100 %;
+# 100 = no fading).
+keyboard_opacity = 80
+keyboard_idle_opacity = 35
+# auto (the theme's) | square | rounded | round; key outlines: 1, 0 or auto (the theme's); the letters' size (60-150 %).
+keyboard_key_shape = auto
+# What a key does after you press it: off, fade (it goes back slowly), ripple (rings, as from a drop in water) or heat (keys
+# get hotter the more you use them). A swiped word clears it: that has its trail. The keyboard is drawn more often with one.
+keyboard_effect = off
+keyboard_outline = auto
+keyboard_label_size = 100
+# Swipe typing: a trail follows your finger, this long behind it (ms, up to 1000; 0 = none).
+keyboard_trail_ms = 800
+# Key sound: light | deep | off, and its volume (0-100 %).
+keyboard_sound = light
+keyboard_volume = 40
 
 # --- Debug ------------------------------------------------------------------------------------------------------------
 # Debug skeleton view (the Frame): fht_handview also draws each hand's tracked joints and its SteamVR skeleton, over
