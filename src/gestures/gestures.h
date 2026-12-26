@@ -117,6 +117,18 @@ private:
     int64_t body_ts_ = 0;
 };
 
+// ---------------------------------------------------------------- Grip
+// How far the middle, ring and little fingers fold into the palm: 0 = open or relaxed, 1 = a fist.
+struct GripSettings {
+    // Each finger's bend at its knuckle, middle and end joints added up (degrees), averaged over the three fingers.
+    float open_deg = 120;
+    float fist_deg = 230;
+
+    static GripSettings from(const Config& c);
+};
+
+float grip_strength(const HandState& hand, const GripSettings& s);
+
 // ---------------------------------------------------------------- Dashboard
 struct DashboardSettings {
     bool enabled = true;

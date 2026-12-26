@@ -1096,6 +1096,51 @@ static void test_processor_tap_vs_swipe() {
     CHECK((at_ms(2000, 5).buttons & wire::kIndexPinch) != 0);  // later taps click again
 }
 
+// Middle, ring and little fingers bent by these angles (degrees) at the knuckle, middle and end joints.
+static HandState bent_hand(Side side, const Pose& at, float knuckle, float middle, float end, int64_t t_ns, float pinch = 0) {
+    HandState h = make_synthetic_hand(side, {}, {pinch, 0}, t_ns);
+    for (Joint first : {Joint::MiddleProximal, Joint::RingProximal, Joint::LittleProximal}) {
+        const int b = static_cast<int>(first);
+        const float bone[3] = {0.045f, 0.026f, 0.022f}, bend[3] = {knuckle, middle, end};
+        float a = 0;
+        for (int k = 0; k < 3; ++k) {
+            a += bend[k] * 3.14159265f / 180.0f;
+            h.joints[b + k + 1].pose.position =
+                h.joints[b + k].pose.position + Vec3{0, -std::sin(a) * bone[k], -std::cos(a) * bone[k]};
+        }
+    }
+    for (auto& j : h.joints) j.pose = at * j.pose;
+    return h;
+}
+
+// Issue #36: a relaxed or pointing hand's curled fingers counted as grip. FramePlayerX grabs panels above 0.7 and
+// recenters with both hands above 0.8, reading the amount and not the click.
+static void test_processor_grip_needs_a_fist() {
+    Config cfg;
+    Pose head;
+    const Pose places[2] = {{{0.2f, -0.3f, -0.4f}, {}}, {{-0.1f, -0.5f, -0.3f}, look_rotation(normalize(Vec3{0.6f, 0.5f, -0.4f}), {0, 1, 0})}};
+    for (Side side : {Side::Left, Side::Right})
+        for (const Pose& at : places) {
+            auto grip = [&](float knuckle, float middle, float end, float pinch = 0) {
+                HandProcessor proc(side);
+                proc.configure(cfg);
+                HandFrame f = proc.process(bent_hand(side, at, knuckle, middle, end, 1'000'000, pinch), head);
+                CHECK(((f.buttons & wire::kGrip) != 0) == (f.grip >= 0.7f));
+                return f.grip;
+            };
+            CHECK(grip(0, 0, 0) < 0.01f);
+            CHECK(grip(35, 50, 25) < 0.3f);     // resting
+            CHECK(grip(45, 65, 35) < 0.5f);     // resting, more curled
+            CHECK(grip(35, 80, 40) < 0.65f);    // pointing
+            CHECK(grip(50, 90, 45) < 0.65f);    // pointing or pinching, the other fingers tucked in
+            CHECK(grip(50, 90, 45, 1) < 0.65f);
+            CHECK(grip(10, 95, 55) < 0.65f);    // hooked fingers, straight knuckles
+            CHECK(grip(65, 90, 45) >= 0.7f);    // a loose fist still grips
+            CHECK(grip(75, 95, 50) > 0.85f);    // a fist
+            CHECK(grip(90, 105, 70) > 0.99f);   // a tight one
+        }
+}
+
 static void test_processor_gestures() {
     Config cfg;
     Pose head, at{{0.2f, -0.3f, -0.4f}, {}};
@@ -4634,6 +4679,7 @@ int main() {
     test_packet();
     test_processor_dashboard();
     test_processor_gestures();
+    test_processor_grip_needs_a_fist();
     test_processor_tap_vs_swipe();
     test_aim_pin();
     test_palm_roll();

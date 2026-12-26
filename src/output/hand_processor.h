@@ -53,6 +53,7 @@ private:
     bool have_controls_ = false;
     int64_t controls_ns_ = 0;
     float other_on_ = 0.85f;
+    GripSettings grip_s_;
     float grip_on_ = 0.7f;
 public:
     // From the last process(): what just started or stopped and why (for the tracker's log), e.g. "click (thumb tap)".

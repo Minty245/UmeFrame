@@ -14,7 +14,7 @@ The driver adds two controllers, `FHT-HAND-L` and `FHT-HAND-R` (controller type 
 | `/input/skeleton/left|right` | 26 OpenXR joints → 31 SteamVR bones, `VRSkeletalTracking_Full`. SteamVR maps this to `XR_EXT_hand_tracking` |
 | `/input/index_pinch` … `/input/pinky_pinch` (value, click) | Thumb-to-fingertip pinches |
 | `/input/middle_pinch_scroll` (y, touch) | Middle pinch, then move the laser up or down; only while the dashboard is open |
-| `/input/grip` (value, click) | Fist (middle, ring, little curl) |
+| `/input/grip` (value, click) | Fist (how far the middle, ring and little fingers fold, knuckle included) |
 | `/input/system/click` | Dashboard gesture (palm to the eyes + pinch) |
 | `/pose/raw` | The device pose: where an Index controller held in the hand would be (`device_pose`, `index_pose_offset` / `index_pose_turn`) |
 | `/pose/tip` | The laser: Meta's pointer ray (`game_laser`), or the device pose |
