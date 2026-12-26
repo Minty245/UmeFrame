@@ -6,11 +6,11 @@
 // PC follows that report; its own copies of the controllers come from Steam Link and freeze once the Frame's hand
 // takes its role back, so it doesn't check them (unless pc_detect_controllers is on, for controllers on the PC).
 //
-// Over Steam Link: Steam Link makes one PC device per hand role, from whatever holds that role on the Frame when it
-// first looks, and never replaces it; it refuses our hands ("Unsupported controller type fht_hand"), and that side is
-// then dead on the PC for the session. streaming_hands = frame (default) accepts that: the Frame's own windows work
-// by hand, and a controller turned on after the stream started won't reach the PC. streaming_hands = controllers:
-// while streaming (kPcStreaming) the Frame's driver keeps its hands out of a role until the PC has that side's
+// Over Steam Link: Steam Link makes one PC device per hand role, from whatever holds that role on the Frame, and
+// tries each side only once. Our hands leave out their manufacturer name on the Frame, so it skips them without using
+// up that try, and a controller picked up later still reaches the PC (HandDevice::Activate in driver_fht.cpp).
+// streaming_hands = frame (default): the hands take roles as usual. streaming_hands = controllers: while streaming
+// (kPcStreaming) the Frame's driver keeps its hands out of a role until the PC has that side's
 // controller (kPcHasController). Steam Link's own
 // Quest hand tracking avoids all this with one device per hand that switches between controller and hand data
 // ("Switched active controller driver"); we can't, since the PC's controllers are Steam Link's.
