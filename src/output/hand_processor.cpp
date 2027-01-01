@@ -17,6 +17,7 @@ void HandProcessor::configure(const Config& c) {
     dash_s_ = DashboardSettings::from(c);
     dashboard_.set_settings(dash_s_);
     other_on_ = static_cast<float>(c.get_double("pinch_on", other_on_));
+    grip_s_ = GripSettings::from(c);
     grip_on_ = static_cast<float>(c.get_double("grip_on", grip_on_));
     system_pulse_ms_ = c.get_int("system_pulse_ms", system_pulse_ms_);
     palm_pinch_recenter_ = c.get_int("palm_pinch_recenter", 1) != 0;
@@ -151,7 +152,7 @@ HandFrame HandProcessor::process(const HandState& in, const Pose& head) {
             other_click[i] = f.pinch[i] >= other_on_;
         }
     }
-    f.grip = 1.0f - DashboardGesture::openness(f.hand);
+    f.grip = grip_strength(f.hand, grip_s_);
     f.aim = aim_.update(f.hand, head);
 
     // With the palm towards you Meta's gesture model rarely says "pinch start" (hybrid would block it), and a swipe

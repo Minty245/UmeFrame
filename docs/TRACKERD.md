@@ -151,12 +151,16 @@ send clicks. In games (PC remapping, as Steam Link's own hand profile does it, p
 | Ring pinch | A | A / X |
 | Middle pinch | B | B / Y |
 | Swipes (microgestures) | Thumbstick flick | Thumbstick flick |
-| Fingers curled | Grip | Grip |
+| Fist | Grip | Grip |
 
 Steam Link's own hand mapping (SteamVR vrlink driver) binds only index pinch = trigger, curl = grip, little pinch =
 B/Y and pointing = thumbstick press. UmeFrame binds little-finger pinch to menu/view for Frame controller bindings
 and menu in The Lab. Swipe directions and
 `thumb_tap` are settings in handtracking.conf.
+
+Grip is how far the middle, ring and little fingers fold, knuckle included (`grip_open_deg`, `grip_fist_deg`), so
+fingers that curl while the hand rests, points or pinches stay below the 0.7 or so where apps grab. Until 1.2.0 it was
+how straight each finger was past the knuckle, which couldn't tell those from a fist (issue #36, FramePlayerX).
 
 Older games (legacy input): index (or thumb tap) = trigger, middle = menu (B), ring = A, swipes = thumbstick.
 

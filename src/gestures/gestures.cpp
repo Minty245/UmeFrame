@@ -237,6 +237,35 @@ Pose AimRay::update(const HandState& hand, const Pose& head) {
     return {origin, look_rotation(dir, up)};
 }
 
+// ================================================================ Grip
+
+GripSettings GripSettings::from(const Config& c) {
+    GripSettings s;
+    s.open_deg = static_cast<float>(c.get_double("grip_open_deg", s.open_deg));
+    s.fist_deg = static_cast<float>(c.get_double("grip_fist_deg", s.fist_deg));
+    if (s.fist_deg <= s.open_deg) s.fist_deg = s.open_deg + 1;
+    return s;
+}
+
+float grip_strength(const HandState& h, const GripSettings& s) {
+    // The knuckle counts: fingers tucked in while pointing or pinching bend at their other joints nearly as far as a
+    // fist's, and only the knuckle tells them apart.
+    auto angle = [](Vec3 a, Vec3 b) { return std::atan2(length(cross(a, b)), dot(a, b)); };
+    float bend = 0;
+    for (Joint first : {Joint::MiddleProximal, Joint::RingProximal, Joint::LittleProximal}) {
+        const int b = static_cast<int>(first);
+        Vec3 from = h.pos(Joint::Wrist), at = h.pos(first), bone = at - from;
+        for (int k = 1; k <= 3; ++k) {
+            const Vec3 next = h.pos(static_cast<Joint>(b + k));
+            bend += angle(bone, next - at);
+            bone = next - at;
+            at = next;
+        }
+    }
+    bend *= 180.0f / 3.14159265f / 3.0f;
+    return clamp01((bend - s.open_deg) / (s.fist_deg - s.open_deg));
+}
+
 // ================================================================ Dashboard
 
 TwoHandPinchSettings TwoHandPinchSettings::from(const Config& c) {
