@@ -19,7 +19,7 @@ namespace fht {
 class DetRecorder {
 public:
     // false: off. `log` gets one line when recording starts and one when it's done.
-    bool start(const std::string& dir, int sets, int every, std::string& msg) {
+    bool start(const std::string& dir, int sets, int every, std::string& msg, int scale = 4) {
         if (dir.empty() || sets <= 0) return false;
         ::mkdir(dir.c_str(), 0755);
         hands_ = std::fopen((dir + "/hands.txt").c_str(), "w");
@@ -31,6 +31,7 @@ public:
         dir_ = dir;
         left_ = sets;
         every_ = every < 1 ? 1 : every;
+        scale_ = scale < 1 ? 1 : scale;  // record_det_scale: 1, 2 or 4 (default 4, as before)
         msg = "recording " + std::to_string(sets) + " frame sets for the hand detector check to " + dir;
         return true;
     }
@@ -71,14 +72,15 @@ public:
 
 private:
     void save_small(const std::string& cam, const CameraFrame& f) {
-        int w = f.width / 4, h = f.height / 4;
+        const int k = scale_;
+        int w = f.width / k, h = f.height / k;
         std::vector<uint8_t> px(static_cast<size_t>(w) * h);
         for (int y = 0; y < h; ++y)
             for (int x = 0; x < w; ++x) {
                 unsigned s = 0;
-                for (int dy = 0; dy < 4; ++dy)
-                    for (int dx = 0; dx < 4; ++dx) s += f.data[(y * 4 + dy) * f.stride + x * 4 + dx];
-                px[static_cast<size_t>(y) * w + x] = static_cast<uint8_t>(s / 16);
+                for (int dy = 0; dy < k; ++dy)
+                    for (int dx = 0; dx < k; ++dx) s += f.data[(y * k + dy) * f.stride + x * k + dx];
+                px[static_cast<size_t>(y) * w + x] = static_cast<uint8_t>(s / (k * k));
             }
         char name[64];
         std::snprintf(name, sizeof(name), "/set_%04d_%s.pgm", set_, cam.c_str());
@@ -91,7 +93,7 @@ private:
 
     FILE* hands_ = nullptr;
     std::string dir_;
-    int left_ = 0, every_ = 1, count_ = 0, set_ = 0;
+    int left_ = 0, every_ = 1, count_ = 0, set_ = 0, scale_ = 4;
 };
 
 }  // namespace fht
