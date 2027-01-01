@@ -49,6 +49,7 @@
 #include "gestures/one_euro.h"
 #include "output/virtual_keyboard.h"
 #include "output/virtual_mouse.h"
+#include "daemon/emulation_gate.h"
 
 namespace fht {
 
@@ -117,6 +118,7 @@ struct Track {
     int64_t good_ts = 0;
     int64_t strict_ts = 0;  // only a normal, confident image can renew continuity
     bool pose_only = false;
+    bool emulated = false;                     // controller-seeded finger-bones track (no detector search)
     int good_frames = 0;                       // confident frames in a row before it (Meta caps at 5)
     bool hiding = false;                       // currently hidden from the output (unsure past the bridge); for the log
     int64_t hide_ts = 0;                       // when it was hidden
@@ -466,6 +468,24 @@ public:
     }
 
     BackendOutput process(const BackendInput& in) override {
+        // Experimental controller-held finger emulation: controller-seeded sides replace detector searches while
+        // the controller is held. They are never "paused" in the backend (the tracker keeps them out of paused).
+        uint8_t emu = in.finger_emulation ? static_cast<uint8_t>(in.controller_pose_valid & 3) : 0;
+        if (emu != emu_) {
+            for (int s = 0; s < 2; ++s) {
+                if (!((emu ^ emu_) & (1u << s))) continue;
+                drop(s, (emu & (1u << s)) ? "controller finger emulation started" : "controller finger emulation ended");
+                recovery_[s] = {};
+                rejected_seeds_ &= ~(1u << s);
+            }
+            if (emu) last_search_ = Clock::time_point{};
+            emu_ = emu;
+        }
+        for (int s = 0; s < 2; ++s)
+            if (emu_ & (1u << s)) {
+                emu_pos_[s] = in.controller[s];
+                emu_rot_[s] = in.controller_rot[s];
+            }
         // Preserve the last controller position while a resting controller is being checked. The new sample
         // deliberately masks positions of unpaused hands, so remember this before replacing ctl_valid_.
         if (in.paused != paused_) {
@@ -498,7 +518,9 @@ public:
                     }
                 }
             }
-            paused_ = in.paused;
+            paused_ = static_cast<uint8_t>(in.paused & ~emu_);
+        } else {
+            paused_ = static_cast<uint8_t>(paused_ & ~emu_);
         }
         ctl_valid_ = in.controller_valid;
         ctl_[0] = in.controller[0];
@@ -506,7 +528,8 @@ public:
         BackendOutput o = process_frame(in);
         for (int s = 0; s < 2; ++s) {
             const Track& t = tracks_[s];
-            if (!kb_.loaded() || !room_ || !t.active) at_surface_[s] = false;
+            if (emu_ & (1u << s)) at_surface_[s] = false;
+            else if (!kb_.loaded() || !room_ || !t.active) at_surface_[s] = false;
             else if (!t.guess) at_surface_[s] = kb_.hand_at(t.landmarks_ume, at_surface_[s]);
             o.at_surface[s] = at_surface_[s];
         }
@@ -573,6 +596,7 @@ public:
         up_world_ = rotate(world_from_head_.orientation, {0, 1, 0});
         auto& img = frame_images_;
         map_frames(in, img);
+        if (emu_) seed_emulated();
 
         // 1. Results from the background work (MediaPipe search and presence checks), then start the next batch.
         //    It runs beside the tracking so its 15-50 ms never delay a frame.
@@ -602,14 +626,14 @@ public:
             if (kb_.loaded() && kb_.board().valid && kb_.hand_valid[s] > 0 && !desk_rest_) settled = false;
             // The touchpad's too (a finger about to tap is a still hand).
             if (s == tp_side_ && tp_.running() && !desk_rest_) settled = false;
-            if (settled && half_rate_ && !gesture_ready && t.sigma > 0 && t.sigma < confident_sigma_ &&
-                steady_now) {
+            if (settled && half_rate_ && !(emu_ & (1u << s)) && !gesture_ready && t.sigma > 0 &&
+                t.sigma < confident_sigma_ && steady_now) {
                 t.skip = true;
                 ++t.skip_run;
                 ++stats_.half_skipped;
                 continue;
             }
-            if (settled && steady_now && low_hand_m_ > 0 && is_low(t)) {
+            if (settled && steady_now && !(emu_ & (1u << s)) && low_hand_m_ > 0 && is_low(t)) {
                 t.skip = true;
                 ++t.skip_run;
                 ++stats_.low_skipped;
@@ -733,7 +757,7 @@ public:
 
         // 4a. Surface touchpad: the touchpad hand's frames that ran the network, in room space. It moves and clicks only
         // while that hand's index or middle fingertip is over it.
-        if (tp_.loaded()) {
+        if (tp_.loaded() && !(emu_ & (1u << tp_side_))) {
             Track& t = tracks_[tp_side_];
             const SurfaceKeyboard::Board& b = kb_.board();
             if (!b.valid) {
@@ -783,7 +807,7 @@ public:
             bool fresh = false, pad_fresh = false;
             for (int s2 = 0; s2 < 2; ++s2) {
                 Track& t = tracks_[s2];
-                if (!room_ || !t.active || t.guess) continue;
+                if ((emu_ & (1u << s2)) || !room_ || !t.active || t.guess) continue;
                 if (t.mv_fresh && t.doubt == 0) kb_.watch_desk(cur_ts_, s2, t.landmarks_ume);  // also on the touchpad
                 hs[s2].lm = t.landmarks_ume;
                 hs[s2].pts = t.kb_points;
@@ -831,6 +855,10 @@ public:
         if (mg_.active()) {
             for (int s = 0; s < 2; ++s) {
                 Track& t = tracks_[s];
+                if (emu_ & (1u << s)) {
+                    t.mv_fresh = false;
+                    continue;
+                }
                 bool ok = t.active && t.mv_fresh && t.doubt == 0 && !t.pose_only;
                 if (at_surface_[s]) {
                     mg_.lost(s);  // its gestures don't count there: don't work them out
@@ -953,6 +981,7 @@ public:
             o.hands[s] = mediapipe::to_openxr(h, ts);
             o.hands[s].predicted = bridge || t.skip;
             o.hands[s].pose_only = t.pose_only || bridge;
+            o.emulated[s] = t.emulated && (emu_ & (1u << s)) != 0;
         }
         filter_motion(o, ts, in.motion_valid, view_shift);
         if (independent_recovery_ && finish_recovery_frame()) start_background(in);
@@ -975,7 +1004,7 @@ private:
             auto& filter = motion_[side];
             const auto& hand = output.hands[side];
             const auto& track = tracks_[side];
-            if (!valid || !room_ || !hand.tracked || hand.pose_only || track.guess) {
+            if (!valid || !room_ || !hand.tracked || hand.pose_only || track.guess || (emu_ & (1u << side))) {
                 filter.reset();
                 continue;
             }
@@ -1092,6 +1121,7 @@ private:
         stats_.check_ms += job->check_ms;
         for (const auto& c : job->checks) {
             ++stats_.checks;
+            if (emu_ & (1u << c.side)) continue;
             Track& t = tracks_[c.side];
             if (!t.active || t.gen != c.gen) continue;
             // A delayed landmark check can miss a curled or edge-on hand right
@@ -1113,6 +1143,7 @@ private:
         }
         for (const auto& m : job->measures) {
             const Track& t = tracks_[m.side];
+            if (emu_ & (1u << m.side)) continue;
             if (!m.ok || !t.active || t.gen != m.gen) {
                 ++shape_rejected_;
                 continue;
@@ -1148,6 +1179,7 @@ private:
         for (const SearchFind& find : found) {
             const HandState& h = *find.hand;
             int side = h.side == Side::Right ? 1 : 0;
+            if (emu_ & (1u << side)) continue;
             if (job->room != room_) continue;  // switched frames since this job started
             auto mp_head = mediapipe::from_openxr(h);
             if (!plausible_hand(mp_head, visibility_)) continue;
@@ -1261,6 +1293,8 @@ private:
 
     void start_background(const BackendInput& in) {
         if (bg_.valid()) return;  // still busy
+        const uint8_t unavailable = static_cast<uint8_t>(paused_ | emu_);
+        if (unavailable == 3) return;  // both sides paused or controller-emulated: no detector work
         std::unique_ptr<BgJob> job;
         auto check_failing = [&](const Track& t) {
             return strayed_m_ > 0 && t.misses >= 2;
@@ -1269,7 +1303,7 @@ private:
         // An unconfirmed seed never replaces a settled hand, or triggers a second search of its own.
         unsigned missing = 0, reliable = 0;
         for (int s = 0; s < 2; ++s) {
-            if (paused_ & (1 << s)) continue;
+            if (unavailable & (1 << s)) continue;
             const Track& t = tracks_[s];
             if (!t.active || (!t.guess && (t.doubt || t.lost_views || check_failing(t)))) missing |= 1u << s;
             else if (!t.guess && t.good_ts) reliable |= 1u << s;
@@ -1302,15 +1336,15 @@ private:
         // with it, Minty 2026-12-06). A held controller resting (maybe put down): every idle_search_ms for as long
         // as it rests. (A 1.5 s window after each rest, at most once every 5 s, missed put-downs that came soon
         // after a rest in the hand: 4.9 and 10.5 s to the hands, against ~2 s otherwise.)
-        bool resting = (in.held & ~in.paused & 3) != 0;
-        bool holding = held_search_ms_ > 0 && (in.held & 3) && !resting;
+        bool resting = (in.held & ~unavailable & 3) != 0;
+        bool holding = held_search_ms_ > 0 && (in.held & ~emu_ & 3) && !resting;
         double pace = 0;
         if (!any) {
             if (resting) pace = idle_search_ms_;
             else if (holding) pace = std::max(held_search_ms_, idle ? idle_search_ms_ : 0.0);
             else if (idle) pace = idle_search_ms_;
         }
-        bool any_held = held_search_ms_ > 0 && (in.held & 3);  // logged per pick-up, not per rest in the hand
+        bool any_held = held_search_ms_ > 0 && (in.held & ~emu_ & 3);  // logged per pick-up, not per rest in the hand
         if (any_held != holding_logged_) {
             holding_logged_ = any_held;
             if (any_held) std::fprintf(stderr, "fht-trackerd: umetrack: a controller is in a hand: searching every %.0f ms "
@@ -1354,6 +1388,7 @@ private:
         }
         // Deliver the find before doing optional checks or shape measurements.
         for (int side = 0; !directed && side < 2; ++side) {
+            if (unavailable & (1u << side)) continue;
             Track& t = tracks_[side];
             // Meta's tracker has no separate presence model (the pose network says whether there's a hand). We keep
             // MediaPipe's check as a second opinion, but ask it less often while UmeTrack is confident.
@@ -1370,6 +1405,7 @@ private:
             std::chrono::duration<double>(now - last_shape_).count() >= 0.25) {
             for (int k = 0; k < 2; ++k) {
                 int side = (shape_turn_ + k) % 2;
+                if (unavailable & (1u << side)) continue;
                 const Track& t = tracks_[side];
                 if (!t.active || t.frames < 5 || t.guess) continue;
                 if (!job) job = std::make_unique<BgJob>();
@@ -1440,6 +1476,31 @@ private:
         });
     }
 
+    // Controller-held finger emulation: seed each emulated side from its controller pose (no detector). The open
+    // hand's landmarks are moved onto the wrist pose implied by the controller (the inverse of index_device_pose).
+    void seed_emulated() {
+        for (int s = 0; s < 2; ++s) {
+            if (!(emu_ & (1u << s))) continue;
+            Pose ctl{emu_pos_[s], emu_rot_[s]};
+            Pose wrist = controller_to_wrist_pose(ctl, s == 1 ? Side::Right : Side::Left);
+            std::array<Vec3, kMpJoints> mp{};
+            for (int j = 0; j < kMpJoints; ++j) mp[j] = transform(wrist, open_mp_[j]);
+            Track& t = tracks_[s];
+            bool reseed = !t.active || t.probe || t.guess || t.lost_views || t.doubt >= doubt_frames_;
+            if (t.active && t.frames > 0 && distance(t.mp[0], mp[0]) > emu_reseed_m_) reseed = true;
+            if (reseed) {
+                start_track(s, mp);
+                Track& nt = tracks_[s];
+                nt.guess = false;
+                nt.probe = false;
+                nt.emulated = true;
+                nt.seeded = true;
+            } else {
+                t.emulated = true;
+            }
+        }
+    }
+
     void start_track(int side, const std::array<Vec3, kMpJoints>& mp) {
         Track& t = tracks_[side];
         uint64_t gen = t.gen + 1;
@@ -1506,6 +1567,7 @@ private:
     bool finish_recovery_frame() {
         bool new_loss = false;
         for (int s = 0; s < 2; ++s) {
+            if (emu_ & (1u << s)) continue;
             const Track& t = tracks_[s];
             auto& hint = recovery_[s];
             if (t.active && !t.guess && !t.probe && t.strict_ts && t.strict_ts == cur_ts_ &&
@@ -1535,7 +1597,7 @@ private:
     void try_recovery_crops() {
         if (!guess_seeds_) return;
         for (int s = 0; s < 2; ++s) {
-            if (tracks_[s].active || (paused_ & (1 << s))) continue;
+            if (tracks_[s].active || ((paused_ | emu_) & (1 << s))) continue;
             const Track& other = tracks_[1 - s];
             auto& hint = recovery_[s];
             if (cur_ts_ < hint.next) continue;
@@ -2003,6 +2065,7 @@ private:
         neutral_angles_ = skel_.neutral_angles();
         neutral_crop_ = skel_.skin(neutral_angles_, Mat4{});
         open_crop_ = skel_.skin({}, Mat4{});
+        open_mp_ = to_mediapipe_order(open_crop_, skel_.thumb_base(Mat4{}));
     }
 
     // MediaPipe landmark model on the camera that sees the hand best, then (if it says "no hand") the second best, then
@@ -2649,6 +2712,11 @@ private:
     uint8_t paused_ = 0;  // sides holding a controller (BackendInput::paused)
     uint8_t ctl_valid_ = 0;  // ... and where those controllers are (tracking space), when known
     Vec3 ctl_[2]{};
+    uint8_t emu_ = 0;        // sides tracked from controller poses (finger emulation)
+    Vec3 emu_pos_[2]{};
+    Quat emu_rot_[2]{};
+    float emu_reseed_m_ = 0.18f;
+    std::array<Vec3, kMpJoints> open_mp_{};  // open hand, MediaPipe order, hand frame (for emulation seeds)
     bool half_rate_ = false;
     float low_hand_m_ = 0.40f, low_thumb_mm_ = 30.0f;
     float half_speed_ = 0.10f, half_finger_ = 0.003f;

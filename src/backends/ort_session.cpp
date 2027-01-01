@@ -2,6 +2,9 @@
 
 #include <onnxruntime_c_api.h>
 
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
 #include <mutex>
 
 namespace fht {
@@ -32,7 +35,49 @@ bool ok(OrtStatus* s, std::string& error) {
     return false;
 }
 
+std::mutex& provider_mutex() {
+    static std::mutex m;
+    return m;
+}
+std::string& provider_name() {
+    static std::string name = "cpu";
+    return name;
+}
+std::string& provider_status_text() {
+    static std::string text = "CPU";
+    return text;
+}
+
+std::string provider_ort_name(const std::string& name) {
+    std::string n;
+    for (char ch : name) n.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    if (n.empty() || n == "cpu" || n == "none" || n == "off") return "";
+    if (n == "cuda" || n == "cudaexecutionprovider") return "CUDAExecutionProvider";
+    if (n == "tensorrt" || n == "trt" || n == "tensorrtexecutionprovider") return "TensorrtExecutionProvider";
+    if (n == "rocm" || n == "rocmexecutionprovider") return "ROCMExecutionProvider";
+    if (n == "openvino" || n == "openvinoexecutionprovider") return "OpenVINOExecutionProvider";
+    if (n == "directml" || n == "dml" || n == "dmlexecutionprovider") return "DmlExecutionProvider";
+    if (n == "coreml" || n == "coremlexecutionprovider") return "CoreMLExecutionProvider";
+    return name;  // pass an exact provider name through
+}
+
 }  // namespace
+
+void OrtSession::set_default_execution_provider(const std::string& name) {
+    std::lock_guard<std::mutex> l(provider_mutex());
+    provider_name() = name.empty() ? "cpu" : name;
+    provider_status_text() = provider_ort_name(provider_name()).empty() ? "CPU" : "not loaded yet";
+}
+
+std::string OrtSession::default_execution_provider() {
+    std::lock_guard<std::mutex> l(provider_mutex());
+    return provider_name();
+}
+
+std::string OrtSession::provider_status() {
+    std::lock_guard<std::mutex> l(provider_mutex());
+    return provider_status_text();
+}
 
 struct OrtSession::Impl {
     ::OrtSession* session = nullptr;
@@ -64,6 +109,25 @@ bool OrtSession::load(const std::string& path, int threads, std::string& error) 
     ignore(api()->AddSessionConfigEntry(opts, "session.intra_op.allow_spinning", "0"));
     ignore(api()->AddSessionConfigEntry(opts, "session.inter_op.allow_spinning", "0"));
     ignore(api()->SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_ALL));
+    std::string wanted;
+    {
+        std::lock_guard<std::mutex> l(provider_mutex());
+        wanted = provider_ort_name(provider_name());
+    }
+    if (!wanted.empty()) {
+        OrtStatus* ps = api()->SessionOptionsAppendExecutionProvider(opts, wanted.c_str(), nullptr, nullptr, 0);
+        std::lock_guard<std::mutex> l(provider_mutex());
+        if (ps) {
+            std::string msg = api()->GetErrorMessage(ps);
+            api()->ReleaseStatus(ps);
+            provider_status_text() = wanted + " unavailable (" + msg + "); using CPU";
+        } else {
+            provider_status_text() = wanted + " enabled";
+        }
+    } else {
+        std::lock_guard<std::mutex> l(provider_mutex());
+        provider_status_text() = "CPU";
+    }
     bool good = ok(api()->CreateSession(env(), path.c_str(), opts, &impl_->session), error) &&
                 ok(api()->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &impl_->mem), error);
     api()->ReleaseSessionOptions(opts);

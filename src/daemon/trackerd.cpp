@@ -40,9 +40,14 @@
 #include "common/cpu_place.h"
 #include "common/cpu_watch.h"
 #include "common/udp.h"
+#include "common/psvr2_camera.h"
 #include "daemon/auto_camera_rate.h"
 #include "daemon/playtime_profile.h"
+#include "daemon/body3pt_runner.h"
+#include "daemon/camera_source.h"
+#include "daemon/emulation_gate.h"
 #include "daemon/camtap_source.h"
+#include "daemon/psvr2_source.h"
 #include "output/hand_photo_writer.h"
 #include "daemon/frame_sets.h"
 #include "daemon/clip_file.h"
@@ -50,10 +55,14 @@
 #include "daemon/head_feed.h"
 #include "daemon/media_topology.h"
 #include "output/hand_processor.h"
+#include "output/steamvr_skeleton.h"
 #include "output/packet.h"
 #include "output/room_view_gate.h"
 #include "daemon/room_view.h"
 #include "gestures/velocity_one_euro.h"
+#ifdef FHT_WITH_ORT
+#include "backends/ort_session.h"
+#endif
 
 using namespace fht;
 using Clock = std::chrono::steady_clock;
@@ -109,6 +118,8 @@ struct Image {
     int64_t timestamp_ns = 0;
     int width = 0, height = 0;
     std::vector<uint8_t> pixels;  // tightly packed, stride = width
+    Pose camera_pose{};
+    bool camera_pose_valid = false;
 };
 using ImagePtr = std::shared_ptr<Image>;
 
@@ -136,6 +147,8 @@ struct Mailbox {
     bool fresh = false;
     uint64_t replaced = 0;  // sets dropped because tracking was still busy
     std::string last_levels;  // per-camera mean brightness of the last tracked set (for the stats line)
+    Pose camera_pose{};       // camera 0 pose in tracking space of the set (PSVR2), for head poses without a driver
+    bool camera_pose_valid = false;
 };
 
 struct Outputs {
@@ -188,6 +201,11 @@ struct Outputs {
             }
         }
     }
+    void send_pad(const wire::PadInputPacket& p) {
+        std::lock_guard<std::mutex> l(m);
+        if (local_on) local.send(&p, sizeof(p));
+        if (pc_on) pc.send(&p, sizeof(p));
+    }
     void send(const wire::Packet& p, wire::UpsamplerPacket& upsampler) {
         uint8_t buf[kWireBytes];
         std::lock_guard<std::mutex> l(m);
@@ -212,14 +230,16 @@ struct Outputs {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string config_path, backend_override;
+    std::string config_path, backend_override, source_override, headset_override;
     double run_seconds = 0;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--config") && i + 1 < argc) config_path = argv[++i];
         else if (!std::strcmp(argv[i], "--backend") && i + 1 < argc) backend_override = argv[++i];
+        else if (!std::strcmp(argv[i], "--source") && i + 1 < argc) source_override = argv[++i];
+        else if (!std::strcmp(argv[i], "--headset") && i + 1 < argc) headset_override = argv[++i];
         else if (!std::strcmp(argv[i], "--seconds") && i + 1 < argc) run_seconds = std::atof(argv[++i]);
         else {
-            std::fprintf(stderr, "usage: fht-trackerd [--config file] [--backend name] [--seconds N]\n");
+            std::fprintf(stderr, "usage: fht-trackerd [--config file] [--backend name] [--source camtap|psvr2|none] [--headset auto|steam_frame|psvr2|generic] [--seconds N]\n");
             return 2;
         }
     }
@@ -233,6 +253,52 @@ int main(int argc, char** argv) {
 
     Config cfg;
     if (!cfg.load(config_path)) log("no config at %s, using defaults", config_path.c_str());
+#ifdef FHT_WITH_ORT
+    OrtSession::set_default_execution_provider(cfg.get_string("ort_provider", "cpu"));
+#endif
+    const bool test_source = backend_override == "synthetic" || backend_override == "null";
+    std::string headset_cfg = headset_override.empty() ? cfg.get_string("headset", "auto") : headset_override;
+    if (headset_cfg == "frame" || headset_cfg == "steamframe") headset_cfg = "steam_frame";
+    if (headset_cfg == "auto" || headset_cfg == "steam_frame" || headset_cfg == "psvr2" || headset_cfg == "generic") {
+    } else {
+        log("unknown headset \"%s\" (auto | steam_frame | psvr2 | generic)", headset_cfg.c_str());
+        return 2;
+    }
+    std::string source_name;
+    if (!source_override.empty()) {
+        source_name = source_override;
+    } else if (headset_cfg != "auto") {
+        source_name = headset_cfg == "steam_frame" ? "camtap" : headset_cfg == "psvr2" ? "psvr2" : "none";
+    } else if (cfg.has("camera_source")) {
+        source_name = cfg.get_string("camera_source", "auto");
+    } else {
+        source_name = "auto";
+    }
+    if (source_name == "frame" || source_name == "steam_frame") source_name = "camtap";
+    if (source_name == "generic") source_name = "none";
+    if (source_name == "auto") {
+        if (test_source) {
+            source_name = "camtap";
+        } else {
+            std::string cal_path = cfg.get_path("calibration_file", "/persist/xrservice.json");
+            if (access(cal_path.c_str(), R_OK) == 0) {
+                source_name = "camtap";
+            } else {
+                Psvr2Source probe;
+                std::string e;
+                source_name = probe.try_attach(e) ? "psvr2" : "none";
+            }
+        }
+    }
+    if (source_name != "camtap" && source_name != "psvr2" && source_name != "none") {
+        log("unknown camera_source \"%s\" (auto | camtap | psvr2 | none)", source_name.c_str());
+        return 2;
+    }
+    const bool psvr2 = source_name == "psvr2";
+    const bool generic = source_name == "none";
+    if (generic) log("headset profile: generic HMD (3pt body tracking only; no camera or hand tracking)");
+    else if (psvr2) log("headset profile: PSVR2 (camera hand tracking + 3pt body tracking)");
+    else log("headset profile: Steam Frame (camera hand tracking + 3pt body tracking)");
     const bool suppress_in_room_view = cfg.get_bool("suppress_game_input_in_room_view", false);
     RoomViewLog room_view_log(cfg.get_path("steamvr_room_view_log", "~/.local/share/Steam/logs/vrserver.txt"));
     // enabled = 0 disarms tracking (live): no hands are sent, so controllers take over; 1 arms it again.
@@ -241,7 +307,6 @@ int main(int argc, char** argv) {
 
     log("CPU: %s", CpuWatch::describe().c_str());
 
-    const bool test_source = backend_override == "synthetic" || backend_override == "null";
     auto backend = test_source ? make_test_tracker(backend_override == "synthetic") : make_tracker();
     clear_active_model();
     write_pc_mismatch("");
@@ -252,50 +317,194 @@ int main(int argc, char** argv) {
 
     // Factory camera calibration (lens + placement on the head).
     FrameCalibration calib;
-    {
+    std::mutex calib_m;  // guards `calib` between the camera thread (PSVR2 live extrinsics) and the tracking thread
+    std::unique_ptr<Psvr2Source> psvr2_source;
+    Pose psvr2_H{};  // head_from_td: the head pose relative to the image slot's trackingData pose
+    Pose psvr2_F0_cam0{};  // camera 0's rotation on the head, from the calibration (or psvr2_cam0_rot_deg)
+    std::vector<Pose> psvr2_base_poses;  // cameras' poses relative to camera 0, from the Toolkit's transform tree
+    // The trackingData pose is a camera frame rotated from the physical camera by the same -15 deg X, -15 deg Y the
+    // PSVR2 Toolkit's Unity setup applies (measured on a PSVR2: within 1.5 deg of the 0xd0c calibration rotation).
+    const float mh = static_cast<float>(7.5 * 3.14159265358979 / 180.0);
+    Pose psvr2_td_fix{{0, 0, 0}, Quat{std::cos(mh), -std::sin(mh), 0, 0} * Quat{std::cos(mh), 0, -std::sin(mh), 0}};
+    bool psvr2_rot_from_calib = false;
+    bool psvr2_have_H = false;
+    bool psvr2_H_fallback = false;
+    Clock::time_point psvr2_H_last{};
+    int psvr2_H_samples = 0;
+    Vec3 psvr2_H_pos_sum{};
+    Quat psvr2_H_q_sum{0, 0, 0, 0}, psvr2_H_q0{1, 0, 0, 0};
+    bool psvr2_live_extrinsics = cfg.get_bool("psvr2_live_extrinsics", true);
+    Pose rig_fix{{0, 0, 0}, {1, 0, 0, 0}};
+    auto apply_rig_correction = [&]() {
+        // Small hand-tuned correction of how the camera rig sits on the head, for when the hands drift up or
+        // down as you turn your head (a tilt between the factory calibration and SteamVR's head frame).
+        // Head frame: x right, y up, z back. roll > 0 lifts hands on your left and lowers them on your right;
+        // pitch > 0 lifts hands in front of you; yaw > 0 moves them to your left.
+        double roll = cfg.get_double("camera_rig_roll_deg", 0), pitch = cfg.get_double("camera_rig_pitch_deg", 0),
+               yaw = cfg.get_double("camera_rig_yaw_deg", 0);
+        if (roll != 0 || pitch != 0 || yaw != 0) {
+            auto axis = [](Vec3 a, double deg) {
+                float h = static_cast<float>(deg * 3.14159265358979 / 360.0);
+                return Quat{std::cos(h), a.x * std::sin(h), a.y * std::sin(h), a.z * std::sin(h)};
+            };
+            rig_fix = Pose{{0, 0, 0}, axis({0, 1, 0}, yaw) * axis({1, 0, 0}, pitch) * axis({0, 0, 1}, -roll)};
+            for (auto& c : calib.cameras) c.head_from_camera = rig_fix * c.head_from_camera;
+            log("camera rig corrected by roll %+.1f, pitch %+.1f, yaw %+.1f deg", roll, pitch, yaw);
+        }
+    };
+    auto log_calibration = [&](const char* from) {
+        log("calibration: %zu cameras from %s (head placement: %s)", calib.cameras.size(), from,
+            calib.head_source.c_str());
+        for (auto& c : calib.cameras) {
+            Vec3 p = c.head_from_camera.position;
+            log("  %-11s %dx%d fx %.1f fy %.1f cx %.1f cy %.1f at (%+.3f %+.3f %+.3f) m%s", c.name.c_str(), c.width,
+                c.height, c.kb4.fx, c.kb4.fy, c.kb4.cx, c.kb4.cy, p.x, p.y, p.z, c.kb4.psvr2 ? " (PSVR2 lens)" : "");
+        }
+    };
+    auto parse3 = [](const std::string& s, float out[3]) {
+        float a = 0, b = 0, c = 0;
+        if (std::sscanf(s.c_str(), "%f , %f , %f", &a, &b, &c) == 3 || std::sscanf(s.c_str(), "%f %f %f", &a, &b, &c) == 3) {
+            out[0] = a;
+            out[1] = b;
+            out[2] = c;
+            return true;
+        }
+        return false;
+    };
+    float psvr2_default_pos[3] = {-0.041f, -0.032f, -0.094f};  // meters, left camera in the head frame (fallback)
+    if (std::string s = cfg.get_string("psvr2_cam0_pos_mm", ""); !s.empty()) {
+        float mm[3];
+        if (parse3(s, mm)) {
+            psvr2_default_pos[0] = mm[0] * 0.001f;
+            psvr2_default_pos[1] = mm[1] * 0.001f;
+            psvr2_default_pos[2] = mm[2] * 0.001f;
+        } else {
+            log("psvr2_cam0_pos_mm: \"%s\" isn't three numbers in mm", s.c_str());
+        }
+    }
+    if (psvr2) {
+        psvr2_source = std::make_unique<Psvr2Source>();
+        log("PSVR2 camera source: waiting for the PSVR2 Toolkit shared memory (SteamVR with the PS VR2 App running)");
+        Psvr2Calibration pcal;
+        float r_raw[2][9] = {};
+        bool have_r_raw = false;
+        bool said_wait = false;
+        while (!g_stop) {
+            std::string e;
+            if (!psvr2_source->attached()) {
+                if (!psvr2_source->try_attach(e)) {
+                    if (!said_wait) {
+                        said_wait = true;
+                        log("waiting for the PSVR2 Toolkit shared memory (%s)", e.c_str());
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                    continue;
+                }
+                said_wait = false;
+                log("attached to the PSVR2 Toolkit shared memory");
+            }
+            if (psvr2_source->load_calibration(pcal, r_raw, have_r_raw, e)) break;
+            if (!said_wait) {
+                said_wait = true;
+                log("PSVR2 camera calibration not ready yet (%s)", e.c_str());
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+        if (g_stop) return 0;
+        Pose cam0;
+        if (have_r_raw) {
+            cam0 = psvr2_head_from_camera_rotation(r_raw[0]);
+            psvr2_rot_from_calib = true;
+        } else {
+            const float oh = static_cast<float>(82.5 * 3.14159265358979 / 180.0);  // looking ahead, 15 deg down
+            cam0.orientation = Quat{std::cos(oh), std::sin(oh), 0, 0};
+            log("PSVR2 calibration has no camera rotation matrices (0xd0c block); assuming the camera looks straight "
+                "ahead (15 deg down) until psvr2_cam0_rot_deg or the live head poses say otherwise");
+        }
+        if (std::string s = cfg.get_string("psvr2_cam0_rot_deg", ""); !s.empty()) {
+            float deg[3];
+            if (parse3(s, deg)) {
+                auto axis = [](Vec3 a, double d) {
+                    float h = static_cast<float>(d * 3.14159265358979 / 360.0);
+                    return Quat{std::cos(h), a.x * std::sin(h), a.y * std::sin(h), a.z * std::sin(h)};
+                };
+                cam0.orientation = axis({1, 0, 0}, deg[0]) * axis({0, 1, 0}, deg[1]) * axis({0, 0, 1}, deg[2]);
+                psvr2_rot_from_calib = true;
+                log("PSVR2 camera 0 rotation overridden by psvr2_cam0_rot_deg (%+.1f %+.1f %+.1f deg)", deg[0], deg[1],
+                    deg[2]);
+            } else {
+                log("psvr2_cam0_rot_deg: \"%s\" isn't three numbers in degrees", s.c_str());
+            }
+        }
+        psvr2_F0_cam0 = cam0;
+        std::string e;
+        if (!build_psvr2_calibration(pcal, cam0, calib, e)) {
+            log("PSVR2 calibration: %s", e.c_str());
+            return 1;
+        }
+        psvr2_base_poses.reserve(calib.cameras.size());
+        for (auto& c : calib.cameras) psvr2_base_poses.push_back(c.head_from_camera);
+        for (int i = 0; i < 4; ++i) {
+            if (!pcal.has_config[i]) continue;
+            const Psvr2CameraConfig& c = pcal.configs[i];
+            log("PSVR2 camera %u: %ux%u config, fx %.2f fy %.2f cx %.2f cy %.2f", c.cam_id, c.width_px, c.height_px,
+                c.px_mat[0], c.px_mat[4], c.px_mat[2], c.px_mat[5]);
+        }
+        for (int i = 0; i < 3; ++i) {
+            if (!pcal.has_transform[i]) continue;
+            const Psvr2CameraTransform& t = pcal.transforms[i];
+            log("PSVR2 camera transform %u -> %u: pos (%+.4f %+.4f %+.4f) m", t.from_cam_id, t.to_cam_id, t.pos[0],
+                t.pos[1], t.pos[2]);
+        }
+        if (!psvr2_live_extrinsics) {
+            Pose phys0{{psvr2_default_pos[0], psvr2_default_pos[1], psvr2_default_pos[2]}, psvr2_F0_cam0.orientation};
+            {
+                std::lock_guard<std::mutex> l(calib_m);
+                psvr2_H = phys0 * inverse(psvr2_td_fix);
+                psvr2_have_H = true;
+                for (size_t i = 0; i < calib.cameras.size() && i < psvr2_base_poses.size(); ++i)
+                    calib.cameras[i].head_from_camera = (phys0 * inverse(psvr2_F0_cam0)) * psvr2_base_poses[i];
+            }
+        }
+        apply_rig_correction();
+        log_calibration("the PSVR2 Toolkit");
+    } else if (!generic) {
         std::string cal_path = cfg.get_path("calibration_file", "/persist/xrservice.json");
         std::string dev_cfg = cfg.get_path("device_config", "");
         std::string e;
         if (load_frame_calibration(cal_path, dev_cfg, calib, e)) {
-            log("calibration: %zu cameras from %s (head placement: %s)", calib.cameras.size(), cal_path.c_str(),
-                calib.head_source.c_str());
-            // Small hand-tuned correction of how the camera rig sits on the head, for when the hands drift up or
-            // down as you turn your head (a tilt between the factory calibration and SteamVR's head frame).
-            // Head frame: x right, y up, z back. roll > 0 lifts hands on your left and lowers them on your right;
-            // pitch > 0 lifts hands in front of you; yaw > 0 moves them to your left.
-            double roll = cfg.get_double("camera_rig_roll_deg", 0), pitch = cfg.get_double("camera_rig_pitch_deg", 0),
-                   yaw = cfg.get_double("camera_rig_yaw_deg", 0);
-            if (roll != 0 || pitch != 0 || yaw != 0) {
-                auto axis = [](Vec3 a, double deg) {
-                    float h = static_cast<float>(deg * 3.14159265358979 / 360.0);
-                    return Quat{std::cos(h), a.x * std::sin(h), a.y * std::sin(h), a.z * std::sin(h)};
-                };
-                Pose fix{{0, 0, 0}, axis({0, 1, 0}, yaw) * axis({1, 0, 0}, pitch) * axis({0, 0, 1}, -roll)};
-                for (auto& c : calib.cameras) c.head_from_camera = fix * c.head_from_camera;
-                log("camera rig corrected by roll %+.1f, pitch %+.1f, yaw %+.1f deg", roll, pitch, yaw);
-            }
-            for (auto& c : calib.cameras) {
-                Vec3 p = c.head_from_camera.position;
-                log("  %-11s %dx%d fx %.1f at (%+.3f %+.3f %+.3f) m", c.name.c_str(), c.width, c.height, c.kb4.fx, p.x,
-                    p.y, p.z);
-            }
+            apply_rig_correction();
+            log_calibration(cal_path.c_str());
         } else {
             log("no camera calibration (%s); backends that need 3D won't work", e.c_str());
         }
     }
 
-    CamtapSource source;
-    std::string err;
-    if (!source.listen(err)) {
-        log("can't listen for camera frames: %s (is fht_camtap_dump running?)", err.c_str());
-        return 1;
+    std::unique_ptr<CamtapSource> camtap_source;
+    CameraSource* source = nullptr;
+    if (psvr2) {
+        source = psvr2_source.get();
+        log("backend %s, PSVR2 camera source", backend->name().c_str());
+    } else if (!generic) {
+        camtap_source = std::make_unique<CamtapSource>();
+        std::string err;
+        if (!camtap_source->listen(err)) {
+            log("can't listen for camera frames: %s (is fht_camtap_dump running?)", err.c_str());
+            return 1;
+        }
+        source = camtap_source.get();
+        log("backend %s, waiting for XRService (camtap must be on: frame_install.sh camtap-on)", backend->name().c_str());
     }
-    log("backend %s, waiting for XRService (camtap must be on: frame_install.sh camtap-on)", backend->name().c_str());
 
     // ---- Camera mapping (node -> rig index), refreshed when an unknown node shows up.
     bool clock_logged = false;
     std::map<int, int> node_camera;   // video node -> rig index (-1 = ignore: duplicate or not a tracking camera)
     std::vector<std::string> roles;   // rig index -> role / sensor name
+    if (psvr2) {
+        roles = {"psvr2_left", "psvr2_right"};
+        node_camera[0] = 0;
+        node_camera[1] = 1;
+    }
     auto camera_index = [&](const std::string& name) {
         auto known = std::find(roles.begin(), roles.end(), name);
         if (known != roles.end()) return static_cast<int>(known - roles.begin());
@@ -362,7 +571,36 @@ int main(int argc, char** argv) {
         int hp = cfg.get_int("head_pose_port", wire::kDefaultHeadPort);
         if (hp > 0 && !head_feed.start(static_cast<uint16_t>(hp), herr)) log("head pose feed off: %s", herr.c_str());
     }
-    std::atomic<uint64_t> head_hits{0}, head_misses{0}, head_held{0};
+    // Unified binary: OpenVR poll (poses/controller inputs) + 3pt body model -> virtual trackers (UDP 27872).
+    struct HandSnap {
+        std::mutex m;
+        bool valid[2] = {false, false};
+        Pose device_raw[2]{};
+        Clock::time_point at[2]{};
+    };
+    HandSnap hand_snap;
+    Body3PTRunner body3pt_runner;
+    {
+        std::string b3err;
+        const bool want_body3pt = cfg.get_bool("body3pt", true);
+        const bool want_emu = cfg.get_bool("finger_emulation", false);
+        if (want_body3pt || want_emu) {
+            bool ok = body3pt_runner.start(
+                cfg, [&out](const wire::PadInputPacket& p) { out.send_pad(p); },
+                [&head_feed]() { return static_cast<uint8_t>(head_feed.controller_held() & 3); },
+                [&hand_snap](int side, Pose& p) {
+                    std::lock_guard<std::mutex> l(hand_snap.m);
+                    if (!hand_snap.valid[side] || Clock::now() - hand_snap.at[side] > std::chrono::milliseconds(300))
+                        return false;
+                    p = hand_snap.device_raw[side];
+                    return true;
+                },
+                [&head_feed]() { return head_feed.pc_address(); }, b3err);
+            if (ok) log("%s: %s", want_body3pt ? "body3pt" : "finger emulation", body3pt_runner.status().c_str());
+            else log("body3pt / finger emulation off: %s", b3err.c_str());
+        }
+    }
+    std::atomic<uint64_t> head_hits{0}, head_misses{0}, head_held{0}, head_from_camera{0};
     Pose last_head{};
     Clock::time_point last_head_at{};
     std::mutex proc_cfg_m;          // config edits for the gesture settings (pinch, aim, dashboard) while running
@@ -384,7 +622,13 @@ int main(int argc, char** argv) {
     Pacing pace_send, pace_capture;
     CpuWatch cpu_watch;   // under pace_m: core and clock of each tracking frame
     BatteryWatch battery;
-    std::thread worker([&] {
+    const bool finger_emu = cfg.get_bool("finger_emulation", false);
+    const std::string emu_fallback = cfg.get_string("finger_emulation_fallback", "neutral");
+    const float emu_max_offset = static_cast<float>(cfg.get_double("finger_emulation_max_offset_m", 0.15));
+    const float emu_max_angle = static_cast<float>(cfg.get_double("finger_emulation_max_angle_deg", 75.0));
+    const bool emu_require_fov = cfg.get_bool("finger_emulation_require_fov", true);
+    std::thread worker;
+    if (!generic) worker = std::thread([&] {
         // Tracking on the fast cores (tracker_cpus); the model's threads, made when the backend starts, stay with it.
         log("tracking runs on %s", place_tracking_thread(cfg.get_string("tracker_cpus", "auto")).c_str());
         HandProcessor proc[2] = {HandProcessor(Side::Left), HandProcessor(Side::Right)};
@@ -416,6 +660,7 @@ int main(int argc, char** argv) {
         int64_t last_capture_ns = 0;
         bool hand_was[2] = {false, false};
         uint8_t held_seen = 0, pc_ctl_seen = 0;
+        int emu_logged[2] = {0, 0};
         bool streaming_seen = false;
         RoomViewGate game_input;
         bool at_surface[2] = {false, false};
@@ -446,6 +691,8 @@ int main(int argc, char** argv) {
         std::vector<ImagePtr> set;
         std::vector<std::string> set_roles;
         std::vector<std::pair<int, int>> set_dimensions;
+        Pose set_camera_pose{};
+        bool set_camera_pose_valid = false;
         Clock::time_point frames_at = Clock::now();
         bool frames_stopped = false;
         while (!g_stop) {
@@ -473,6 +720,8 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 set.swap(box.set);
+                set_camera_pose = box.camera_pose;
+                set_camera_pose_valid = box.camera_pose_valid;
                 if (!backend_ready) {
                     set_roles.swap(box.roles);
                     set_dimensions.swap(box.dimensions);
@@ -483,6 +732,7 @@ int main(int argc, char** argv) {
             }
             if (!backend_ready) {
                 CameraRig r;
+                std::lock_guard<std::mutex> cl(calib_m);
                 for (auto& name : set_roles) {
                     CameraCalibration c;
                     c.name = name;
@@ -517,6 +767,8 @@ int main(int argc, char** argv) {
                 }
                 std::string e;
                 Config bcfg = cfg;
+                if (psvr2 && !bcfg.has("mediapipe_search_cameras"))
+                    bcfg.set("mediapipe_search_cameras", "psvr2_left,psvr2_right");
                 const auto choice = backend_override.empty() ? cfg.get_string("backend", "auto") : backend_override;
                 const bool meta = backend->name() == "umetrack" && select_tracking_model(choice, bcfg);
                 bool started = backend->init(r, bcfg, e);
@@ -588,11 +840,21 @@ int main(int argc, char** argv) {
                 in.frames.push_back(std::move(f));
             }
             if (in.frames.empty()) { set.clear(); continue; }
+            // Experimental controller-held finger emulation: held controllers with a valid OpenVR pose seed the hand
+            // model instead of pausing that side.
+            uint8_t emu_sides = 0;
+            Pose emu_ctl_raw[2]{};
+            if (finger_emu) {
+                uint8_t hb = static_cast<uint8_t>(head_feed.controller_held() & 3);
+                for (int k = 0; k < 2; ++k)
+                    if ((hb & (1u << k)) && body3pt_runner.controller_raw(k, emu_ctl_raw[k]))
+                        emu_sides |= static_cast<uint8_t>(1u << k);
+            }
             // A hand holding a controller isn't tracked or searched for (pause_when_controllers_active): saves the
             // tracking runs, and no half-tracked hand shows up around the controller.
             {
                 uint8_t h = head_feed.controller_held();  // held, minus the hands to look for (controller resting)
-                in.paused = pause_held ? static_cast<uint8_t>(h & 3 & ~(h >> wire::kHeldLookShift)) : 0;
+                in.paused = pause_held ? static_cast<uint8_t>((h & 3 & ~(h >> wire::kHeldLookShift)) & ~emu_sides) : 0;
                 in.held = pause_held ? static_cast<uint8_t>(h & 3) : 0;
             }
             in.controller_valid = 0;
@@ -601,6 +863,16 @@ int main(int argc, char** argv) {
                     in.controller_valid |= static_cast<uint8_t>(1 << k);
             if (!in.frames.empty()) {
                 in.head_valid = head_feed.at(in.frames[0].timestamp_ns + head_off_ns, in.head);
+                if (!in.head_valid && psvr2 && set_camera_pose_valid) {
+                    // No head poses from a SteamVR driver: the PSVR2 camera 0 pose is in tracking space too, so the
+                    // head pose is the camera pose pulled back through the camera's pose on the head.
+                    std::lock_guard<std::mutex> cl(calib_m);
+                    if (psvr2_have_H) {
+                        in.head = set_camera_pose * inverse(psvr2_H);
+                        in.head_valid = true;
+                        ++head_from_camera;
+                    }
+                }
                 in.motion_valid = in.head_valid;
                 ++(in.head_valid ? head_hits : head_misses);
                 // A missed head pose now and then (a late pose, a timing hiccup) keeps the last one for up to 300 ms
@@ -615,6 +887,25 @@ int main(int argc, char** argv) {
                     ++head_held;
                 }
             }
+            if (emu_sides) {
+                uint8_t ok = 0;
+                Pose hraw;
+                bool have_hraw = body3pt_runner.hmd_raw(hraw);
+                for (int k = 0; k < 2; ++k) {
+                    if (!(emu_sides & (1u << k))) continue;
+                    Pose ctl = emu_ctl_raw[k];
+                    if (!in.head_valid) {
+                        if (!have_hraw) continue;
+                        ctl = inverse(hraw) * ctl;
+                    }
+                    in.controller_pose_valid |= static_cast<uint8_t>(1u << k);
+                    in.controller[k] = ctl.position;
+                    in.controller_rot[k] = ctl.orientation;
+                    ok |= static_cast<uint8_t>(1u << k);
+                }
+                in.finger_emulation = ok != 0;
+                emu_sides = ok;
+            }
             auto t0 = Clock::now();
             if (!in.frames.empty()) {  // camera exposure -> this set reached the tracker (both CLOCK_MONOTONIC)
                 int64_t a = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -626,6 +917,66 @@ int main(int argc, char** argv) {
             BackendOutput o = backend->process(in);
             for (int k = 0; k < 2; ++k)
                 if (in.paused & (1 << k)) o.hands[k].tracked = false;  // every backend, even ones that ignore it
+            // Hand device pose in raw world for 3pt controller-down wrist fallback.
+            for (int k = 0; k < 2; ++k) {
+                bool valid = o.hands[k].tracked && !(emu_sides & (1u << k)) && in.head_valid;
+                Pose raw{};
+                if (valid) {
+                    DevicePose dp = index_device_pose(o.hands[k], default_skeleton_fix(k ? Side::Right : Side::Left));
+                    raw = in.head * dp.composed();
+                }
+                std::lock_guard<std::mutex> l(hand_snap.m);
+                hand_snap.valid[k] = valid;
+                if (valid) {
+                    hand_snap.device_raw[k] = raw;
+                    hand_snap.at[k] = Clock::now();
+                }
+            }
+            uint8_t emu_send = 0;
+            if (emu_sides) {
+                const int64_t fts = in.frames.empty() ? 0 : in.frames[0].timestamp_ns;
+                for (int k = 0; k < 2; ++k) {
+                    if (!(emu_sides & (1u << k))) continue;
+                    const Side side = k ? Side::Right : Side::Left;
+                    Pose ctl_head = in.head_valid ? inverse(in.head) * emu_ctl_raw[k]
+                                                  : Pose{in.controller[k], in.controller_rot[k]};
+                    bool in_fov = !emu_require_fov || controller_in_camera_fov(ctl_head, rig_used, 0.10f);
+                    const char* why = nullptr;
+                    bool near = false;
+                    if (o.hands[k].tracked && !o.hands[k].pose_only) {
+                        DevicePose dp = index_device_pose(o.hands[k], default_skeleton_fix(side));
+                        near = controller_pose_gate(ctl_head, dp.composed(), emu_max_offset, emu_max_angle, &why);
+                    } else {
+                        why = "hand model not tracking";
+                    }
+                    int state = 0;
+                    const char* reason = nullptr;
+                    if (!in_fov) {
+                        state = 2;
+                        reason = "controller outside camera FOV";
+                    } else if (o.hands[k].tracked && !o.hands[k].pose_only && near) {
+                        state = 1;
+                    } else {
+                        reason = why ? why : "hand model not tracking";
+                        state = emu_fallback == "off" ? 3 : 2;
+                    }
+                    if (state == 1) {
+                        emu_send |= static_cast<uint8_t>(1u << k);
+                    } else if (state == 3) {
+                        o.hands[k].tracked = false;
+                    } else {
+                        o.hands[k] = neutral_hand_at_controller(side, ctl_head, fts);
+                        emu_send |= static_cast<uint8_t>(1u << k);
+                    }
+                    if (state != emu_logged[k]) {
+                        emu_logged[k] = state;
+                        std::string r = reason ? std::string(" (") + reason + ")" : "";
+                        log("finger emulation %s: %s%s", k ? "right" : "left",
+                            state == 1 ? "tracking" : state == 3 ? "no skeletal data (fallback off)" : "neutral fallback",
+                            r.c_str());
+                    }
+                }
+            }
             {  // hand_model = passthrough: fht_handview draws your hands from these very pictures
                 const bool wanted = photos.write(rig_used, in, o, std::chrono::steady_clock::now().time_since_epoch().count());
                 if (wanted != photos_wanted) log(wanted ? "passthrough hands: giving the hand view pictures of your hands"
@@ -721,8 +1072,19 @@ int main(int argc, char** argv) {
             proc[1].block_dashboard(passthrough.engaged());  // before a held dashboard pinch is let go (palm_pinch_recenter)
             const HandFrame measured[2] = {proc[0].process(o.hands[0], head), proc[1].process(o.hands[1], head)};
             wire::Packet p = make_packet(measured[0], measured[1], seq++, ts);
+            for (int k = 0; k < 2; ++k) {
+                if (!(emu_sides & (1u << k))) continue;
+                if (emu_send & (1u << k)) {
+                    p.hands[k].tracked = 1;
+                    p.hands[k].flags |= wire::kFingerEmulation;
+                }
+                p.hands[k].buttons = 0;
+                p.hands[k].gestures = 0;
+                std::memset(p.hands[k].pinch, 0, sizeof(p.hands[k].pinch));
+                p.hands[k].grip = 0;
+            }
             {
-                auto pinching = [&](int k) { return p.hands[k].tracked && !o.hands[k].pose_only && !o.hands[k].predicted && proc[k].palm_pinch(); };
+                auto pinching = [&](int k) { return !(in.controller_pose_valid & (1u << k)) && p.hands[k].tracked && !o.hands[k].pose_only && !o.hands[k].predicted && proc[k].palm_pinch(); };
                 auto wrist = [&](int k) {
                     const wire::Pose& w = p.hands[k].joints[1].pose;  // head space here (before to_room)
                     return Vec3{w.px, w.py, w.pz};
@@ -741,9 +1103,11 @@ int main(int argc, char** argv) {
                 }
                 if (ts < passthrough_until) p.hands[1].buttons |= wire::kPassthrough;
             }
-            for (int k = 0; k < 2; ++k)
+            for (int k = 0; k < 2; ++k) {
+                if (emu_sides & (1u << k)) continue;  // controller inputs, not the emulated hand model
                 for (const char* n : proc[k].notes)
                     std::fprintf(stderr, "fht-trackerd: input: %s hand, %s\n", k ? "right" : "left", n);
+            }
             wire::UpsamplerPacket upsampler{};
             auto to_wire = [](const Pose& q) -> wire::Pose {
                 return {q.position.x, q.position.y, q.position.z, q.orientation.w,
@@ -934,7 +1298,11 @@ int main(int argc, char** argv) {
     // Settings read only when the backend starts: changing them live does nothing until the tracker restarts.
     const char* restart_keys[] = {"backend", "umetrack_model", "umetrack_threads", "umetrack_hand_scale",
                                  "umetrack_thumb_scale", "tracker_cpus", "umetrack_backbone",
-                                 "umetrack_backbone_check", "mediapipe_engine", "mediapipe_model"};
+                                 "umetrack_backbone_check", "mediapipe_engine", "mediapipe_model",
+                                 "ort_provider", "headset", "camera_source", "body3pt", "body3pt_model",
+                                 "body3pt_skel", "body3pt_stride", "finger_emulation", "finger_emulation_fallback",
+                                 "finger_emulation_max_offset_m", "finger_emulation_max_angle_deg",
+                                 "finger_emulation_require_fov"};
     constexpr int kRestartKeys = sizeof(restart_keys) / sizeof(restart_keys[0]);
     std::string restart_vals[kRestartKeys];
     for (int i = 0; i < kRestartKeys; ++i) restart_vals[i] = cfg.get_string(restart_keys[i], "");
@@ -946,7 +1314,7 @@ int main(int argc, char** argv) {
     int fast_cap = cfg.get_int("fast_hands_max_rate", 0);
     const std::string fast_choice = (std::filesystem::path(config_path).parent_path() / "fast_hands").string();
     const std::string modeswitch = "/run/user/" + std::to_string(getuid()) + "/fht-camtap.ctl";
-    const bool camera_rate_available = !test_source;
+    const bool camera_rate_available = !test_source && !psvr2;
     AutoCameraRate auto_rate;
     PlaytimeProfile power_profile;
     bool playtime = false;
@@ -998,6 +1366,13 @@ int main(int argc, char** argv) {
             std::lock_guard<std::mutex> lk(box.m);
             if (box.fresh) ++box.replaced;
             box.set.swap(imgs);
+            box.camera_pose_valid = false;
+            for (const auto& img : box.set)
+                if (img->camera_pose_valid) {
+                    box.camera_pose = img->camera_pose;
+                    box.camera_pose_valid = true;
+                    break;
+                }
             if (!backend_ready) {
                 box.roles = roles;
                 box.dimensions = dimensions;
@@ -1008,22 +1383,141 @@ int main(int argc, char** argv) {
         imgs.clear();  // return any replaced set to the pool off the mailbox lock
     };
 
-    while (!g_stop) {
-        if (!clock_logged && !source.camera_clock().empty()) {
-            clock_logged = true;
-            log("camera timestamps: %s", source.camera_clock().c_str());
+    if (generic) {
+        auto start = Clock::now();
+        auto last_reload = start;
+        while (!g_stop) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            auto now = Clock::now();
+            if (now - last_reload > std::chrono::seconds(1)) {
+                last_reload = now;
+                if (uint32_t pc = head_feed.pc_address(); pc && pc != out.last_found) out.configure(cfg, pc);
+                if (cfg.reload_if_changed()) {
+                    log("config reloaded");
+                    out.configure(cfg, head_feed.pc_address());
+                }
+            }
+            if (run_seconds > 0 && std::chrono::duration<double>(now - start).count() > run_seconds) g_stop = true;
         }
-        source.poll(100, [&](const TapFrame& t) {
+    } else {
+    while (!g_stop) {
+        if (!clock_logged && !source->camera_clock().empty()) {
+            clock_logged = true;
+            log("camera timestamps: %s", source->camera_clock().c_str());
+        }
+        source->poll(100, [&](const TapFrame& t) {
             // Start of the camera stream (startup or reconnect). Not tied to the 10-s stats counters, which reset.
             if (first_frame == Clock::time_point{}) first_frame = Clock::now();
             ++frames;
+            if (psvr2 && t.pose_valid && (!psvr2_have_H || psvr2_H_fallback)) {
+                const int64_t off = static_cast<int64_t>(cfg.get_double("head_time_offset_ms", 0) * 1e6);
+                Pose hp;
+                bool have_hp = head_feed.at(t.timestamp_ns + off, hp);
+                bool good = false;
+                Pose H{};
+                if (have_hp) {
+                    // The tracking pose moves rigidly with the head (same tracking space as SteamVR's raw head pose):
+                    // its pose relative to the head is the head's placement over it, measured over a few frames.
+                    H = inverse(hp) * t.pose;
+                    Quat live_rot = H.orientation * psvr2_td_fix.orientation;
+                    float ln = std::sqrt(live_rot.w * live_rot.w + live_rot.x * live_rot.x + live_rot.y * live_rot.y +
+                                         live_rot.z * live_rot.z);
+                    live_rot = {live_rot.w / ln, live_rot.x / ln, live_rot.y / ln, live_rot.z / ln};
+                    float diff = 2.0f *
+                                 std::acos(std::min(1.0f, std::fabs(psvr2_F0_cam0.orientation.w * live_rot.w +
+                                                                    psvr2_F0_cam0.orientation.x * live_rot.x +
+                                                                    psvr2_F0_cam0.orientation.y * live_rot.y +
+                                                                    psvr2_F0_cam0.orientation.z * live_rot.z))) *
+                                 57.2958f;
+                    bool plausible = H.position.z < 0.0f && H.position.z > -0.25f && std::fabs(H.position.x) < 0.2f &&
+                                     std::fabs(H.position.y) < 0.2f;
+                    // When the headset drops to 3DoF or its tracking map jumps, the SteamVR head pose and the camera
+                    // tracking pose don't agree: skip those samples until they do.
+                    good = plausible && (!psvr2_rot_from_calib || diff < 8.0f);
+                }
+                if (good) {
+                    const auto now = Clock::now();
+                    if (psvr2_H_samples > 0 && now - psvr2_H_last > std::chrono::seconds(1)) psvr2_H_samples = 0;
+                    psvr2_H_last = now;
+                    if (psvr2_H_samples == 0) {
+                        psvr2_H_pos_sum = H.position;
+                        psvr2_H_q0 = H.orientation;
+                        psvr2_H_q_sum = H.orientation;
+                    } else {
+                        psvr2_H_pos_sum = psvr2_H_pos_sum + H.position;
+                        Quat q = H.orientation;
+                        if (q.w * psvr2_H_q0.w + q.x * psvr2_H_q0.x + q.y * psvr2_H_q0.y + q.z * psvr2_H_q0.z < 0)
+                            q = {-q.w, -q.x, -q.y, -q.z};
+                        psvr2_H_q_sum = {psvr2_H_q_sum.w + q.w, psvr2_H_q_sum.x + q.x, psvr2_H_q_sum.y + q.y,
+                                         psvr2_H_q_sum.z + q.z};
+                    }
+                    if (++psvr2_H_samples >= 12) {
+                        const float inv = 1.0f / psvr2_H_samples;
+                        Pose H_avg;
+                        H_avg.position = psvr2_H_pos_sum * inv;
+                        Quat q = psvr2_H_q_sum;
+                        float n = std::sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
+                        H_avg.orientation = {q.w / n, q.x / n, q.y / n, q.z / n};
+                        // The tracking pose is a camera frame rotated from the physical camera by psvr2_td_fix; the
+                        // camera's rotation on the head is the calibration's (or the corrected live one).
+                        Quat live_rot = H_avg.orientation * psvr2_td_fix.orientation;
+                        float ln = std::sqrt(live_rot.w * live_rot.w + live_rot.x * live_rot.x +
+                                             live_rot.y * live_rot.y + live_rot.z * live_rot.z);
+                        live_rot = {live_rot.w / ln, live_rot.x / ln, live_rot.y / ln, live_rot.z / ln};
+                        Pose phys0 = H_avg;
+                        phys0.orientation = psvr2_rot_from_calib ? psvr2_F0_cam0.orientation : live_rot;
+                        float diff = 2.0f * std::acos(std::min(1.0f, std::fabs(psvr2_F0_cam0.orientation.w * live_rot.w +
+                                                                                psvr2_F0_cam0.orientation.x * live_rot.x +
+                                                                                psvr2_F0_cam0.orientation.y * live_rot.y +
+                                                                                psvr2_F0_cam0.orientation.z * live_rot.z))) *
+                                     57.2958f;
+                        std::lock_guard<std::mutex> l(calib_m);
+                        psvr2_H = H_avg;
+                        psvr2_have_H = true;
+                        psvr2_H_fallback = false;
+                        for (size_t i = 0; i < calib.cameras.size() && i < psvr2_base_poses.size(); ++i)
+                            calib.cameras[i].head_from_camera =
+                                rig_fix * (phys0 * inverse(psvr2_F0_cam0)) * psvr2_base_poses[i];
+                        log("PSVR2: camera 0 sits at (%+.1f %+.1f %+.1f) mm in the head frame; rotation from %s "
+                            "(the live-corrected rotation differs by %.1f deg)", phys0.position.x * 1000,
+                            phys0.position.y * 1000, phys0.position.z * 1000,
+                            psvr2_rot_from_calib ? "the calibration" : "the live head pose", diff);
+                        for (auto& c : calib.cameras) {
+                            Vec3 p = c.head_from_camera.position;
+                            Vec3 ax = rotate(c.head_from_camera.orientation, {0, 0, 1});
+                            log("  %-11s at (%+.3f %+.3f %+.3f) m, optical axis (%+.2f %+.2f %+.2f)", c.name.c_str(),
+                                p.x, p.y, p.z, ax.x, ax.y, ax.z);
+                        }
+                        psvr2_H_samples = 0;
+                    }
+                } else if (Clock::now() - first_frame > std::chrono::seconds(2) &&
+                           (psvr2_H_samples == 0 || Clock::now() - psvr2_H_last > std::chrono::seconds(1))) {
+                    // No usable head poses yet (no SteamVR driver, or the headset is in 3DoF / lost tracking): place
+                    // camera 0 at the configured offset with the calibration's rotation. Good poses replace it later.
+                    Pose phys0{{psvr2_default_pos[0], psvr2_default_pos[1], psvr2_default_pos[2]},
+                               psvr2_F0_cam0.orientation};
+                    bool first = !psvr2_have_H;
+                    std::lock_guard<std::mutex> l(calib_m);
+                    psvr2_H = phys0 * inverse(psvr2_td_fix);
+                    psvr2_have_H = true;
+                    psvr2_H_fallback = true;
+                    for (size_t i = 0; i < calib.cameras.size() && i < psvr2_base_poses.size(); ++i)
+                        calib.cameras[i].head_from_camera =
+                            rig_fix * (phys0 * inverse(psvr2_F0_cam0)) * psvr2_base_poses[i];
+                    if (first)
+                        log("PSVR2: %s; placing camera 0 at (%+.1f %+.1f %+.1f) mm (psvr2_cam0_pos_mm) until good "
+                            "head poses arrive", have_hp ? "head poses don't match the camera calibration"
+                                                         : "no head poses from a SteamVR driver yet",
+                            phys0.position.x * 1000, phys0.position.y * 1000, phys0.position.z * 1000);
+                }
+            }
             auto it = node_camera.find(t.node);
             if (it == node_camera.end()) {
-                refresh_mapping();
+                if (!psvr2) refresh_mapping();
                 it = node_camera.find(t.node);
                 if (it == node_camera.end()) {
                     int idx = -1;  // no sensor behind this node
-                    if (!media_ok) {  // no media graph: every node is its own camera
+                    if (!media_ok && !psvr2) {  // no media graph: every node is its own camera
                         idx = camera_index("video" + std::to_string(t.node));
                         log("camera %s", roles[idx].c_str());
                     }
@@ -1037,13 +1531,16 @@ int main(int argc, char** argv) {
                 if (dimensions.size() < roles.size()) dimensions.resize(roles.size());
                 dimensions[cam] = {t.width, t.height};
             }
-            FrameKind k;
+            FrameKind k = FrameKind::Scene;
             {  // brightness sample (16x16 grid): sorts the frame into scene / dark the moment it arrives
                 uint32_t sum = 0;
                 for (int gy = 0; gy < 16; ++gy)
                     for (int gx = 0; gx < 16; ++gx)
                         sum += t.luma[static_cast<size_t>((gy * 2 + 1) * t.height / 32) * t.stride + (gx * 2 + 1) * t.width / 32];
                 sum_last = sum / 256.0f;
+                if (t.always_scene) {
+                    // No alternating dark frames (PSVR2): every frame is tracked.
+                } else {
                 int swaps_before = classifier.swaps();
                 k = classifier.classify(cam, t.timestamp_ns, sum_last);
                 {  // this frame into the camera's recent list; frame-number gaps (a skipped or inserted frame)
@@ -1090,6 +1587,7 @@ int main(int argc, char** argv) {
                         swap_report(cam, what.c_str());
                     }
                 }
+                }
             }
             {  // per-camera picture for the log: how frames got sorted, and how bright each kind was
                 auto& cc = cam_counts[cam];
@@ -1112,6 +1610,8 @@ int main(int argc, char** argv) {
             img->timestamp_ns = t.timestamp_ns;
             img->width = t.width;
             img->height = t.height;
+            img->camera_pose = t.pose;
+            img->camera_pose_valid = t.pose_valid;
             img->pixels.resize(static_cast<size_t>(t.width) * t.height);
             if (t.stride == t.width) {
                 std::memcpy(img->pixels.data(), t.luma, img->pixels.size());
@@ -1129,17 +1629,22 @@ int main(int argc, char** argv) {
             // Drop anything the builder will never emit (shouldn't happen; bounds memory if it does).
             while (pending.size() > 32) pending.erase(pending.begin());
         });
-        if (auto generation = source.connection_generation(); generation != camera_generation) {
+        if (auto generation = source->connection_generation(); generation != camera_generation) {
             camera_generation = generation;
             reset_camera_timing();
             node_camera.clear();  // routing may have changed, including when one live connection replaces another
+            if (psvr2) {
+                node_camera[0] = 0;
+                node_camera[1] = 1;
+            }
             dimensions.clear();
             first_frame = {};
         }
 
-        if (source.connected() != was_connected) {
-            was_connected = source.connected();
-            log(was_connected ? "XRService connected" : "XRService disconnected; waiting");
+        if (source->connected() != was_connected) {
+            was_connected = source->connected();
+            log(psvr2 ? (was_connected ? "PSVR2 Toolkit shared memory attached" : "PSVR2 Toolkit shared memory gone; waiting")
+                      : (was_connected ? "XRService connected" : "XRService disconnected; waiting"));
             clock_logged = false;
         }
         auto now = Clock::now();
@@ -1253,7 +1758,7 @@ int main(int argc, char** argv) {
             if (r != head_resumes_seen) {
                 head_resumes_seen = r;
                 reset_camera_timing();
-                source.reset_alignment();
+                source->reset_alignment();
                 timing_bad = 0;
                 log("head poses are back after a pause (headset woke up?); resetting camera timing and scene/dark sorting");
             }
@@ -1267,7 +1772,7 @@ int main(int argc, char** argv) {
             if (timing_bad >= 2) {
                 timing_bad = 0;
                 reset_camera_timing();
-                source.reset_alignment();
+                source->reset_alignment();
                 log("camera frames have stopped lining up into sets; resetting camera timing and scene/dark sorting");
             }
         }
@@ -1334,9 +1839,9 @@ int main(int argc, char** argv) {
                     lt / 1000.0 / n, lm / 1000.0, la / 1000.0 / n);
             {
                 static int realigns_seen = 0;
-                std::string ck = source.clock_report();
+                std::string ck = source->clock_report();
                 if (!ck.empty()) log("camera stamps: %s", ck.c_str());
-                int r = source.clock_realigns();
+                int r = source->clock_realigns();
                 if (r != realigns_seen) log("camera timestamps jumped %d time(s) (headset slept?); re-aligned", r - realigns_seen);
                 realigns_seen = r;
             }
@@ -1351,11 +1856,13 @@ int main(int argc, char** argv) {
             }
             {
                 uint64_t hits = head_hits.exchange(0), misses = head_misses.exchange(0), got = head_feed.take_count(),
-                         held = head_held.exchange(0);
+                         held = head_held.exchange(0), from_cam = head_from_camera.exchange(0);
                 std::string clk = got ? " (" + head_feed.clock_note() + ")" : "";
                 if (held) clk += "; " + std::to_string(held) + " frames used the last pose";
+                if (from_cam) clk += "; " + std::to_string(from_cam) + " frames used the PSVR2 camera pose as the head";
                 log("head poses from SteamVR: %.0f/s%s; %s", got / secs, clk.c_str(),
-                    got == 0 ? "none arriving (is the updated fht driver loaded? restart SteamVR): tracking relative to the headset" :
+                    got == 0 ? (from_cam ? "none arriving; using the PSVR2 camera pose as the head pose"
+                                         : "none arriving (is the updated fht driver loaded? restart SteamVR): tracking relative to the headset") :
                     hits + misses == 0 ? "no frames" :
                     misses == 0 ? "tracking in room space" :
                     hits == 0 ? "none matched the camera frames: tracking relative to the headset" :
@@ -1370,9 +1877,11 @@ int main(int argc, char** argv) {
         }
         if (run_seconds > 0 && std::chrono::duration<double>(now - start).count() > run_seconds) g_stop = true;
     }
+    }
 
     box.cv.notify_all();
-    worker.join();
+    if (worker.joinable()) worker.join();
+    body3pt_runner.stop();
     if (auto_rate_on) request_auto_camera_rate(fast_choice, modeswitch, AutoCameraRate::Rate::Normal);
     clear_active_model();
     write_pc_mismatch("");

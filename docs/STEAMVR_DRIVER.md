@@ -92,6 +92,29 @@ it has to use those.
 - **The SteamVR dashboard while streaming is drawn by the Frame**, so hand input on it comes from the Frame's
   driver, not the PC's.
 
+## Controller-held finger emulation (`FHT-PAD-L/R`)
+
+`driver_fht` also adds two virtual Knuckles-type controllers, `FHT-PAD-L` and `FHT-PAD-R` (`Prop_ControllerType_String
+= "knuckles"`, input profile `{indexcontroller}/input/index_controller_profile.json`, serial prefix `FHT-PAD`, role
+hint left/right). They stay disconnected and low priority until the tracker sends a `wire::PadInputPacket` (UDP 27870,
+same port as hand packets; magic `FHPD`, 76 bytes) with `valid = 1` for that side; while it is fresh (within
+`pad_stale_ms`, default 300 ms) and the real controller has a valid raw pose, the pad device claims the hand role at
+`pad_priority` (default 2000) and reports the real controller's raw pose. It forwards the real controller's inputs to
+standard Knuckles paths: `/input/trigger/value|click|touch`, `/input/grip/value|click|touch`,
+`/input/thumbstick/x|y|click|touch`, `/input/trackpad/x|y|click|touch`, `/input/a/click|touch`, `/input/b/click|touch`,
+`/input/system/click|touch`, plus `/input/skeleton/left|right` (`VRSkeletalTracking_Full`, `/pose/raw`).
+
+The pad's skeleton is updated from hand packets whose side has `wire::kFingerEmulation` (bit 7 of `Hand.flags`), using
+the same `SkeletonFix` and SteamVR bone conversion as the hand device, with the real controller pose as the device
+pose. Without that flag (fallback `off`, or emulation off) no skeleton update is sent; SteamVR keeps the last skeleton
+while the pad continues forwarding controller inputs. When PadInput stops being valid/fresh the pad disconnects
+(`deviceIsConnected = false`, priority `-pad_priority`), letting the real controller take the role back. The real
+controller is excluded from `controllers_in_hands` (like `FHT-HAND` and `FHT-BODY`) so the pad is never mistaken for a
+held controller. Input axis mapping reads each controller's `Prop_Axis0Type_Int32..4` (trigger/joystick/trackpad) and
+maps the button bits `A`, `ApplicationMenu`, `Grip`, `System` and axis clicks; PSVR2 Sense/Frame/generic controller
+legacy axis layouts should be verified on hardware. The pad render model is `{fht}fht_hand_invisible` so games draw
+their own hand from the skeleton. Settings: `pad_priority` (default 2000), `pad_stale_ms` (default 300).
+
 ## Filtering, prediction and upsampling
 
 The tracker filters measured wrist motion, joint angles and pointer poses at camera rate.

@@ -86,6 +86,14 @@ controller_rest_no_hand_ms = 0
 # Once a controller has had a side, the hand takes it back only after the controller has been out of it for
 # handover_settle_ms (every switch makes SteamVR reload every app's bindings, so a flickering report must not flip it).
 handover_settle_ms = 500
+
+# --- Experimental controller-held finger emulation (FHT-PAD-L/R, trackerd finger_emulation = 1) ----------------------
+# The virtual Knuckles-type pad devices claim a hand role at pad_priority while PadInput packets arrive and the real
+# controller is held; they disconnect when emulation stops. pad_stale_ms = how long after the last PadInput they stay.
+pad_priority = 2000
+pad_stale_ms = 300
+# SteamVR input profile for the pad devices (controller type "knuckles").
+pad_profile = {indexcontroller}/input/index_controller_profile.json
 # With no hand data for no_data_release_ms (hand tracking off, the tracker stopped, the Frame asleep), the controllers
 # get both sides, so games pick them up instead of hands that aren't there.
 no_data_release_ms = 3000

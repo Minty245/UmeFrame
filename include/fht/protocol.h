@@ -63,6 +63,7 @@ enum HandFlags : uint8_t {
     kUpsampled = 1 << 3,        // filtered joints and a valid sample payload in a room-space packet
     kUpsamplerRestart = 1 << 4,
     kUpsamplerPresetMask = 3 << 5,
+    kFingerEmulation = 1 << 7,  // joints are controller-seeded finger bones for Knuckles emulation (not a hand device)
 };
 constexpr unsigned kUpsamplerPresetShift = 5; // 0 vr, 1 reserved, 2 fmm, 3 reserved
 
@@ -143,6 +144,51 @@ struct Hello {
     uint16_t version;  // the hand packet version this PC's driver reads (kCompactVersion); 1 from drivers before v5
     uint16_t size;
 };
+
+// Controller-held finger emulation: the real controller's inputs forwarded to the virtual Knuckles-style pad device
+// in driver_fht (UDP, same port as hand packets). The pad device owns the hand role while these are fresh; its
+// skeleton comes from the hand packet's kFingerEmulation joints.
+enum PadButtons : uint8_t {
+    kPadA = 1 << 0,
+    kPadB = 1 << 1,
+    kPadSystem = 1 << 2,
+    kPadGripClick = 1 << 3,
+    kPadStickClick = 1 << 4,
+    kPadTriggerClick = 1 << 5,
+    kPadTrackpadClick = 1 << 6,
+};
+enum PadTouches : uint8_t {
+    kPadTouchA = 1 << 0,
+    kPadTouchB = 1 << 1,
+    kPadTouchSystem = 1 << 2,
+    kPadTouchGrip = 1 << 3,
+    kPadTouchStick = 1 << 4,
+    kPadTouchTrigger = 1 << 5,
+    kPadTouchTrackpad = 1 << 6,
+};
+constexpr uint32_t kPadInputMagic = 0x44504846;  // "FHPD"
+constexpr uint16_t kPadInputVersion = 1;
+#pragma pack(push, 1)
+struct PadInputHand {
+    uint8_t valid;
+    uint8_t buttons;  // PadButtons
+    uint8_t touch;    // PadTouches
+    uint8_t reserved;
+    float trigger, grip;      // 0-1
+    float stick_x, stick_y;   // -1..1
+    float trackpad_x, trackpad_y;  // -1..1
+};
+struct PadInputPacket {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    uint32_t sequence;
+    int64_t timestamp_ns;  // sender's CLOCK_MONOTONIC
+    PadInputHand hands[2];  // [0] left, [1] right
+};
+#pragma pack(pop)
+static_assert(sizeof(PadInputHand) == 28, "pad input layout");
+static_assert(sizeof(PadInputPacket) == 76, "pad input layout");
 
 static_assert(sizeof(Joint) == 32, "wire layout");
 static_assert(sizeof(Hello) == 8, "wire layout");

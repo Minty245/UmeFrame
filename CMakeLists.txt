@@ -18,6 +18,7 @@ add_library(fht_core STATIC
   src/common/config.cpp
   src/common/frame_calibration.cpp
   src/common/json.cpp
+  src/common/psvr2_camera.cpp
   src/common/synthetic_hand.cpp
   src/common/udp.cpp
   src/gestures/gestures.cpp
@@ -36,8 +37,14 @@ add_library(fht_daemon_core STATIC src/daemon/frame_sets.cpp src/daemon/media_gr
   src/backends/mediapipe/hand_fusion.cpp
   src/backends/umetrack/hand_motion_filter.cpp
   src/output/hand_photo_writer.cpp
-  src/backends/umetrack/ume_geometry.cpp)
+  src/backends/umetrack/ume_geometry.cpp src/daemon/emulation_gate.cpp)
 target_link_libraries(fht_daemon_core PUBLIC fht_core)
+
+# ---- FBS_3PT / FBS_IOBT body model runtime (decoded Meta Quest 3 body pose models; no extra dependencies)
+add_library(fht_body3pt_core STATIC src/backends/body3pt/body3pt.cpp src/backends/body3pt/body3pt_fk.cpp src/backends/body3pt/body3pt_features.cpp)
+target_link_libraries(fht_body3pt_core PUBLIC fht_core)
+target_compile_options(fht_body3pt_core PRIVATE -Wall -Wextra)
+
 set_target_properties(fht_core PROPERTIES CXX_VISIBILITY_PRESET hidden)
 if(WIN32)
   target_link_libraries(fht_core PUBLIC ws2_32)
@@ -115,6 +122,25 @@ if(FHT_BUILD_STEAMVR_DRIVER)
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/drivers/steamvr/fht" "${FHT_DRIVER_DIR}"
     VERBATIM)
   add_dependencies(driver_fht fht_driver_resources)
+
+  set(FHT_TRACKERS_DRIVER_DIR "${CMAKE_BINARY_DIR}/fht_trackers")
+  add_library(driver_fht_trackers SHARED drivers/steamvr/driver_fht_trackers.cpp)
+  target_include_directories(driver_fht_trackers PRIVATE "${OPENVR_INCLUDE_DIR}" src)
+  set_target_properties(driver_fht_trackers PROPERTIES
+    PREFIX ""
+    CXX_VISIBILITY_PRESET hidden
+    RUNTIME_OUTPUT_DIRECTORY "${FHT_TRACKERS_DRIVER_DIR}/bin/${FHT_PLATFORM}"
+    LIBRARY_OUTPUT_DIRECTORY "${FHT_TRACKERS_DRIVER_DIR}/bin/${FHT_PLATFORM}")
+  foreach(cfg Debug Release RelWithDebInfo MinSizeRel)
+    string(TOUPPER ${cfg} CFG)
+    set_target_properties(driver_fht_trackers PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY_${CFG} "${FHT_TRACKERS_DRIVER_DIR}/bin/${FHT_PLATFORM}"
+      LIBRARY_OUTPUT_DIRECTORY_${CFG} "${FHT_TRACKERS_DRIVER_DIR}/bin/${FHT_PLATFORM}")
+  endforeach()
+  add_custom_target(fht_trackers_driver_resources
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/drivers/steamvr/fht_trackers" "${FHT_TRACKERS_DRIVER_DIR}"
+    VERBATIM)
+  add_dependencies(driver_fht_trackers fht_trackers_driver_resources)
 endif()
 
 # ---- fht_inspect: shows which device holds each hand role (Windows; needs openvr_api)
@@ -163,6 +189,14 @@ if(UNIX AND FHT_BUILD_STEAMVR_DRIVER)
   set_target_properties(fht_camtest PROPERTIES BUILD_RPATH "\$ORIGIN" INSTALL_RPATH "\$ORIGIN")
   add_custom_command(TARGET fht_camtest POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${OPENVR_API_LIB}" "$<TARGET_FILE_DIR:fht_camtest>/libopenvr_api.so")
+
+  # fht_body3pt: runs the decoded 3-point body model (head + controllers) from SteamVR poses.
+  add_executable(fht_body3pt tools/fht_body3pt.cpp)
+  target_include_directories(fht_body3pt PRIVATE "${OPENVR_CLIENT_INCLUDE}" src include)
+  target_link_libraries(fht_body3pt PRIVATE fht_body3pt_core fht_core "${OPENVR_API_LIB}" pthread)
+  set_target_properties(fht_body3pt PROPERTIES BUILD_RPATH "\$ORIGIN" INSTALL_RPATH "\$ORIGIN")
+  add_custom_command(TARGET fht_body3pt POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${OPENVR_API_LIB}" "$<TARGET_FILE_DIR:fht_body3pt>/libopenvr_api.so")
 
   # fht_vrsetting: read / change one SteamVR setting while SteamVR runs.
   add_executable(fht_vrsetting tools/fht_vrsetting.cpp)
@@ -240,10 +274,20 @@ if(UNIX AND NOT APPLE)
   add_executable(fht-trackerd
     src/daemon/trackerd.cpp
     src/daemon/camtap_source.cpp
+    src/daemon/psvr2_source.cpp
     src/daemon/room_view.cpp
     src/daemon/media_topology.cpp
+    src/daemon/body3pt_runner.cpp
     src/backends/backend_factory.cpp)
-  target_link_libraries(fht-trackerd PRIVATE fht_core fht_daemon_core pthread)
+  target_link_libraries(fht-trackerd PRIVATE fht_core fht_daemon_core fht_body3pt_core pthread)
+  if(OPENVR_API_LIB)
+    target_include_directories(fht-trackerd PRIVATE "${OPENVR_CLIENT_INCLUDE}" src include)
+    target_link_libraries(fht-trackerd PRIVATE "${OPENVR_API_LIB}")
+    target_compile_definitions(fht-trackerd PRIVATE FHT_WITH_OPENVR)
+    set_target_properties(fht-trackerd PROPERTIES BUILD_RPATH "\$ORIGIN" INSTALL_RPATH "\$ORIGIN")
+    add_custom_command(TARGET fht-trackerd POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${OPENVR_API_LIB}" "$<TARGET_FILE_DIR:fht-trackerd>/libopenvr_api.so")
+  endif()
   find_package(PkgConfig QUIET)
   if(PkgConfig_FOUND)
     pkg_check_modules(FHT_SYSTEMD QUIET IMPORTED_TARGET libsystemd)
@@ -253,6 +297,33 @@ if(UNIX AND NOT APPLE)
     endif()
   endif()
   target_compile_options(fht-trackerd PRIVATE -Wall -Wextra)
+
+  # ---- fht_psvr2_dump: inspect the PSVR2 Toolkit shared memory (calibration, camera poses, camera pictures)
+  add_executable(fht_psvr2_dump tools/fht_psvr2_dump.cpp src/daemon/psvr2_source.cpp)
+  target_link_libraries(fht_psvr2_dump PRIVATE fht_core pthread)
+  target_compile_options(fht_psvr2_dump PRIVATE -Wall -Wextra)
+
+  # ---- fht_psvr2_capture: record PSVR2 camera frames + OpenVR head/controller poses for real-hardware testing
+  if(OPENVR_API_LIB)
+    add_executable(fht_psvr2_capture tools/fht_psvr2_capture.cpp src/daemon/psvr2_source.cpp)
+    target_include_directories(fht_psvr2_capture PRIVATE "${OPENVR_CLIENT_INCLUDE}" src include)
+    target_link_libraries(fht_psvr2_capture PRIVATE fht_core "${OPENVR_API_LIB}" pthread)
+    target_compile_options(fht_psvr2_capture PRIVATE -Wall -Wextra)
+    set_target_properties(fht_psvr2_capture PROPERTIES BUILD_RPATH "\$ORIGIN" INSTALL_RPATH "\$ORIGIN")
+    add_custom_command(TARGET fht_psvr2_capture POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${OPENVR_API_LIB}" "$<TARGET_FILE_DIR:fht_psvr2_capture>/libopenvr_api.so")
+  endif()
+
+  # ---- fht_psvr2_live: stream PSVR2 frames + head pose over local TCP for psvr2_live_trackers.py
+  if(OPENVR_API_LIB)
+    add_executable(fht_psvr2_live tools/fht_psvr2_live.cpp src/daemon/psvr2_source.cpp)
+    target_include_directories(fht_psvr2_live PRIVATE "${OPENVR_CLIENT_INCLUDE}" src include)
+    target_link_libraries(fht_psvr2_live PRIVATE fht_core "${OPENVR_API_LIB}" pthread)
+    target_compile_options(fht_psvr2_live PRIVATE -Wall -Wextra)
+    set_target_properties(fht_psvr2_live PROPERTIES BUILD_RPATH "\$ORIGIN" INSTALL_RPATH "\$ORIGIN")
+    add_custom_command(TARGET fht_psvr2_live POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${OPENVR_API_LIB}" "$<TARGET_FILE_DIR:fht_psvr2_live>/libopenvr_api.so")
+  endif()
 
   # ---- Model backend: umetrack, with MediaPipe as its hand finder (needs ONNX Runtime; the installer downloads it)
   set(FHT_ONNXRUNTIME_DIR "$ENV{HOME}/.local/share/frame-hand-tracking/onnxruntime" CACHE PATH
@@ -289,7 +360,7 @@ if(UNIX AND NOT APPLE)
     get_filename_component(ORT_LIB_DIR "${ORT_LIB}" DIRECTORY)
     target_link_libraries(fht-trackerd PRIVATE fht_models)
     target_compile_definitions(fht-trackerd PRIVATE FHT_WITH_ORT)
-    set_target_properties(fht-trackerd PROPERTIES BUILD_RPATH "${ORT_LIB_DIR}" INSTALL_RPATH "${ORT_LIB_DIR}")
+    set_target_properties(fht-trackerd PROPERTIES BUILD_RPATH "\$ORIGIN;${ORT_LIB_DIR}" INSTALL_RPATH "\$ORIGIN;${ORT_LIB_DIR}")
     set_source_files_properties(src/backends/backend_factory.cpp PROPERTIES COMPILE_DEFINITIONS FHT_WITH_ORT)
     # Model tests: MediaPipe's models in ncnn give what they give in ONNX Runtime (the release workflow runs it).
     add_executable(fht_model_tests tests/test_models.cpp)
@@ -326,7 +397,7 @@ option(FHT_BUILD_TESTS "Build unit tests" ON)
 if(FHT_BUILD_TESTS)
   enable_testing()
   add_executable(fht_tests tests/test_main.cpp tools/settings/conf_file.cpp)
-  target_link_libraries(fht_tests PRIVATE fht_core fht_daemon_core)
+  target_link_libraries(fht_tests PRIVATE fht_core fht_daemon_core fht_body3pt_core)
   target_include_directories(fht_tests SYSTEM PRIVATE third_party)
   target_compile_definitions(fht_tests PRIVATE FHT_TEST_DATA="${CMAKE_SOURCE_DIR}/tests/data"
                                                FHT_WORDS="${CMAKE_SOURCE_DIR}/third_party/symspell/words_en.txt"

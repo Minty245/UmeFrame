@@ -53,6 +53,8 @@ MetaDetector::Feed MetaDetector::feed_for(const std::string& camera) {
     // Separate this view from the left feeds. The original shared slot could
     // discard both upper views even when all four images had arrived together.
     if (camera == "upper_right") return {3, "rot90ccw", {225, 270, 180, 315}};
+    if (camera == "psvr2_left") return {0, "none", {180, 90, 270, 0}};
+    if (camera == "psvr2_right") return {2, "none", {180, 225, 135, 270}};
     return {0, "none", {180, 90, 270, 0}};
 }
 

@@ -57,6 +57,11 @@ struct BackendInput {
     // hand holding it, often labeled as the other side.
     uint8_t controller_valid = 0;
     Vec3 controller[2]{};
+    // Experimental controller-held finger emulation: controller pose (same space as `head`/controller positions)
+    // for sides seeded from the controller instead of the detector. Only the bits in controller_pose_valid apply.
+    uint8_t controller_pose_valid = 0;
+    Quat controller_rot[2]{};
+    bool finger_emulation = false;  // track controller-seeded hands for finger bones; inputs stay with the controller
     bool verify_detector_seeds = false;  // internal finder pass: use landmarks instead of a guessed hand pose
     int missing_side = -1;               // directed search: 0 left, 1 right, -1 normal two-hand search
     Vec3 followed_wrist{};               // other wrist at search time, in head coordinates
@@ -80,6 +85,7 @@ struct BackendOutput {
     std::array<bool, 2> held_sample{};
     std::array<std::optional<BackendMotionSample>, 2> motion;
     std::array<bool, 2> at_surface{};  // the hand is typing or pointing on the desk: no laser, no pinches from it
+    std::array<bool, 2> emulated{};    // controller-seeded finger bones (no gesture/input meaning)
     std::array<HandState, 2> hands;   // [0] left, [1] right, joints in the HMD frame
     std::vector<HandState> recovery_candidates;  // internal finder results, in rank order
     // Direct finder boxes whose landmark check failed. The pose model must still confirm them.

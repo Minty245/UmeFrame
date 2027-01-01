@@ -364,7 +364,7 @@ bool make_crop(const SourceCamera& cam, const Vec3* points, int n, bool mirror, 
     return true;
 }
 
-CropProjection::CropProjection(const KB4& lens) : lens_(lens) {
+CropProjection::CropProjection(const KB4& lens) : lens_(lens), model_(lens.psvr2) {
     for (int i = 0; i < steps; ++i) {
         double theta = std::acos(double(i) / steps);
         scale_[i] = lens.distort(theta) / std::sin(theta);
@@ -373,6 +373,7 @@ CropProjection::CropProjection(const KB4& lens) : lens_(lens) {
 }
 
 bool CropProjection::project(Vec3 p, double& u, double& v) const {
+    if (model_) return lens_.project(p, u, v);
     if (!(p.z > 0)) return false;
     const double x = p.x, y = p.y, z = p.z;
     const double inv = 1.0 / std::sqrt(x * x + y * y + z * z);

@@ -9,36 +9,27 @@
 #include <string>
 
 #include "camtap/camtap_protocol.h"
+#include "daemon/camera_source.h"
 
 namespace fht {
 
-struct TapFrame {
-    int node = -1;              // N of /dev/videoN
-    uint32_t sequence = 0;
-    int64_t timestamp_ns = 0;   // V4L2 timestamp, CLOCK_MONOTONIC
-    int width = 0, height = 0;
-    int stride = 0;             // real row stride (camtap::luma_stride)
-    uint32_t pixelformat = 0;
-    const uint8_t* luma = nullptr;  // 8-bit luma rows; valid only inside the callback (XRService reuses the buffer)
-};
-
-class CamtapSource {
+class CamtapSource : public CameraSource {
 public:
     CamtapSource() = default;
-    ~CamtapSource();
+    ~CamtapSource() override;
     CamtapSource(const CamtapSource&) = delete;
     CamtapSource& operator=(const CamtapSource&) = delete;
 
     bool listen(std::string& error);
     // Waits up to `timeout_ms` for data and handles everything pending. Calls `on_frame` for 8-bit luma frames
     // (GREY, NV12, NV21); other formats are counted in skipped_formats(). Returns false only on a fatal error.
-    bool poll(int timeout_ms, const std::function<void(const TapFrame&)>& on_frame);
-    bool connected() const { return conn_ >= 0; }
-    uint64_t connection_generation() const { return generation_; }
+    bool poll(int timeout_ms, const std::function<void(const TapFrame&)>& on_frame) override;
+    bool connected() const override { return conn_ >= 0; }
+    uint64_t connection_generation() const override { return generation_; }
     uint64_t skipped_formats() const { return skipped_; }
     // Which clock the camera timestamps turned out to use ("" until the first frame). Timestamps handed out are
     // always converted to CLOCK_MONOTONIC.
-    const std::string& camera_clock() const { return clock_name_; }
+    const std::string& camera_clock() const override { return clock_name_; }
 
 private:
     struct Mapped {
@@ -58,12 +49,12 @@ private:
     int64_t to_monotonic(int64_t ts, int node);
 public:
     // Times a camera's timestamps jumped (e.g. its clock stopped while the headset slept) and were re-aligned.
-    int clock_realigns() const { return realigns_; }
+    int clock_realigns() const override { return realigns_; }
     // Take the timestamp alignment afresh from the next frame.
-    void reset_alignment() { node_clk_.clear(); }
+    void reset_alignment() override { node_clk_.clear(); }
     // Per camera since the last call: how long after its timestamp each frame arrived, and whether the stamps were
     // off and aligned to arrival instead. "" if no frames.
-    std::string clock_report();
+    std::string clock_report() override;
 private:
     int clock_kind_ = -1;          // -1 unknown yet, 0 monotonic, 1 boottime, 2 realtime, 3 unrecognized
     struct NodeClock {

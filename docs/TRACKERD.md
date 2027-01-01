@@ -17,7 +17,7 @@ journalctl --user -u fht-trackerd -f              # watch it
 frame_install.sh tracker-off                      # stop
 ```
 
-Or by hand: `~/.local/share/frame-hand-tracking/bin/fht-trackerd [--backend synthetic] [--seconds N]`.
+Or by hand: `~/.local/share/frame-hand-tracking/bin/fht-trackerd [--backend synthetic] [--headset auto|steam_frame|psvr2|generic] [--source camtap|psvr2|none] [--seconds N]`.
 Only one program can receive camtap frames: stop the daemon before running `fht_camtap_dump`.
 
 ## What it does
@@ -91,6 +91,94 @@ Only one program can receive camtap frames: stop the daemon before running `fht_
 | `null` | No hands. For measuring the pipeline's own cost. |
 | `umetrack` | Meta's UmeTrack (ONNX, `int8` / `int8_fine` / `float`) follows hands found by MediaPipe, in room space. The default. |
 | `mercury` | Removed (its models didn't suit the Frame's cameras). |
+
+## Unified binary: headset profiles, 3pt body tracking, finger emulation
+
+`fht-trackerd` is the single tracker binary for Steam Frame, PSVR2 and generic HMDs:
+
+| Headset profile | Camera / hand tracking | 3pt body tracking |
+|---|---|---|
+| `steam_frame` (auto on a Frame) | `camtap` + Frame hand models | yes (controllers + hands when down) |
+| `psvr2` (auto with PSVR2 Toolkit shm) | `psvr2_source` + PSVR2 cameras | yes (PSVR2 controllers/HMD + hands when down) |
+| `generic` (auto otherwise, or `camera_source = none`) | none | yes (OpenVR HMD/controllers only) |
+
+Choose with `headset = auto|steam_frame|psvr2|generic` in `handtracking.conf` or `--headset`, and override the camera
+source with `camera_source = auto|camtap|psvr2|none` or `--source`. An explicit `headset` (not `auto`) overrides
+`camera_source`; `--source` overrides both. Generic HMDs never start the camera source, hand backend or hand loop.
+
+**3pt body tracking.** The daemon loads `models/body3pt/body_3pt.ufb3` (or `body3pt_model = body_iobt`) and the FK
+skeleton, polls OpenVR from its own background thread (HMD and controller poses in Standing and Raw universes), and
+runs the model on a separate display-rate thread: the model runs every `body3pt_stride` display frames (auto: about
+36 Hz, e.g. stride 2 at 90 Hz) while eight virtual tracker poses go out every display frame (extrapolated between
+model runs) over UDP 27872 to `driver_fht_trackers` (local and, when known, the PC). Wrists come from the controllers
+while they are held, and from the hand model's Index-style device pose when the controllers are put down; picking a
+controller up switches that side back. The thread never builds a backlog: a late tick is dropped rather than queued.
+Missing SteamVR or missing model files are logged and leave the rest of the tracker running.
+
+**Experimental controller-held finger emulation (`finger_emulation = 1`).** While a controller is held, the hand
+backend is told to bypass the detector for that side and seed the hand model from the controller pose (the inverse of
+`index_device_pose`); the model follows the hand around the controller and outputs finger bones. Controller inputs are
+zeroed in the hand packet and forwarded separately as a `wire::PadInputPacket` (buttons, trigger, grip, stick, trackpad)
+to `driver_fht`, which adds two virtual Knuckles-type devices (`FHT-PAD-L/R`, controller type `knuckles`, priority
+`pad_priority`, default 2000). While PadInput is fresh the pad owns that hand role and supplies the finger skeleton
+(`kFingerEmulation` joints) plus the forwarded controller inputs; when emulation stops or the controller is put down it
+disconnects and the real controller takes over. Finger-bone output is gated on both the controller being inside a
+calibrated tracking camera's FOV (`finger_emulation_require_fov`) and the hand model's implied controller pose staying
+within `finger_emulation_max_offset_m` / `finger_emulation_max_angle_deg` of the real controller pose. When either
+gate fails, `finger_emulation_fallback = neutral` sends an open neutral hand anchored at the controller pose, or
+`off` stops sending skeletal data while the pad keeps forwarding controller inputs. Gestures, pinches, passthrough and
+surface keyboard/touchpad are disabled for an emulated side.
+
+**GPU acceleration (optional).** `ort_provider = cpu|cuda|tensorrt|rocm|openvino|directml|coreml` sets the ONNX
+Runtime execution provider for hand sessions. If that provider isn't installed, sessions fall back to CPU and the
+provider status/error is logged; the default remains CPU.
+
+## PSVR2 on a PC (`camera_source = psvr2`)
+
+The same daemon tracks hands from a PSVR2's tracking cameras on a PC, without a Steam Frame. The PSVR2 Toolkit's
+SteamVR driver writes the headset's camera images, calibration and tracking poses into a shared-memory block
+(`/SHARE_VRT2_WIN`); `Psvr2Source` (`src/daemon/psvr2_source.cpp`) reads it the way the Toolkit's Unity setup does.
+
+Run SteamVR with the PS VR2 App and the PSVR2 Toolkit driver, then:
+
+```
+fht-trackerd --source psvr2 [--backend umetrack]
+# or camera_source = psvr2 in handtracking.conf
+fht_psvr2_dump 2 /tmp/psvr2_dump     # checks the shared memory: attach, calibration, 2 PNG frames
+fht_psvr2_capture --seconds 10 --save-hz 10 --out ~/fht_psvr2_capture_001  # luma pairs + OpenVR head/controller poses
+```
+
+- **Cameras.** The two lower tracking cameras (`psvr2_left`, `psvr2_right`), 1016×1016, decoded from the Toolkit's BC4
+  luma buffers with its luma curve. Their KB4 intrinsics come from the Toolkit's `0x50c` calibration block, with the
+  Toolkit's 20-coefficient PSVR2 distortion model (`camera_model.h`, `psvr2 = true`).
+- **Placement on the head.** Camera 0's rotation comes from the Toolkit's `0xd0c` rotation matrix (`r0_raw`, the same
+  `Rx(-14.5°) * r_raw` the Toolkit's SteamVR hooks use) and camera 1's offset from the Toolkit's camera transform tree.
+  The offset on the head is measured from head poses when they arrive from the `fht` SteamVR driver on the same PC
+  (`psvr2_live_extrinsics = 1`): the image slot's tracking pose moves rigidly with the head, so comparing it with
+  SteamVR's raw head pose over the first frames gives camera 0's position. The tracking pose itself is a camera frame
+  rotated from the physical camera by the same `-15° X, -15° Y` the Toolkit's Unity setup applies; the tracker uses the
+  calibration's rotation (or that corrected live rotation if `r0_raw` is missing). Measured on a PSVR2: camera 0 at
+  about `-41, -32, -94` mm looking 17° left / 28° down, camera 1 at `+37, -32, -95` mm looking 17° right / 28° down;
+  the live-corrected rotation agrees with `r0_raw` within 1°. Without head poses (no `fht` driver), camera 0 sits at
+  `psvr2_cam0_pos_mm`. `psvr2_cam0_rot_deg` and `camera_rig_*` fine-tune the placement.
+- **Timestamps.** Image slot timestamps are aligned to arrival (15 ms exposure → delivery), as on the Frame.
+- **Body camera capture.** `fht_psvr2_capture` records the decoded camera luma pairs and interpolated OpenVR
+  head/controller poses into a directory (`manifest.jsonl` + `capture_meta.json`);
+  `docs/meta_runtime/tools/body_3pt/psvr2_capture_ref.py` runs the Quest 3-layout crop + encoder + LSTM reference on
+  it and can save projected overlays. Captures are real camera images: keep them local. See
+  `docs/meta_runtime/tools/body_3pt/README.md`.
+- **Live camera body trackers (experimental).** `fht_psvr2_live` streams PSVR2 luma pairs + OpenVR head poses (and
+  controller Standing poses in header v2) over local TCP; `docs/meta_runtime/tools/body_3pt/psvr2_live_trackers.py`
+  runs the camera encoder/LSTM reference and feeds head + camera upper-body + controller wrists into FBS_IOBT via
+  `fht_body3pt`, sending eight full-body virtual tracker poses (including moving feet/knees) over UDP 27872 to the
+  `fht_trackers` driver (CPU reference speed; `--no-iobt` keeps the direct camera mapping). Experimental accuracy;
+  see `body_3pt/README.md`.
+- **Limitations.** Only two cameras see the hands, both below eye level, so tracking is limited to hands in front of
+  you. The headset has to be worn (or the proximity sensor covered) so the PS VR2 App keeps streaming its cameras; the
+  tracker's shared-memory keepalive keeps tracking in 6DoF while it runs. The `fht` SteamVR driver must be installed in
+  the same SteamVR (`vrpathreg adddriver build/fht`) so head poses reach the tracker on UDP 27871; hands are sent back
+  to it on UDP 27870. Both backends work: UmeTrack with MediaPipe finding hands, and Meta's Quest models
+  (`umetrack_model = meta_int8`, with DET_V81 finding hands and MGV32 microgestures).
 
 ## Tests
 

@@ -1,0 +1,30 @@
+{
+  "jsonid": "input_profile",
+  "controller_type": "fht_tracker",
+  "device_class": "TrackedDeviceClass_GenericTracker",
+  "input_bindingui_mode": "single_device",
+  "driver_name": "fht_trackers",
+  "input_bindingui_right": {
+    "image": "{htc}/icons/vive_tracker.svg"
+  },
+  "priority": 7,
+  "tracker_types": {
+    "TrackerRole_Waist": "{fht_trackers}/input/fht_tracker_waist_profile.json",
+    "TrackerRole_Chest": "{fht_trackers}/input/fht_tracker_chest_profile.json",
+    "TrackerRole_LeftFoot": "{fht_trackers}/input/fht_tracker_left_foot_profile.json",
+    "TrackerRole_RightFoot": "{fht_trackers}/input/fht_tracker_right_foot_profile.json",
+    "TrackerRole_LeftKnee": "{fht_trackers}/input/fht_tracker_left_knee_profile.json",
+    "TrackerRole_RightKnee": "{fht_trackers}/input/fht_tracker_right_knee_profile.json",
+    "TrackerRole_LeftElbow": "{fht_trackers}/input/fht_tracker_left_elbow_profile.json",
+    "TrackerRole_RightElbow": "{fht_trackers}/input/fht_tracker_right_elbow_profile.json"
+  },
+  "input_source": {
+    "/pose/raw": {
+      "type": "pose",
+      "binding_image_point": [
+        63,
+        148
+      ]
+    }
+  }
+}

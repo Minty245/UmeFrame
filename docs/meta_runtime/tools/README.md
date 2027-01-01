@@ -75,6 +75,33 @@ python3 boltnn_extract_ctx.py DET_ENC_V81.ptl det                   # -> det_d0.
 python3 det_v81/export_det_onnx.py det_d0.ctx <out_dir>             # -> det_v81.onnx, det_v81_int8.onnx
 ```
 
+
+### Body 3PT / IOBT (`body_3pt/`)
+```
+python3 ptl_inspect.py model.jit inspected/model
+python3 boltnn_extract_ctx.py inspected/model/boltnn/wrapped_module___loweredModule__.bin inspected/ctx
+python3 body_3pt/export_body3pt.py --ctx inspected/ctx_d0.ctx \
+  --blob inspected/model/boltnn/wrapped_module___loweredModule__.bin --io model.jit \
+  --out ~/.local/share/frame-hand-tracking/models/body3pt/body_3pt.ufb3
+
+python3 ptl_inspect.py model_iobt.jit inspected/model_iobt
+python3 boltnn_extract_ctx.py inspected/model_iobt/boltnn/wrapped_module___loweredModule__.bin inspected/ctx_iobt
+python3 body_3pt/export_body3pt.py --ctx inspected/ctx_iobt_d0.ctx \
+  --blob inspected/model_iobt/boltnn/wrapped_module___loweredModule__.bin --io model_iobt.jit \
+  --out ~/.local/share/frame-hand-tracking/models/body3pt/body_iobt.ufb3
+```
+The 3-point body model (head + left/right wrists) and the 9-point IOBT model (head + shoulders/arms/forearms/wrists).
+`export_body3pt.py` auto-detects the model from `model_io.json` (`--model 3pt|iobt` overrides). `fht_body3pt` runs
+either model from SteamVR head/controller poses (see `body_3pt/README.md`); the runtime lives in
+`src/backends/body3pt/`. The separate `delegate_encoder_V81` / `delegate_lstm_V81` camera pipeline consumes four
+640-wide mono views (Quest 3 side pair 640x480 + front pair 640x512); PSVR2's two 1016x1016
+cameras can be cropped/reprojected into the Quest 3 four-camera layout or PSVR2 pinhole views. `body_3pt/ref_encoder.py`,
+`ref_dlstm.py`, and `body_camera_ref.py` provide a validated Python reference for the camera -> encoder -> LSTM
+pipeline (with a virtual-scene harness); `fht_psvr2_capture` + `body_3pt/psvr2_capture_ref.py` record real PSVR2
+frames/poses and run the same reference offline for hardware testing; `fht_psvr2_live` + `psvr2_live_trackers.py`
+stream the camera pipeline live to the `fht_trackers` virtual tracker driver for eyeball testing. It is not wired
+into C++ `fht_body3pt` yet. See `body_3pt/README.md`.
+
 ## The files
 `fetch_and_build.py` (all of the above from a firmware source), `ptez_unpack.py`, `ptl_inspect.py`, `pte_read.py`
 (unpacking Meta's model files), `boltnn_extract_ctx.py`, `boltnn_decode.py`, `boltnn_encoder.py` (the model blobs),

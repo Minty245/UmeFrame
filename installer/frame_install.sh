@@ -34,6 +34,7 @@ ROOT="$HOME/.local/share/$APP"
 SRC="$ROOT/src"
 BUILD="$ROOT/build"
 DRIVER="$ROOT/driver/fht"          # stable path registered with SteamVR
+TRACKERS_DRIVER="$ROOT/driver/fht_trackers"  # the 8 virtual body trackers (driver_fht_trackers)
 CONF="$HOME/.config/$APP"
 HEADERS=/opt/steamvr/tools/hellovr_vulkan_linux/src/openvr/headers
 
@@ -60,15 +61,15 @@ find_vrpathreg() {
 }
 
 # Register/unregister via vrpathreg, falling back to editing openvrpaths.vrpath directly.
-register() {  # $1 = adddriver|removedriver
-    local reg; reg=$(find_vrpathreg || true)
-    if [ -n "$reg" ] && "$reg" "$1" "$DRIVER" >/dev/null 2>&1; then
+register() {  # $1 = adddriver|removedriver, $2 = driver folder (default $DRIVER)
+    local reg driver="${2:-$DRIVER}"; reg=$(find_vrpathreg || true)
+    if [ -n "$reg" ] && "$reg" "$1" "$driver" >/dev/null 2>&1; then
         say "vrpathreg $1 ok ($reg)"
         return
     fi
     local paths="$HOME/.config/openvr/openvrpaths.vrpath"
     [ -f "$paths" ] || die "Can't find vrpathreg or $paths"
-    python3 - "$paths" "$1" "$DRIVER" <<'EOF'
+    python3 - "$paths" "$1" "$driver" <<'EOF'
 import json, sys
 path, action, driver = sys.argv[1:]
 d = json.load(open(path))
@@ -402,6 +403,9 @@ install|install-prebuilt)
 
     mkdir -p "$ROOT/driver" "$ROOT/bin"
     rm -rf "$DRIVER"; cp -r "$BUILD/fht" "$DRIVER"
+    if [ -f "$BUILD/fht_trackers/driver.vrdrivermanifest" ]; then
+        rm -rf "$TRACKERS_DRIVER"; cp -r "$BUILD/fht_trackers" "$TRACKERS_DRIVER"
+    fi
     cp "$BUILD/fht_fakehand" "$BUILD/fht_calib_show" "$ROOT/bin/"
     for t in fht_mediapipe_offline fht_umetrack_bench fht_umetrack_check fht_clip_replay fht_vrsetting; do
         [ -f "$BUILD/$t" ] && cp "$BUILD/$t" "$ROOT/bin/"
@@ -575,6 +579,7 @@ DESKTOP
     fi
 
     register adddriver
+    [ -f "$TRACKERS_DRIVER/driver.vrdrivermanifest" ] && register adddriver "$TRACKERS_DRIVER"
     [ $prebuilt = 1 ] && rm -rf "$ROOT/.bundle"
     say "Installed. Driver: $DRIVER"
     say "Test: $ROOT/bin/fht_fakehand 127.0.0.1 --mode dashboard"
@@ -622,6 +627,7 @@ uninstall)
     # And in XRService's settings file, what 1.1.x put there (only our two keys; applies when SteamVR next starts it).
     [ -x "$ROOT/bin/fast_hands.sh" ] && "$ROOT/bin/fast_hands.sh" off --no-restart >/dev/null 2>&1 || true
     register removedriver || true
+    [ -f "$TRACKERS_DRIVER/driver.vrdrivermanifest" ] && register removedriver "$TRACKERS_DRIVER" || true
     rm -rf "$ROOT"
     purge=0; rs=0
     for a in "${@:2}"; do

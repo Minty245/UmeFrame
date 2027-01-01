@@ -245,6 +245,15 @@ struct Inbox {
     std::deque<ReceivedPacket> backlog;
 };
 
+// Latest forwarded controller input for the Knuckles-emulation pad devices (UDP, same port as hand packets).
+struct PadInbox {
+    std::mutex m;
+    wire::PadInputPacket packet{};
+    SteadyTime received{};
+    bool have = false;
+    uint32_t last_seq = 0;
+};
+
 int64_t steady_ns(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
 }
@@ -997,6 +1006,239 @@ private:
 };
 
 
+// ------------------------------------------------------------------ Knuckles emulation pad device
+
+// A virtual Knuckles-type controller for experimental controller-held finger emulation. It takes the hand role while
+// the tracker sends PadInput (forwarded real-controller buttons/axes) and skeleton joints flagged kFingerEmulation.
+// When emulation is off or the controller is put down the device disconnects and the real controller takes over.
+class PadDevice : public vr::ITrackedDeviceServerDriver {
+public:
+    explicit PadDevice(Side side) : side_(side), fix_(default_skeleton_fix(side)) {}
+
+    const char* serial() const { return side_ == Side::Left ? "FHT-PAD-L" : "FHT-PAD-R"; }
+
+    vr::EVRInitError Activate(uint32_t id) override {
+        id_ = id;
+        auto* props = vr::VRProperties();
+        auto c = props->TrackedDeviceToPropertyContainer(id);
+        const bool left = side_ == Side::Left;
+        props->SetStringProperty(c, vr::Prop_TrackingSystemName_String, "fht");
+        props->SetStringProperty(c, vr::Prop_ManufacturerName_String, "UmeFrame");
+        props->SetStringProperty(c, vr::Prop_ModelNumber_String, left ? "UmeFrame Knuckles Emulation (Left)" : "UmeFrame Knuckles Emulation (Right)");
+        props->SetStringProperty(c, vr::Prop_SerialNumber_String, serial());
+        props->SetStringProperty(c, vr::Prop_ControllerType_String, "knuckles");
+        props->SetStringProperty(c, vr::Prop_InputProfilePath_String, profile_.c_str());
+        props->SetInt32Property(c, vr::Prop_ControllerRoleHint_Int32,
+                                left ? vr::TrackedControllerRole_LeftHand : vr::TrackedControllerRole_RightHand);
+        props->SetInt32Property(c, vr::Prop_DeviceClass_Int32, vr::TrackedDeviceClass_Controller);
+        props->SetBoolProperty(c, vr::Prop_DeviceProvidesBatteryStatus_Bool, false);
+        props->SetBoolProperty(c, vr::Prop_WillDriftInYaw_Bool, false);
+        props->SetStringProperty(c, vr::Prop_RenderModelName_String, "{fht}fht_hand_invisible");
+        props->SetInt32Property(c, vr::Prop_ControllerHandSelectionPriority_Int32, -priority_);
+        auto* in = vr::VRDriverInput();
+        in->CreateScalarComponent(c, "/input/trigger/value", &trigger_value_, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided);
+        in->CreateBooleanComponent(c, "/input/trigger/click", &trigger_click_);
+        in->CreateBooleanComponent(c, "/input/trigger/touch", &trigger_touch_);
+        in->CreateScalarComponent(c, "/input/grip/value", &grip_value_, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided);
+        in->CreateBooleanComponent(c, "/input/grip/click", &grip_click_);
+        in->CreateBooleanComponent(c, "/input/grip/touch", &grip_touch_);
+        in->CreateScalarComponent(c, "/input/thumbstick/x", &stick_x_, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedTwoSided);
+        in->CreateScalarComponent(c, "/input/thumbstick/y", &stick_y_, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedTwoSided);
+        in->CreateBooleanComponent(c, "/input/thumbstick/click", &stick_click_);
+        in->CreateBooleanComponent(c, "/input/thumbstick/touch", &stick_touch_);
+        in->CreateScalarComponent(c, "/input/trackpad/x", &trackpad_x_, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedTwoSided);
+        in->CreateScalarComponent(c, "/input/trackpad/y", &trackpad_y_, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedTwoSided);
+        in->CreateBooleanComponent(c, "/input/trackpad/click", &trackpad_click_);
+        in->CreateBooleanComponent(c, "/input/trackpad/touch", &trackpad_touch_);
+        in->CreateBooleanComponent(c, "/input/a/click", &a_click_);
+        in->CreateBooleanComponent(c, "/input/a/touch", &a_touch_);
+        in->CreateBooleanComponent(c, "/input/b/click", &b_click_);
+        in->CreateBooleanComponent(c, "/input/b/touch", &b_touch_);
+        in->CreateBooleanComponent(c, "/input/system/click", &system_click_);
+        in->CreateBooleanComponent(c, "/input/system/touch", &system_touch_);
+        vr::EVRInputError e = in->CreateSkeletonComponent(
+            c, left ? "/input/skeleton/left" : "/input/skeleton/right",
+            left ? "/skeleton/hand/left" : "/skeleton/hand/right", "/pose/raw", vr::VRSkeletalTracking_Full, nullptr, 0,
+            &skeleton_);
+        if (e != vr::VRInputError_None) log("CreateSkeletonComponent failed (%d) for %s", e, serial());
+        log("%s knuckles emulation device ready (profile %s)", serial(), profile_.c_str());
+        return vr::VRInitError_None;
+    }
+    void Deactivate() override { id_ = vr::k_unTrackedDeviceIndexInvalid; }
+    void EnterStandby() override {}
+    void* GetComponent(const char*) override { return nullptr; }
+    void DebugRequest(const char*, char* resp, uint32_t size) override {
+        if (size) resp[0] = 0;
+    }
+    vr::DriverPose_t GetPose() override { return pose_; }
+
+    void set_fix(const SkeletonFix& f) { fix_ = f; }
+    void set_priority(int p) { priority_ = std::max(1, p); }
+    void set_profile(const std::string& p) { profile_ = p; }
+
+    void update(const wire::Hand* hand, bool hand_fresh, bool room_space, const vr::TrackedDevicePose_t& hmd_raw,
+                const vr::TrackedDevicePose_t& ctl, bool ctl_valid, const wire::PadInputHand& input, bool pad_fresh) {
+        if (id_ == vr::k_unTrackedDeviceIndexInvalid) return;
+        const bool active = pad_fresh && input.valid != 0 && ctl_valid && ctl.bPoseIsValid && ctl.bDeviceIsConnected;
+        vr::DriverPose_t p{};
+        p.qWorldFromDriverRotation = {1, 0, 0, 0};
+        p.qDriverFromHeadRotation = {1, 0, 0, 0};
+        p.qRotation = {1, 0, 0, 0};
+        p.deviceIsConnected = active;
+        p.poseIsValid = active;
+        p.result = active ? vr::TrackingResult_Running_OK : vr::TrackingResult_Running_OutOfRange;
+        if (active) {
+            const auto& m = ctl.mDeviceToAbsoluteTracking.m;
+            Quat q = HeadHistory::quat_of(m);
+            p.vecPosition[0] = m[0][3];
+            p.vecPosition[1] = m[1][3];
+            p.vecPosition[2] = m[2][3];
+            p.qRotation = to_vr(q);
+            for (int k = 0; k < 3; ++k) {
+                p.vecVelocity[k] = ctl.vVelocity.v[k];
+                p.vecAngularVelocity[k] = ctl.vAngularVelocity.v[k];
+            }
+        } else {
+            p.vecPosition[0] = pose_.vecPosition[0];
+            p.vecPosition[1] = pose_.vecPosition[1];
+            p.vecPosition[2] = pose_.vecPosition[2];
+            p.qRotation = pose_.qRotation;
+        }
+        if (active != active_) {
+            active_ = active;
+            auto c = vr::VRProperties()->TrackedDeviceToPropertyContainer(id_);
+            vr::VRProperties()->SetInt32Property(c, vr::Prop_ControllerHandSelectionPriority_Int32,
+                                                 active ? priority_ : -priority_);
+            log("%s %s the %s-hand role (priority %d%s)", serial(), active ? "takes" : "gives back",
+                side_ == Side::Left ? "left" : "right", active ? priority_ : -priority_,
+                active ? "" : ", reported disconnected");
+        }
+        if (active) {
+            wire::PadInputHand in = input;
+            auto sc = [&](vr::VRInputComponentHandle_t h, float v, float eps = 0.02f) {
+                auto it = sent_.find(h);
+                if (it != sent_.end() && (it->second == v || (std::fabs(v - it->second) < eps && v > 0.0f && v < 1.0f)))
+                    return;
+                sent_[h] = v;
+                vr::VRDriverInput()->UpdateScalarComponent(h, v, 0);
+            };
+            auto sb = [&](vr::VRInputComponentHandle_t h, bool b) {
+                float v = b ? 1.0f : 0.0f;
+                auto it = sent_.find(h);
+                if (it != sent_.end() && it->second == v) return;
+                sent_[h] = v;
+                vr::VRDriverInput()->UpdateBooleanComponent(h, b, 0);
+            };
+            sc(trigger_value_, in.trigger);
+            sb(trigger_click_, (in.buttons & wire::kPadTriggerClick) != 0);
+            sb(trigger_touch_, (in.touch & wire::kPadTouchTrigger) != 0);
+            sc(grip_value_, in.grip);
+            sb(grip_click_, (in.buttons & wire::kPadGripClick) != 0);
+            sb(grip_touch_, (in.touch & wire::kPadTouchGrip) != 0);
+            sc(stick_x_, in.stick_x);
+            sc(stick_y_, in.stick_y);
+            sb(stick_click_, (in.buttons & wire::kPadStickClick) != 0);
+            sb(stick_touch_, (in.touch & wire::kPadTouchStick) != 0);
+            sc(trackpad_x_, in.trackpad_x);
+            sc(trackpad_y_, in.trackpad_y);
+            sb(trackpad_click_, (in.buttons & wire::kPadTrackpadClick) != 0);
+            sb(trackpad_touch_, (in.touch & wire::kPadTouchTrackpad) != 0);
+            sb(a_click_, (in.buttons & wire::kPadA) != 0);
+            sb(a_touch_, (in.touch & wire::kPadTouchA) != 0);
+            sb(b_click_, (in.buttons & wire::kPadB) != 0);
+            sb(b_touch_, (in.touch & wire::kPadTouchB) != 0);
+            sb(system_click_, (in.buttons & wire::kPadSystem) != 0);
+            sb(system_touch_, (in.touch & wire::kPadTouchSystem) != 0);
+            const bool have_bones = hand_fresh && hand && hand->tracked && (hand->flags & wire::kFingerEmulation);
+            if (have_bones) {
+                HandState hs = to_hand_state(*hand);
+                if (!room_space && hmd_raw.bPoseIsValid) {
+                    const auto& hm = hmd_raw.mDeviceToAbsoluteTracking.m;
+                    Quat hq = HeadHistory::quat_of(hm);
+                    Pose head{{hm[0][3], hm[1][3], hm[2][3]}, hq};
+                    for (auto& j : hs.joints) j.pose = head * j.pose;
+                }
+                Pose dev{{ctl.mDeviceToAbsoluteTracking.m[0][3], ctl.mDeviceToAbsoluteTracking.m[1][3],
+                          ctl.mDeviceToAbsoluteTracking.m[2][3]},
+                         HeadHistory::quat_of(ctl.mDeviceToAbsoluteTracking.m)};
+                thumb_frames_from_bend(hs, thumb_axis_);
+                if (fix_.reference_lengths) {
+                    float k = std::clamp(steamvr_reference_scale(hs), 0.7f, 1.3f);
+                    ref_scale_ = ref_scale_ <= 0 ? k : ref_scale_ + 0.02f * (k - ref_scale_);
+                    fix_.reference_scale = ref_scale_;
+                } else {
+                    fix_.reference_scale = 1.0f;
+                }
+                auto bones = to_steamvr_skeleton(hs, dev, fix_);
+                vr::VRBoneTransform_t vb[kSteamVRBoneCount];
+                for (int b = 0; b < kSteamVRBoneCount; ++b) {
+                    vb[b].position = {bones[b].position.x, bones[b].position.y, bones[b].position.z, 1.0f};
+                    vb[b].orientation = {bones[b].orientation.w, bones[b].orientation.x, bones[b].orientation.y,
+                                         bones[b].orientation.z};
+                }
+                vr::EVRInputError e1 = vr::VRDriverInput()->UpdateSkeletonComponent(
+                    skeleton_, vr::VRSkeletalMotionRange_WithController, vb, kSteamVRBoneCount);
+                vr::EVRInputError e2 = vr::VRDriverInput()->UpdateSkeletonComponent(
+                    skeleton_, vr::VRSkeletalMotionRange_WithoutController, vb, kSteamVRBoneCount);
+                ++skel_updates_;
+                if (e1 != vr::VRInputError_None || e2 != vr::VRInputError_None) ++skel_errors_;
+            } else {
+                ++no_bone_frames_;
+            }
+        } else {
+            auto sc = [&](vr::VRInputComponentHandle_t h, float v) {
+                auto it = sent_.find(h);
+                if (it != sent_.end() && it->second == v) return;
+                sent_[h] = v;
+                vr::VRDriverInput()->UpdateScalarComponent(h, v, 0);
+            };
+            auto sb = [&](vr::VRInputComponentHandle_t h, bool b) {
+                float v = b ? 1.0f : 0.0f;
+                auto it = sent_.find(h);
+                if (it != sent_.end() && it->second == v) return;
+                sent_[h] = v;
+                vr::VRDriverInput()->UpdateBooleanComponent(h, b, 0);
+            };
+            for (auto h : {trigger_value_, grip_value_, stick_x_, stick_y_, trackpad_x_, trackpad_y_}) sc(h, 0.0f);
+            for (auto h : {trigger_click_, trigger_touch_, grip_click_, grip_touch_, stick_click_, stick_touch_,
+                           trackpad_click_, trackpad_touch_, a_click_, a_touch_, b_click_, b_touch_, system_click_,
+                           system_touch_})
+                sb(h, false);
+        }
+        pose_ = p;
+        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(id_, pose_, sizeof(pose_));
+        auto now = std::chrono::steady_clock::now();
+        if (now - last_log_ > std::chrono::seconds(10)) {
+            last_log_ = now;
+            if (active_)
+                log("%s skeleton: %u updates, %u refused by SteamVR; %u frames without emulation bones (fallback/off)",
+                    serial(), skel_updates_, skel_errors_, no_bone_frames_);
+            skel_updates_ = skel_errors_ = no_bone_frames_ = 0;
+        }
+    }
+
+private:
+    Side side_;
+    uint32_t id_ = vr::k_unTrackedDeviceIndexInvalid;
+    vr::DriverPose_t pose_{};
+    vr::VRInputComponentHandle_t skeleton_ = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t trigger_value_ = vr::k_ulInvalidInputComponentHandle, trigger_click_, trigger_touch_;
+    vr::VRInputComponentHandle_t grip_value_ = vr::k_ulInvalidInputComponentHandle, grip_click_, grip_touch_;
+    vr::VRInputComponentHandle_t stick_x_ = vr::k_ulInvalidInputComponentHandle, stick_y_, stick_click_, stick_touch_;
+    vr::VRInputComponentHandle_t trackpad_x_ = vr::k_ulInvalidInputComponentHandle, trackpad_y_, trackpad_click_, trackpad_touch_;
+    vr::VRInputComponentHandle_t a_click_ = vr::k_ulInvalidInputComponentHandle, a_touch_, b_click_, b_touch_;
+    vr::VRInputComponentHandle_t system_click_ = vr::k_ulInvalidInputComponentHandle, system_touch_;
+    std::unordered_map<vr::VRInputComponentHandle_t, float> sent_;
+    SkeletonFix fix_;
+    ThumbAxis thumb_axis_;
+    float ref_scale_ = 0;
+    int priority_ = 2000;
+    bool active_ = false;
+    std::string profile_ = "{indexcontroller}/input/index_controller_profile.json";
+    unsigned skel_updates_ = 0, skel_errors_ = 0, no_bone_frames_ = 0;
+    std::chrono::steady_clock::time_point last_log_{};
+};
+
 // ------------------------------------------------------------------ ABI shim for non-MSVC builds
 // SteamVR is built with MSVC. GCC/Clang "windows-gnu" builds use the Itanium C++ ABI, which passes the hidden
 // struct-return pointer of a member function in a different register (RCX) from MSVC (RDX). The only call
@@ -1007,7 +1249,7 @@ private:
 #define FHT_ABI_SHIM 1
 struct DeviceShim {
     const void* const* vtbl;
-    HandDevice* impl;
+    vr::ITrackedDeviceServerDriver* impl;
 };
 vr::EVRInitError shim_activate(DeviceShim* s, uint32_t id) { return s->impl->Activate(id); }
 void shim_deactivate(DeviceShim* s) { s->impl->Deactivate(); }
@@ -1058,6 +1300,13 @@ public:
             dev = reinterpret_cast<vr::ITrackedDeviceServerDriver*>(&shims_[s]);
 #endif
             vr::VRServerDriverHost()->TrackedDeviceAdded(hands_[s]->serial(), vr::TrackedDeviceClass_Controller, dev);
+            pads_[s] = std::make_unique<PadDevice>(s ? Side::Right : Side::Left);
+            vr::ITrackedDeviceServerDriver* pdev = pads_[s].get();
+#ifdef FHT_ABI_SHIM
+            pad_shims_[s] = {kShimVtbl, pads_[s].get()};
+            pdev = reinterpret_cast<vr::ITrackedDeviceServerDriver*>(&pad_shims_[s]);
+#endif
+            vr::VRServerDriverHost()->TrackedDeviceAdded(pads_[s]->serial(), vr::TrackedDeviceClass_Controller, pdev);
         }
         apply_hand_settings();
         start_dashboard_settings();
@@ -1415,6 +1664,21 @@ public:
                 hands_[s]->update(fresh ? &pkt.hands[s] : nullptr, hmd,
                                   HandSampleStamp{pkt.sequence, pkt.timestamp_ns, steady_ns(received_at), 0}, yield[s],
                                   timing, fresh && marked_hand(pkt, s), hmd_now.bPoseIsValid);
+        {
+            wire::PadInputPacket pad_pkt{};
+            bool pad_fresh = false;
+            {
+                std::lock_guard<std::mutex> l(pad_inbox_.m);
+                if (pad_inbox_.have && now - pad_inbox_.received < std::chrono::milliseconds(pad_stale_ms_)) {
+                    pad_pkt = pad_inbox_.packet;
+                    pad_fresh = true;
+                }
+            }
+            for (int s = 0; s < 2; ++s)
+                if (pads_[s])
+                    pads_[s]->update(fresh ? &pkt.hands[s] : nullptr, fresh, (pkt.flags & wire::kRoomSpace) != 0,
+                                     hmd_now, ctl_pose_[s], ctl_have_[s], pad_pkt.hands[s], pad_fresh);
+        }
         if (now - last_motion_log_ >= std::chrono::seconds(60)) {
             last_motion_log_ = now;
             MotionStats total;
@@ -1460,7 +1724,9 @@ public:
                 if (cls != vr::TrackedDeviceClass_Controller) continue;
                 // Steam Link forwards whatever holds each hand role on the Frame; when that's our Frame hand, the PC
                 // gets a stand-in "controller" with our serial sitting exactly on the hand. Not a real controller.
-                if (std::strncmp(serial, "FHT-HAND", 8) == 0) continue;
+                if (std::strncmp(serial, "FHT-HAND", 8) == 0 || std::strncmp(serial, "FHT-PAD", 7) == 0 ||
+                    std::strncmp(serial, "FHT-BODY", 8) == 0)
+                    continue;
                 int side = role == vr::TrackedControllerRole_LeftHand ? 0 : role == vr::TrackedControllerRole_RightHand ? 1 : -1;
                 if (side < 0) {
                     // No role hint (some devices over Steam Link): guess the side from its names.
@@ -1492,6 +1758,7 @@ public:
         for (int s = 0; s < 2; ++s) {
             bool have = false;
             Vec3 cp{}, cv{}, cd{}, palm{};
+            ctl_pose_[s] = vr::TrackedDevicePose_t{};
             if (ctl_[s] != vr::k_unTrackedDeviceIndexInvalid) {
                 const auto& c = poses[ctl_[s]];
                 if (c.bPoseIsValid && c.bDeviceIsConnected) {
@@ -1500,6 +1767,7 @@ public:
                     cp = {m[0][3], m[1][3], m[2][3]};
                     cd = {m[0][2], m[1][2], m[2][2]};
                     cv = {c.vVelocity.v[0], c.vVelocity.v[1], c.vVelocity.v[2]};
+                    ctl_pose_[s] = c;
                 }
             }
             ctl_have_[s] = have;
@@ -1539,6 +1807,7 @@ private:
         enabled_ = cfg_.get_bool("enabled", true);
         port_ = static_cast<uint16_t>(cfg_.get_int("port", wire::kDefaultPort));
         stale_ms_ = cfg_.get_int("stale_ms", 200);
+        pad_stale_ms_ = std::max(50, cfg_.get_int("pad_stale_ms", 300));
         no_data_release_ms_ = std::max(500, cfg_.get_int("no_data_release_ms", 3000));
         streaming_controllers_first_ = cfg_.get_string("streaming_hands", "frame") == "controllers";
         handover_settle_ms_ = std::max(0, cfg_.get_int("handover_settle_ms", 500));
@@ -1595,6 +1864,11 @@ private:
             f.finger_length = static_cast<float>(cfg_.get_double("finger_length", 1.0));
             f.tracked_blend = static_cast<float>(cfg_.get_double("skeleton_blend", 0.0));
             hands_[s]->set_fix(f);
+            if (pads_[s]) {
+                pads_[s]->set_fix(f);
+                pads_[s]->set_priority(cfg_.get_int("pad_priority", 2000));
+                pads_[s]->set_profile(cfg_.get_string("pad_profile", "{indexcontroller}/input/index_controller_profile.json"));
+            }
             hands_[s]->set_prediction_strength(prediction_strength_);
             hands_[s]->set_lengths(lengths == "reference_scaled");
             hands_[s]->set_system_button(system_button);
@@ -1628,6 +1902,21 @@ private:
             int n = sock_.recv(buf, sizeof(buf), 100, &from);
             if (n <= 0) continue;
             const auto t = std::chrono::steady_clock::now();
+            if (n == static_cast<int>(sizeof(wire::PadInputPacket))) {
+                wire::PadInputPacket pp{};
+                std::memcpy(&pp, buf, sizeof(pp));
+                if (pp.magic == wire::kPadInputMagic && pp.version == wire::kPadInputVersion &&
+                    pp.size == sizeof(pp)) {
+                    std::lock_guard<std::mutex> l(pad_inbox_.m);
+                    if (!pad_inbox_.have || wire::sequence_after(pp.sequence, pad_inbox_.last_seq)) {
+                        pad_inbox_.packet = pp;
+                        pad_inbox_.received = t;
+                        pad_inbox_.have = true;
+                        pad_inbox_.last_seq = pp.sequence;
+                    }
+                    continue;
+                }
+            }
             wire::Packet p;
             wire::UpsamplerPacket upsampler;
             if (!read_packet(buf, n, p, &upsampler)) {
@@ -1890,6 +2179,10 @@ private:
     Inbox inbox_;
     bool got_first_ = false;
     std::unique_ptr<HandDevice> hands_[2];
+    std::unique_ptr<PadDevice> pads_[2];
+    PadInbox pad_inbox_;
+    int pad_stale_ms_ = 300;
+    vr::TrackedDevicePose_t ctl_pose_[2]{};
     // fht_handview's word on what SteamVR shows (see debugview::StatePacket). Not on Windows: no fht_handview there,
     // and a listening socket would bring up the firewall prompt.
     UdpSocket state_rx_;
@@ -1944,6 +2237,7 @@ private:
     std::chrono::steady_clock::time_point last_ctl_scan_{};
 #ifdef FHT_ABI_SHIM
     DeviceShim shims_[2]{};
+    DeviceShim pad_shims_[2]{};
 #endif
     std::chrono::steady_clock::time_point last_settings_check_{};
     std::chrono::steady_clock::time_point started_ = std::chrono::steady_clock::now();

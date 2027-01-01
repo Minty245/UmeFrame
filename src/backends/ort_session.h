@@ -28,6 +28,13 @@ public:
     bool has_output(const std::string& name) const;
     std::vector<int64_t> input_shape(const std::string& name) const;
 
+    // Optional execution provider for all sessions loaded after this call (config `ort_provider`): cpu (default),
+    // cuda, tensorrt, rocm, openvino, directml, coreml. If the provider isn't installed, sessions fall back to CPU
+    // and status() says why.
+    static void set_default_execution_provider(const std::string& name);
+    static std::string default_execution_provider();
+    static std::string provider_status();
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

@@ -121,6 +121,7 @@ public:
 private:
     static constexpr int steps = 1024;
     KB4 lens_;
+    bool model_ = false;  // the PSVR2 lens model has tangential/rotation terms: project exactly, no radial table
     std::array<double, steps + 1> scale_;
 };
 

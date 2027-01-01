@@ -19,6 +19,8 @@
 #include "gestures/gestures.h"
 #include "gestures/velocity_one_euro.h"
 #include "backends/backend.h"
+#include "backends/body3pt/body3pt.h"
+#include "backends/body3pt/body3pt_features.h"
 #include "backends/brighten.h"
 #include "backends/mediapipe/crop_equalize.h"
 #include "backends/mediapipe/hand_fusion.h"
@@ -36,11 +38,13 @@
 #include "backends/umetrack/ume_geometry.h"
 #include "common/camera_model.h"
 #include "common/frame_calibration.h"
+#include "common/psvr2_camera.h"
 #include "common/json.h"
 #include "camtap/camtap_protocol.h"
 #include "daemon/clip_file.h"
 #include "daemon/frame_sets.h"
 #include "daemon/head_feed.h"
+#include "daemon/emulation_gate.h"
 #include "daemon/media_topology.h"
 #include "output/controller_handover.h"
 #include "output/display_velocity.h"
@@ -703,6 +707,8 @@ static void test_packet() {
     l.buttons = wire::kIndexPinch | wire::kSystem;
     r.hand.tracked = false;
     wire::Packet p = make_packet(l, r, 42, 123);
+    p.hands[0].flags |= wire::kFingerEmulation;
+    CHECK(sizeof(wire::PadInputPacket) == 76 && wire::kPadInputMagic == 0x44504846u);
     // Compact v5 fits in one network packet, joints within 0.02 mm, rotations within
     // ~0.01 deg, aim and palm exact.
     uint8_t buf[kWireBytes];
@@ -712,6 +718,7 @@ static void test_packet() {
     CHECK(read_packet(buf, n, c));
     CHECK(c.sequence == 42 && c.timestamp_ns == 123 && c.flags == p.flags && c.hands[0].tracked && !c.hands[1].tracked);
     CHECK(c.hands[0].buttons == p.hands[0].buttons && c.hands[0].side == 0 && c.hands[1].side == 1);
+    CHECK((c.hands[0].flags & wire::kFingerEmulation) != 0);
     CHECK(std::fabs(c.hands[0].pinch[0] - 0.5f) < 0.003f);
     HandState cb = to_hand_state(c.hands[0]);
     float worst_mm = 0, worst_q = 0;
@@ -1479,6 +1486,126 @@ static void test_kb4() {
     CHECK(worst < 1e-5);
     double u, v;
     CHECK(m.project({0, 0, 1}, u, v) && std::fabs(u - 528) < 1e-9 && std::fabs(v - 508) < 1e-9);
+}
+
+static void test_psvr2_camera() {
+    // Luma curve (the PSVR2 Toolkit's BC4 -> NV12 curve).
+    uint8_t lut[256];
+    psvr2_luma_lut(lut);
+    CHECK(lut[0] == 0 && lut[255] == 255 && lut[128] > 128);
+
+    // BC4 decode: 1024x1016 texture cropped to 1016 wide (right 8 columns dropped).
+    std::vector<uint8_t> bc4(kPsvr2Bc4Size, 0);
+    bc4[0] = 200;  // block (0,0): ep0=200, ep1=10, indices 0 -> 200
+    bc4[1] = 10;
+    const size_t off = 8;  // block (1,0): ep0=10, ep1=200, all indices 7 -> 255
+    bc4[off] = 10;
+    bc4[off + 1] = 200;
+    uint64_t idx = 0;
+    for (int i = 0; i < 16; ++i) idx |= uint64_t(7) << (i * 3);
+    std::memcpy(&bc4[off + 2], &idx, 6);
+    const size_t off_crop = 254 * 8;  // block (254,0): columns 1016..1019 are cropped away
+    bc4[off_crop] = 77;
+    bc4[off_crop + 1] = 1;
+    std::vector<uint8_t> out(static_cast<size_t>(kPsvr2Width) * kPsvr2Height, 0);
+    decode_psvr2_bc4(bc4.data(), out.data());
+    CHECK(out[0] == 200 && out[3] == 200 && out[kPsvr2Width] == 200);
+    CHECK(out[4] == 255 && out[7] == 255 && out[kPsvr2Width + 4] == 255);
+    CHECK(out[kPsvr2Width - 1] == 0);
+    decode_psvr2_bc4(bc4.data(), out.data(), lut);
+    CHECK(out[0] == lut[200] && out[4] == lut[255]);
+
+    // PSVR2 lens model: project/unproject round trip.
+    KB4 m;
+    m.fx = 480; m.fy = 481; m.cx = 508; m.cy = 507;
+    m.psvr2 = true;
+    m.p[0] = -0.02; m.p[1] = 0.004; m.p[4] = -0.0005; m.p[5] = 0.001; m.p[8] = 0.002; m.p[10] = -0.001;
+    m.p[12] = 0.002; m.p[13] = -0.003;
+    double worst = 0;
+    for (double th = 0; th < 1.2; th += 0.12)
+        for (double ph = 0; ph < 6.28; ph += 0.6) {
+            Vec3 ray{static_cast<float>(std::sin(th) * std::cos(ph)), static_cast<float>(std::sin(th) * std::sin(ph)),
+                     static_cast<float>(std::cos(th))};
+            double u, v;
+            CHECK(m.project(ray * 0.5f, u, v));
+            Vec3 back = m.unproject(u, v);
+            worst = std::fmax(worst, length(back - ray));
+        }
+    CHECK(worst < 1e-5);
+    double u, v;
+    CHECK(!m.project({0, 0, -1}, u, v));
+
+    // Calibration block: four CameraConfigs at 0x18, three CameraTransforms after them.
+    std::vector<uint8_t> blk(0x800, 0);
+    auto put_cfg = [&](int slot, uint32_t id, float fx, float cx) {
+        Psvr2CameraConfig c;
+        c.cam_id = id;
+        c.width_px = 1016;
+        c.height_px = 1016;
+        c.px_mat[0] = fx;
+        c.px_mat[4] = fx;
+        c.px_mat[2] = cx;
+        c.px_mat[5] = 508;
+        c.px_mat[8] = 1;
+        c.coeffs[0] = -0.02;
+        std::memcpy(blk.data() + 0x18 + slot * sizeof(Psvr2CameraConfig), &c, sizeof(c));
+    };
+    put_cfg(0, 0, 480, 508);
+    put_cfg(1, 1, 482, 509);
+    put_cfg(2, 2, 300, 300);
+    Psvr2CameraTransform t{};
+    t.from_cam_id = 1;
+    t.to_cam_id = 0;  // maps camera 1's frame into camera 0's: 60 mm along x
+    t.mat[0] = t.mat[4] = t.mat[8] = 1;
+    t.pos[0] = 0.06f;
+    std::memcpy(blk.data() + 0x18 + 4 * sizeof(Psvr2CameraConfig), &t, sizeof(t));
+    Psvr2Calibration cal;
+    CHECK(parse_psvr2_calibration(blk.data(), blk.size(), cal));
+    CHECK(cal.valid && cal.has_config[0] && cal.has_config[1] && cal.has_transform[0]);
+    CHECK(cal.config(0) && cal.config(0)->px_mat[0] == 480);
+    Pose c0c1;
+    CHECK(psvr2_camera0_from_camera1(cal, c0c1));
+    CHECK_NEAR(c0c1.position.x, 0.06f, 1e-6f);
+    FrameCalibration fc;
+    std::string err;
+    CHECK(build_psvr2_calibration(cal, Pose{{0, 0, 0}, {1, 0, 0, 0}}, fc, err));
+    CHECK(fc.cameras.size() == 2 && fc.cameras[0].name == "psvr2_left" && fc.cameras[1].name == "psvr2_right");
+    CHECK(fc.cameras[0].kb4.psvr2 && fc.cameras[1].kb4.fx == 482);
+    CHECK_NEAR(fc.cameras[1].head_from_camera.position.x, 0.06f, 1e-6f);
+
+    // 0xd0c rotations: r0 = identity -> camera looks forward and 14.5 deg down in the head frame.
+    std::vector<uint8_t> blkd(0x800, 0);
+    const float r0[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    const float r1[9] = {0, 0, 1, 0, 1, 0, -1, 0, 0};
+    std::memcpy(blkd.data() + 0x6f0, r0, sizeof(r0));
+    std::memcpy(blkd.data() + 0x7dc, r1, sizeof(r1));
+    float rr[2][9];
+    CHECK(parse_psvr2_rotations(blkd.data(), blkd.size(), rr));
+    Pose h0 = psvr2_head_from_camera_rotation(rr[0]);
+    Vec3 axis = rotate(h0.orientation, {0, 0, 1});  // optical axis (OpenCV +z) in the head frame
+    CHECK_NEAR(axis.x, 0.0f, 1e-5f);
+    CHECK_NEAR(axis.y, -std::sin(14.5 * 3.14159265358979 / 180.0), 1e-4);
+    CHECK_NEAR(axis.z, -std::cos(14.5 * 3.14159265358979 / 180.0), 1e-4);
+
+    // trackingData: base pose * dynamic offset (pos xyz, quat xyzw).
+    uint8_t td[56] = {};
+    float f[14] = {1.0f, 2.0f, 3.0f, 0, 0, 0, 1, 0.1f, 0.2f, 0.3f, 0, 0, 0, 1};
+    std::memcpy(td, f, sizeof(f));
+    Pose tp = psvr2_tracking_pose(td);
+    CHECK_NEAR(tp.position.x, 1.1f, 1e-5f);
+    CHECK_NEAR(tp.position.y, 2.2f, 1e-5f);
+    CHECK_NEAR(tp.position.z, 3.3f, 1e-5f);
+
+    // Image header: magic "VI", timestamp at 8, image_type at 16.
+    uint8_t hdr[256] = {};
+    hdr[0] = 'V';
+    hdr[1] = 'I';
+    uint32_t ts = 123456789;
+    uint16_t itype = 11;
+    std::memcpy(hdr + 8, &ts, 4);
+    std::memcpy(hdr + 16, &itype, 2);
+    Psvr2ImageHeader ih = parse_psvr2_image_header(hdr);
+    CHECK(ih.valid_magic && ih.timestamp == ts && ih.image_type == 11);
 }
 
 static void test_frame_calibration() {
@@ -4593,6 +4720,138 @@ static void test_brighten() {
     CHECK(d[0] == 0 && d[1] == 0);
 }
 
+
+static void test_body3pt_features() {
+    Pose head{{0.1f, 1.6f, -0.2f}, {0.9238795f, 0.0f, 0.3826834f, 0.0f}};  // 45 deg yaw
+    Pose right{{0.25f, 1.1f, -0.35f}, {0.9659258f, 0.0f, 0.2588190f, 0.0f}};
+    Pose left{{-0.22f, 1.05f, -0.30f}, {0.9659258f, 0.0f, -0.2588190f, 0.0f}};
+    float feat27[27], feat81[81];
+    body3pt_build_features(head, right, left, 27, feat27);
+    body3pt_build_features(head, right, left, 81, feat81);
+    float h[9], r[9], l[9];
+    body3pt_head_feature(head, h);
+    body3pt_wrist_feature(right, true, r);
+    body3pt_wrist_feature(left, false, l);
+    for (int i = 0; i < 9; ++i) {
+        CHECK_NEAR(feat27[i], h[i], 1e-5f);
+        CHECK_NEAR(feat27[9 + i], r[i], 1e-5f);
+        CHECK_NEAR(feat27[18 + i], l[i], 1e-5f);
+        CHECK_NEAR(feat81[i], h[i], 1e-5f);
+        CHECK_NEAR(feat81[36 + i], r[i], 1e-5f);
+        CHECK_NEAR(feat81[72 + i], l[i], 1e-5f);
+    }
+    // IOBT intermediate joints: interpolated between an estimated shoulder and the tracked wrist.
+    CHECK_NEAR(feat81[9 + 0], h[0] - 17.0f, 1e-4f);
+    CHECK_NEAR(feat81[9 + 1], h[1] - 14.0f, 1e-4f);
+    CHECK_NEAR(feat81[9 + 2], h[2], 1e-4f);
+    CHECK_NEAR(feat81[5 * 9 + 0], h[0] + 17.0f, 1e-4f);
+    CHECK_NEAR(feat81[5 * 9 + 1], h[1] - 14.0f, 1e-4f);
+    CHECK_NEAR(feat81[5 * 9 + 2], h[2], 1e-4f);
+    // Raw pose feature keeps position in cm and the rotation as a 6D row.
+    float raw[9];
+    body3pt_raw_pose_to_feature(right, raw);
+    CHECK_NEAR(raw[0], 25.0f, 1e-4f);
+    CHECK_NEAR(raw[1], 110.0f, 1e-4f);
+    CHECK_NEAR(raw[2], -35.0f, 1e-4f);
+    // Standing <-> Raw round trip.
+    Pose hs{{1.0f, 0.5f, 2.0f}, {0.70710678f, 0.0f, 0.70710678f, 0.0f}};
+    Pose hr{{1.2f, 0.4f, 1.8f}, {0.9238795f, 0.3826834f, 0.0f, 0.0f}};
+    Body3PTUniverse u = body3pt_universe(hs, hr);
+    Pose p{{0.3f, 1.1f, -0.4f}, {0.5f, 0.5f, 0.5f, 0.5f}};
+    Pose rawp = body3pt_standing_to_raw(u, p);
+    Pose back = body3pt_raw_to_standing(u, rawp);
+    CHECK_NEAR(back.position.x, p.position.x, 1e-5f);
+    CHECK_NEAR(back.position.y, p.position.y, 1e-5f);
+    CHECK_NEAR(back.position.z, p.position.z, 1e-5f);
+    CHECK_NEAR(back.orientation.w, p.orientation.w, 1e-5f);
+    CHECK_NEAR(back.orientation.x, p.orientation.x, 1e-5f);
+    CHECK_NEAR(back.orientation.y, p.orientation.y, 1e-5f);
+    CHECK_NEAR(back.orientation.z, p.orientation.z, 1e-5f);
+    // The universe maps the standing HMD pose onto the raw HMD pose.
+    Pose mapped = body3pt_standing_to_raw(u, hs);
+    CHECK_NEAR(mapped.position.x, hr.position.x, 1e-5f);
+    CHECK_NEAR(mapped.position.y, hr.position.y, 1e-5f);
+    CHECK_NEAR(mapped.position.z, hr.position.z, 1e-5f);
+}
+
+static void test_emulation_gate() {
+    // Controller -> wrist pose is the inverse of index_device_pose (no offsets/turns).
+    for (int s = 0; s < 2; ++s) {
+        Side side = s ? Side::Right : Side::Left;
+        HandState h = flat_hand(side, {0.2f, 1.2f, -0.4f}, 0);
+        h.joints[static_cast<int>(Joint::Wrist)].pose = {{0.22f, 1.25f, -0.35f}, {0.9238795f, 0.0f, 0.3826834f, 0.0f}};
+        DevicePose dp = index_device_pose(h, default_skeleton_fix(side));
+        Pose ctl = dp.composed();
+        Pose w = controller_to_wrist_pose(ctl, side);
+        const Pose& want = h.joints[static_cast<int>(Joint::Wrist)].pose;
+        CHECK_NEAR(w.position.x, want.position.x, 1e-5f);
+        CHECK_NEAR(w.position.y, want.position.y, 1e-5f);
+        CHECK_NEAR(w.position.z, want.position.z, 1e-5f);
+        CHECK_NEAR(w.orientation.w, want.orientation.w, 1e-5f);
+        CHECK_NEAR(w.orientation.x, want.orientation.x, 1e-5f);
+        CHECK_NEAR(w.orientation.y, want.orientation.y, 1e-5f);
+        CHECK_NEAR(w.orientation.z, want.orientation.z, 1e-5f);
+        HandState neutral = neutral_hand_at_controller(side, ctl, 123);
+        CHECK(neutral.tracked && neutral.pose_only);
+        CHECK_NEAR(neutral.joints[static_cast<int>(Joint::Wrist)].pose.position.x, w.position.x, 1e-5f);
+        CHECK_NEAR(neutral.joints[static_cast<int>(Joint::Wrist)].pose.position.z, w.position.z, 1e-5f);
+    }
+    // Near/far pose gate.
+    Pose c{{0.1f, 1.2f, -0.4f}, {1, 0, 0, 0}};
+    Pose near = c;
+    near.position.x += 0.05f;
+    const char* why = nullptr;
+    CHECK(controller_pose_gate(c, near, 0.15f, 75.0f, &why));
+    Pose far = c;
+    far.position.x += 0.25f;
+    CHECK(!controller_pose_gate(c, far, 0.15f, 75.0f, &why));
+    CHECK(why != nullptr);
+    Pose turned = c;
+    turned.orientation = {0.70710678f, 0.0f, 0.70710678f, 0.0f};  // 90 deg yaw
+    CHECK(!controller_pose_gate(c, turned, 0.15f, 75.0f, &why));
+    // Camera FOV gate with a simple pinhole camera looking along the head's -Z.
+    CameraRig rig;
+    CameraCalibration cam;
+    cam.name = "test";
+    cam.width = 640;
+    cam.height = 480;
+    cam.calibrated = true;
+    cam.kb4.fx = 500;
+    cam.kb4.fy = 500;
+    cam.kb4.cx = 320;
+    cam.kb4.cy = 240;
+    cam.head_from_camera = {{0, 0, 0}, {0, 0, 1, 0}};  // camera +Z -> head -Z
+    rig.cameras.push_back(cam);
+    CHECK(controller_in_camera_fov({{0, 0, -1.0f}, {1, 0, 0, 0}}, rig));
+    CHECK(controller_in_camera_fov({{0.3f, -0.1f, -1.0f}, {1, 0, 0, 0}}, rig));
+    CHECK(!controller_in_camera_fov({{0, 0, 1.0f}, {1, 0, 0, 0}}, rig));   // behind the head
+    CHECK(!controller_in_camera_fov({{2.0f, 0, -1.0f}, {1, 0, 0, 0}}, rig));  // far outside the image
+    CameraRig uncal;
+    cam.calibrated = false;
+    uncal.cameras.push_back(cam);
+    CHECK(!controller_in_camera_fov({{0, 0, -1.0f}, {1, 0, 0, 0}}, uncal));
+}
+
+static void test_body3pt_extrapolator() {
+    fht::Body3PTExtrapolator ex;
+    ex.reset();
+    fht::Body3PTResult a, b;
+    for (int i = 0; i < 69; ++i) a.pose[i] = 10.0f + i;
+    for (int i = 0; i < 69; ++i) b.pose[i] = 20.0f + i;
+    a.contact_classif[0] = 0.25f;
+    b.contact_classif[0] = 0.75f;
+    ex.push(0.0, a);
+    fht::Body3PTResult p0 = ex.predict(1.0 / 60.0);
+    CHECK(std::fabs(p0.pose[0] - (10.0f + 0.0f)) < 1e-4f);
+    ex.push(1.0 / 30.0, b);
+    fht::Body3PTResult mid = ex.predict(1.0 / 60.0);
+    CHECK(std::fabs(mid.pose[0] - 15.0f) < 1e-4f);
+    CHECK(std::fabs(mid.pose[68] - (15.0f + 68.0f)) < 1e-4f);
+    CHECK(std::fabs(mid.contact_classif[0] - 0.75f) < 1e-6f);
+    fht::Body3PTResult late = ex.predict(1.0 / 10.0);
+    CHECK(std::fabs(late.pose[0] - 30.0f) < 1e-4f);
+}
+
 int main() {
     test_local_ipv4();
     test_conf_file();
@@ -4653,8 +4912,12 @@ int main() {
     test_frame_sets();
     test_media_walk();
     test_json();
+    test_body3pt_extrapolator();
+    test_body3pt_features();
+    test_emulation_gate();
     test_cpu_place();
     test_kb4();
+    test_psvr2_camera();
     test_frame_calibration();
     test_mediapipe_fusion();
     test_umetrack_geometry();
