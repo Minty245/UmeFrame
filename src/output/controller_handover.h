@@ -11,8 +11,9 @@
 // then dead on the PC for the session. streaming_hands = frame (default) accepts that: the Frame's own windows work
 // by hand, and a controller turned on after the stream started won't reach the PC. streaming_hands = controllers:
 // while streaming (kPcStreaming) the Frame's driver keeps its hands out of a role until the PC has that side's
-// controller (kPcHasController). Steam Link's own
-// Quest hand tracking avoids all this with one device per hand that switches between controller and hand data
+// controller (kPcHasController). Without UmeFrame on the PC there are no hands there and nothing tells us which
+// controllers it has, so the hands stay out for the whole stream, whatever streaming_hands says (SteamLinkStream, #42).
+// Steam Link's own Quest hand tracking avoids all this with one device per hand that switches between controller and hand data
 // ("Switched active controller driver"); we can't, since the PC's controllers are Steam Link's.
 #pragma once
 #include <algorithm>
@@ -45,6 +46,36 @@ struct HeldSettings {
     // controller still hands over as soon as the hand shows up away from it.
     int away_ms = 300;
     int rest_no_hand_ms = 0;
+};
+
+// One stream from a PC, on the Frame. `link`: Steam Link's client's process, 0 = not running (SteamLinkWatch); `pc`:
+// UmeFrame on the PC is heard from (kPcStreaming), which starts before Steam Link when the PC's SteamVR was already open.
+class SteamLinkStream {
+public:
+    void update(HandoverClock::time_point now, int link, bool pc) {
+        const bool started = link != 0 && link != link_;
+        if (started || (pc && !pc_)) since_ = now;
+        if (started) pc_seen_ = false;
+        link_ = link;
+        pc_ = pc;
+        pc_seen_ = pc_seen_ || pc;
+    }
+    // Within `ms` of the stream's start, or of first hearing from the PC in it.
+    bool starting(HandoverClock::time_point now, int ms) const {
+        return (link_ != 0 || pc_) && now - since_ < std::chrono::milliseconds(ms);
+    }
+    // Streaming, and nothing from UmeFrame on the PC so far in this stream. True for the first moments of any stream
+    // whose PC is still starting SteamVR. A PC that goes quiet later (Wi-Fi) still counts as having it.
+    bool pc_missing() const { return link_ != 0 && !pc_seen_; }
+    // The same, after long enough for the PC's SteamVR to start: worth telling the user.
+    bool pc_missing_for(HandoverClock::time_point now, int ms) const {
+        return pc_missing() && now - since_ >= std::chrono::milliseconds(ms);
+    }
+
+private:
+    int link_ = 0;
+    bool pc_ = false, pc_seen_ = false;
+    HandoverClock::time_point since_{};
 };
 
 // One side: is a controller in this hand?

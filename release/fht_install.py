@@ -817,7 +817,7 @@ def main():
     else:
         action = ask.choice('What do you want to do?',
                             [('install', 'Install or update everything (the Frame and this PC)'),
-                             ('frame', 'Only the Frame'),
+                             ('frame', 'Only the Frame (no hands while streaming from this PC, just controllers)'),
                              ('pc', 'Only this PC\'s SteamVR driver (for PC games)'),
                              ('uninstall', 'Uninstall')], 'install')
     do_pc = action in ('install', 'pc', 'uninstall')

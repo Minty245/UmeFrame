@@ -34,6 +34,7 @@ void SurfaceTouchpad::reset_state() {
     st_ = State{};
     prob = {};
     finger_ = 0;
+    air_ts_ = 0;
     end_gesture();
 }
 
@@ -105,26 +106,31 @@ void SurfaceTouchpad::push(int64_t ts, const Landmarks& lm, float confidence, co
         return;
     }
     away_ = false;
-    float in[kInput], out[kDigits * 5];
-    features(surface_, lm, s_.side == 0, confidence, features128, in);
-    auto t0 = std::chrono::steady_clock::now();
-    if (!runner_ || !runner_(in, out, st_)) return;
-    last_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    total_ms += last_ms;
-    ++runs;
-    if (rec_) {
-        std::fwrite(&ts, sizeof(ts), 1, rec_);
-        std::fwrite(in, sizeof(float), kInput, rec_);
-        std::fwrite(out, sizeof(float), kDigits * 5, rec_);
-        HandViews none;
-        std::fwrite(seen ? seen : &none, sizeof(HandViews), 1, rec_);
-    }
-    std::array<float, kDigits> p;
-    std::array<std::array<float, 2>, kDigits> vel;
-    for (int d = 0; d < kDigits; ++d) {
-        p[d] = out[5 * d];
-        vel[d] = {out[5 * d + 1], -out[5 * d + 2]};  // back from the model's axes to the surface's
-        if (s_.side == 0) vel[d][0] = -vel[d][0];  // and from the mirrored frame
+    std::array<float, kDigits> p{};
+    std::array<std::array<float, 2>, kDigits> vel{};
+    if (in_air) {
+        if (confidence <= 0) return;
+        touch_air(ts, lm, p, vel);
+    } else {
+        float in[kInput], out[kDigits * 5];
+        features(surface_, lm, s_.side == 0, confidence, features128, in);
+        auto t0 = std::chrono::steady_clock::now();
+        if (!runner_ || !runner_(in, out, st_)) return;
+        last_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        total_ms += last_ms;
+        ++runs;
+        if (rec_) {
+            std::fwrite(&ts, sizeof(ts), 1, rec_);
+            std::fwrite(in, sizeof(float), kInput, rec_);
+            std::fwrite(out, sizeof(float), kDigits * 5, rec_);
+            HandViews none;
+            std::fwrite(seen ? seen : &none, sizeof(HandViews), 1, rec_);
+        }
+        for (int d = 0; d < kDigits; ++d) {
+            p[d] = out[5 * d];
+            vel[d] = {out[5 * d + 1], -out[5 * d + 2]};  // back from the model's axes to the surface's
+            if (s_.side == 0) vel[d][0] = -vel[d][0];  // and from the mirrored frame
+        }
     }
     if (!finger_ || p[finger_] <= s_.contact_off) finger_ = p[1] > s_.contact_on ? 1 : p[2] > s_.contact_on ? 2 : 0;
     if (gestures) {
@@ -133,6 +139,35 @@ void SurfaceTouchpad::push(int64_t ts, const Landmarks& lm, float confidence, co
         prob = p;
         end_gesture();
     }
+}
+
+void SurfaceTouchpad::touch_air(int64_t ts, const Landmarks& lm, std::array<float, kDigits>& p,
+                                std::array<std::array<float, 2>, kDigits>& vel) {
+    // How far a finger comes up before it lets go (or down again, still below the surface, before it touches), and the depth
+    // (mm/s) a hand may wander meanwhile. Pointing with one finger, the other is some 13 mm higher (a recording); ring: closer.
+    constexpr float kTurnMm = 8, kWanderMmS = 40, kBesideMm = 7, kRingMm = 5;
+    constexpr float kGain = 0.8f;  // the model's speeds are this much of the fingertip's: the pointer is as fast as on a desk
+    const float dt = air_ts_ && ts - air_ts_ < 100'000'000 ? static_cast<float>(ts - air_ts_) * 1e-9f : 0;
+    std::array<float, kDigits> deep{};
+    for (int d = 0; d < kDigits; ++d) {
+        const Vec3 at = lm[d] - surface_.origin;
+        const Vec3 tip{dot(at, surface_.x) * 1000, dot(at, surface_.y) * 1000, dot(at, surface_.z) * 1000};
+        if (dt > 0) vel[d] = {(tip.x - air_tips_[d].x) / dt * kGain, (tip.y - air_tips_[d].y) / dt * kGain};
+        deep[d] = s_.surface_offset_mm - tip.z;
+        air_tips_[d] = tip;
+    }
+    const float lead = std::max(deep[1], deep[2]);
+    if (dt <= 0) air_touch_ = false, air_low_ = air_high_ = lead;
+    const bool above = air_high_ < 0;  // it came from above the surface
+    air_low_ = std::max(lead, air_low_ - kWanderMmS * dt);
+    air_high_ = std::min(lead, air_high_ + kWanderMmS * dt);
+    if (air_touch_ ? lead < -3 || air_low_ - lead > kTurnMm : lead > 0 && (above || lead - air_high_ > kTurnMm)) {
+        air_touch_ = !air_touch_;
+        air_low_ = air_high_ = lead;
+    }
+    air_ts_ = ts;
+    if (!air_touch_) return;
+    for (int d = 1; d < kDigits; ++d) p[d] = lead - deep[d] < (d == 3 ? kRingMm : kBesideMm) + (touching[d] ? 2 : 0) ? 1.0f : 0.0f;
 }
 
 void SurfaceTouchpad::ended(int64_t ts, const char* what) {
@@ -201,6 +236,9 @@ void SurfaceTouchpad::gesture(int64_t ts, const std::array<float, kDigits>& p,
     const int64_t before = last_ts_ ? last_ts_ : ts;
     const float dt = last_ts_ ? std::clamp(static_cast<float>(ts - last_ts_) * 1e-9f, 0.0f, 0.1f) : 0.0f;
     last_ts_ = ts;
+    // A tap in the air takes longer, and the finger swings a little.
+    const int tap_ms = in_air ? std::max(s_.tap_ms, 400) : s_.tap_ms;
+    const float tap_mm = in_air ? std::max(s_.tap_mm, 8.0f) : s_.tap_mm;
     auto motion = [&](int d) { return Vec3{vel[d][0], vel[d][1], 0} * dt; };
     switch (g_) {
         case G::Idle:
@@ -236,7 +274,7 @@ void SurfaceTouchpad::gesture(int64_t ts, const std::array<float, kDigits>& p,
                 break;
             }
             if (!touching[g_finger_]) {
-                const bool tap = !stopper_ && (ts - g_start_) * 1e-6 <= s_.tap_ms && length(net_) <= s_.tap_mm;
+                const bool tap = !stopper_ && (ts - g_start_) * 1e-6 <= tap_ms && length(net_) <= tap_mm;
                 const Vec3 back = tap ? sent_ : undo_lift(ts);
                 acc_x_ -= back.x * s_.gain;
                 acc_y_ += back.y * s_.gain;
@@ -283,11 +321,11 @@ void SurfaceTouchpad::gesture(int64_t ts, const std::array<float, kDigits>& p,
             if (!two) {
                 // Three fingers if the ring finger was down for at least half of it: it often brushes the desk in a two-finger tap.
                 const bool three = 2 * g_three_ >= g_two_;
-                ended(ts, g_travel_ > s_.tap_mm ? "scrolled" : three ? "three fingers" : "two fingers");
+                ended(ts, g_travel_ > tap_mm ? "scrolled" : three ? "three fingers" : "two fingers");
                 const int64_t up = one_since_ ? one_since_ : ts;  // when the first finger left
-                bool tap = g_tap_ && (up - g_start_) * 1e-6 <= s_.tap_ms && g_travel_ <= s_.tap_mm;
+                bool tap = g_tap_ && (up - g_start_) * 1e-6 <= tap_ms && g_travel_ <= tap_mm;
                 if (tap && !stopper_) ++(three ? out_.middle_clicks : out_.right_clicks);
-                if (g_travel_ > s_.tap_mm) flick(true, one_since_ ? std::min(one_since_, before) : before);
+                if (g_travel_ > tap_mm) flick(true, one_since_ ? std::min(one_since_, before) : before);
                 g_ = one ? G::Lifting : G::Idle;
                 break;
             }
@@ -297,7 +335,7 @@ void SurfaceTouchpad::gesture(int64_t ts, const std::array<float, kDigits>& p,
             Vec3 m = (motion(1) + motion(2)) * 0.5f;
             g_travel_ += length(m);
             m = smooth(m, dt);
-            if (g_travel_ > s_.tap_mm) {
+            if (g_travel_ > tap_mm) {
                 const float steps = wheel(m, std::fabs(smooth_v_.y));
                 acc_wheel_ += steps;
                 g_wheel_ += steps;

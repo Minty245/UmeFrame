@@ -65,6 +65,10 @@ public:
     bool running() const { return loaded_ && surface_.valid && !away_; }  // its hand is near the desk: wants every frame
     void configure(const TouchpadSettings& s) { s_ = s; }
     const TouchpadSettings& settings() const { return s_; }
+    // Its keyboard hangs in the air: the model takes a finger that stops for one on the desk, and nothing stops it there. So a
+    // finger past the surface touches, until it starts to rise, and moves the pointer as far as it's tracked to.
+    bool in_air = false;
+    void use_hand(int side) { lost(), s_.side = side; }
     // Append every model run for checking offline: time, input (193), output (20), what the cameras saw (15 floats).
     bool record_to(const std::string& path);
 
@@ -124,6 +128,11 @@ public:
 
 private:
     void reset_state();
+    void touch_air(int64_t ts, const Landmarks& lm, std::array<float, kDigits>& p, std::array<std::array<float, 2>, kDigits>& vel);
+    std::array<Vec3, kDigits> air_tips_{};  // the fingertips last time (mm, in the surface's frame)
+    int64_t air_ts_ = 0;                    // ...when that was; 0: never
+    float air_low_ = 0, air_high_ = 0;      // the lead finger's depth: the most and the least lately
+    bool air_touch_ = false;
     void button(bool down);  // the left button, if it isn't so already
     float steady(float speed) const;     // how much of motion at this speed (mm/s) counts
     Vec3 smooth(Vec3 m, float dt);       // one frame's finger motion (mm) without the tremor

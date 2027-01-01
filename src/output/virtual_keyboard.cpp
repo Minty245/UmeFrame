@@ -47,6 +47,8 @@ int VirtualKeyboard::linux_key(int vk) {
         case 38: return KEY_UP;
         case 39: return KEY_RIGHT;
         case 40: return KEY_DOWN;
+        case 45: return KEY_INSERT;
+        case 91: return KEY_LEFTMETA;
         case 186: return KEY_SEMICOLON;
         case 187: return KEY_EQUAL;
         case 188: return KEY_COMMA;

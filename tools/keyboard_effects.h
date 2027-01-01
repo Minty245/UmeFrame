@@ -40,7 +40,7 @@ public:
     }
 
     // A new press (not a held key's repeats): the key as Drawn::id, `pad` Packet::touchpad. Times in seconds.
-    void press(int vk, double t, uint8_t pad = 0) {
+    void press(int vk, double t, uint16_t pad = 0) {
         if (effect_ == Effect::Off || swiping_) return;
         Drawn k;
         if (!find(vk, pad, k)) return;  // one that isn't drawn
@@ -54,7 +54,7 @@ public:
         }
     }
     // Every frame: the key drawn as pressed now (0: none), and whether a finger is swiping.
-    void update(int lit_vk, bool swiping, double t, uint8_t pad = 0) {
+    void update(int lit_vk, bool swiping, double t, uint16_t pad = 0) {
         if (swiping && !swiping_) swipe_at_ = t;
         swiping_ = swiping;
         if (swiping_ && t - swipe_at_ >= kClearS) clear();
@@ -95,7 +95,7 @@ private:
         float x, y;
         double at;
     };
-    static bool find(int vk, uint8_t pad, Drawn& found) {
+    static bool find(int vk, uint16_t pad, Drawn& found) {
         bool any = false;
         each_drawn(pad, [&](const Drawn& k) {
             if (k.id == vk && !any) found = k, any = true;

@@ -13,7 +13,8 @@ Install
   Linux:   open a terminal here and run ./install.sh
 
   It asks its questions first, then does the rest on its own:
-    - what to install: everything (the Frame and this PC), only the Frame, or only this PC's SteamVR driver;
+    - what to install: everything (the Frame and this PC), only the Frame, or only this PC's SteamVR driver.
+      Your hands need both while you stream from the PC: with only the Frame, just the controllers work then;
     - the Frame's address (e.g. steamos@192.168.1.50; remembered for next time), and whether to set up an SSH key
       so the Frame stops asking for its password (now and for later updates);
     - which hand tracking models to use (below);

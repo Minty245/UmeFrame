@@ -32,6 +32,7 @@
 
 #ifndef _WIN32
 #include "dashboard_settings.h"
+#include "common/steam_link_watch.h"
 #endif
 
 #include "common/config.h"
@@ -1063,6 +1064,9 @@ public:
         start_dashboard_settings();
         running_ = true;
         rx_ = std::thread([this] { receive_loop(); });
+#ifndef _WIN32
+        if (on_frame_) link_watch_ = std::thread([this] { watch_steam_link(); });
+#endif
         log("listening on UDP %u", static_cast<unsigned>(port_));
         return vr::VRInitError_None;
     }
@@ -1078,6 +1082,9 @@ public:
         running_ = false;
         sock_.close();
         if (rx_.joinable()) rx_.join();
+#ifndef _WIN32
+        if (link_watch_.joinable()) link_watch_.join();
+#endif
         VR_CLEANUP_SERVER_DRIVER_CONTEXT();
     }
 
@@ -1332,19 +1339,21 @@ public:
         // already has that controller): controllers that are on then reach the PC even if the hands were tracked,
         // and the hands come back as soon as the PC has them. Without it, a tracked hand at stream start meant that
         // side's controller never reached the PC, though it had been on all along (Minty, 2026-12-03).
+        // UmeFrame isn't on the PC (steam_link_ sees Steam Link itself, nothing heard from the PC): the hands stay out
+        // for the whole stream. The PC has no hands then and can't say which controllers it got, so a hand in a role
+        // would only cost that side's controller (#42: neither controller worked on the PC).
         bool streaming = on_frame_ && fresh && (pkt.flags & wire::kPcStreaming) != 0;
-        if (on_frame_ && fresh) {
-            if (streaming && !stream_on_) stream_since_ = now;
-            stream_on_ = streaming;
-        }
-        bool start_grace = stream_on_ && now - stream_since_ < std::chrono::milliseconds(stream_start_ms_);
+        if (on_frame_ && fresh) stream_on_ = streaming;
+        stream_.update(now, link_pid_, stream_on_);
+        const bool pc_missing = stream_.pc_missing();
+        bool start_grace = stream_.starting(now, stream_start_ms_);
         bool kept_out[2] = {false, false};
         for (int s = 0; s < 2; ++s) {
             bool pc_has = streaming && (pkt.hands[s].flags & wire::kPcHasController) != 0;
-            bool keep_out = streaming && !pc_has && (streaming_controllers_first_ || start_grace);
+            bool keep_out = pc_missing || (streaming && !pc_has && (streaming_controllers_first_ || start_grace));
             if (keep_out && !yield[s]) kept_out[s] = true;
             if (keep_out) yield[s] = true;
-            int state = !streaming ? 0 : pc_has ? 1 : keep_out ? (streaming_controllers_first_ ? 2 : 4) : 3;
+            int state = pc_missing ? 5 : !streaming ? 0 : pc_has ? 1 : keep_out ? (streaming_controllers_first_ ? 2 : 4) : 3;
             if (state != stream_state_[s]) {
                 const char* side = s ? "right" : "left";
                 if (state == 1)
@@ -1352,6 +1361,9 @@ public:
                 else if (state == 2)
                     log("streaming: the %s hand stays out of its role on the Frame until the PC has the %s controller "
                         "(streaming_hands = controllers)", side, side);
+                else if (state == 5)
+                    log("Steam Link started and UmeFrame on the PC hasn't been heard from: the %s hand stays out of its "
+                        "role on the Frame until it is, so the %s controller reaches the PC", side, side);
                 else if (state == 4)
                     log("streaming started: the %s hand stays out of its role on the Frame for up to %d ms, so a %s "
                         "controller that's on reaches the PC", side, stream_start_ms_, side);
@@ -1933,7 +1945,23 @@ private:
     int stream_state_[2] = {0, 0};
     int no_data_release_ms_ = 3000, handover_settle_ms_ = 500, stream_start_ms_ = 5000;
     bool stream_on_ = false;
-    std::chrono::steady_clock::time_point stream_since_{};
+    SteamLinkStream stream_;
+    std::atomic<int> link_pid_{0};  // Steam Link's client on this Frame, 0 = not running (see watch_steam_link)
+#ifndef _WIN32
+    std::thread link_watch_;
+    // Its own thread: the hands have a fraction of a second to step aside, and SteamVR's shouldn't wait on /proc.
+    void watch_steam_link() {
+        SteamLinkWatch watch;
+        while (running_) {
+            const int pid = watch.poll(std::chrono::steady_clock::now());
+            if (pid != link_pid_) {
+                link_pid_ = pid;
+                log("Steam Link %s on this Frame", pid ? "started" : "stopped");
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
+#endif
     std::chrono::steady_clock::time_point last_fresh_{}, last_yield_[2]{};
     bool ctl_have_[2] = {false, false};
     Vec3 ctl_room_[2]{};

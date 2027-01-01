@@ -146,7 +146,7 @@ void SurfaceKeyboard::let_go(size_t i, int64_t ts, const std::string& why) {
     std::snprintf(b, sizeof(b), "let go of %s after %.1f s: %s", key_text(held_[i].vk, false).c_str(),
                   static_cast<double>(ts - held_[i].since) * 1e-9, why.c_str());
     last_release = b;
-    out_.push_back(Key{Key::kUp, held_[i].vk});
+    if (!held_[i].next) out_.push_back(Key{Key::kUp, held_[i].vk});
     held_.erase(held_.begin() + static_cast<long>(i));
 }
 
@@ -194,6 +194,7 @@ void SurfaceKeyboard::follow_tips(int64_t ts, const Hand hands[2]) {
                           up > s_.lift_mm ? k.at.z - now.mm.z : slid);
             let_go(i, ts, b);
         } else {
+            for (; k.next && k.next <= ts; k.next += 40'000'000) out_.push_back(Key{Key::kTap, k.vk});
             ++i;
         }
     }
@@ -269,13 +270,18 @@ void SurfaceKeyboard::hold_typed(int64_t ts, size_t first) {
                 ++i;
             }
         }
-        if (k.vk == 8 && word_len_ > 0) {  // Backspace right after a swiped word takes it all
-            for (; word_len_ > 0; --word_len_) out_.push_back(k);
-            swipe_ = {};
-            continue;
-        }
+        const int word = k.vk == 8 ? std::exchange(word_len_, 0) : 0;  // Backspace right after a swiped word takes it all
         begin_swipe(ts, k);
         word_len_ = 0;
+        if (swipe_.vk == 8) {
+            swipe_.waiting = std::max(word, 1);
+            swipe_.pressed = ts;
+            continue;
+        }
+        if (word) {
+            out_.insert(out_.end(), static_cast<size_t>(word), k);
+            continue;
+        }
         Held h;
         bool can = (s_.hold_all && k.vk != 32) || std::find(s_.hold.begin(), s_.hold.end(), k.vk) != s_.hold.end();
         if (can && (h.tip = find_tip(ts, k.vk, h.at)) >= 0) {
@@ -311,7 +317,7 @@ static bool starts_word(int vk) { return (vk >= 'A' && vk <= 'Z') || (vk >= '0' 
 
 void SurfaceKeyboard::begin_swipe(int64_t ts, const Key& k) {
     const int slid = swipe_.word() ? swipe_.tip : -1;
-    swipe_ = {};
+    end_swipe();
     const bool letter = starts_word(k.vk);
     if (s_.hold_all || !(letter ? s_.swipe_words && read_word_ : k.vk == 32 ? s_.swipe_space : k.vk == 8 && s_.swipe_backspace)) return;
     Swipe w;
@@ -336,6 +342,10 @@ void SurfaceKeyboard::begin_swipe(int64_t ts, const Key& k) {
         w.capital = k.shift;
     }
     swipe_ = std::move(w);
+}
+
+void SurfaceKeyboard::press_back() {
+    for (; swipe_.waiting > 0; --swipe_.waiting) out_.push_back(Key{Key::kTap, 8});
 }
 
 void SurfaceKeyboard::type_word() {
@@ -383,8 +393,13 @@ void SurfaceKeyboard::type_text(const std::string& text) {
 }
 
 int SurfaceKeyboard::on_bar(int64_t ts) const {
-    if (pad_place_ == keyboardview::Place::Alone) return -1;
-    const keyboardview::Area a = keyboardview::suggestion_area(0);
+    if (suggestions().empty() || !keyboardview::has_keys(pad_place_)) return -1;
+    return tip_in(ts, keyboardview::suggestion_area(0), keyboardview::kSuggestions);
+}
+
+int SurfaceKeyboard::on_dash(int64_t ts) const { return tip_in(ts, keyboardview::dash_area(pad_place_, 0), keyboardview::dash_count(pad_place_)); }
+
+int SurfaceKeyboard::tip_in(int64_t ts, const keyboardview::Area& a, int n) const {
     for (int h = 0; h < 2; ++h) {
         int down = -1;  // the hand's lowest: with the index on the top row, the middle finger hovers over the bar
         for (int t = h * kDigits; t < (h + 1) * kDigits; ++t)
@@ -393,25 +408,144 @@ int SurfaceKeyboard::on_bar(int64_t ts) const {
         if (on_small(down)) continue;
         const Vec3 p = tips_[down].back().mm;
         const float x = p.x - (a.x - a.w / 2);
-        if (p.z > -8 && std::fabs(p.y - a.y) <= a.h / 2 + 2 && x >= 0 && x <= a.w * keyboardview::kSuggestions) return down;
+        if (p.z > -8 && std::fabs(p.y - a.y) <= a.h / 2 + 2 && x >= 0 && x <= a.w * static_cast<float>(n)) return down;
     }
     return -1;
 }
 
-void SurfaceKeyboard::watch_bar(int64_t ts) {
-    if (suggestions().empty() || ts - bar_at_ < 350'000'000) return;
-    // Meta's model knows no keys there. A tap: a fingertip came down 12 mm within 0.3 s and stopped.
-    const int t = on_bar(ts);
-    if (t < 0 || tips_[t].size() < 2) return;
-    const std::vector<Tip>& past = tips_[t];
-    const Vec3 p = past.back().mm;
-    float high = p.z;
+// Meta's model knows no keys there. A tap: a fingertip came down 12 mm within 0.3 s and stopped.
+bool SurfaceKeyboard::tapped(int tip, int64_t ts, float from_mm) const {
+    if (tip < 0 || tips_[tip].size() < 2) return false;
+    const std::vector<Tip>& past = tips_[tip];
+    const float z = past.back().mm.z;
+    float high = z;
     for (const Tip& q : past)
         if (ts - q.ts < 300'000'000) high = std::min(high, q.mm.z);
-    if (p.z - high < 12 || std::fabs(p.z - past[past.size() - 2].mm.z) > 4) return;
-    const keyboardview::Area a = keyboardview::suggestion_area(0);
-    const size_t i = static_cast<size_t>(std::clamp((p.x - a.x) / a.w + 0.5f, 0.0f, keyboardview::kSuggestions - 1.0f));
-    pick(i, ts);
+    return z - high >= 12 && z - high <= from_mm && std::fabs(z - past[past.size() - 2].mm.z) <= 4;
+}
+
+void SurfaceKeyboard::watch_bar(int64_t ts) {
+    if (ts - bar_at_ < 350'000'000) return;
+    auto which = [&](int tip, const keyboardview::Area& first, int n) {
+        return static_cast<int>(std::clamp((tips_[tip].back().mm.x - first.x) / first.w + 0.5f, 0.0f, static_cast<float>(n) - 1));
+    };
+    if (const int t = on_bar(ts); tapped(t, ts, 1e9f))
+        return pick(static_cast<size_t>(which(t, keyboardview::suggestion_area(0), keyboardview::kSuggestions)), ts);
+    // A hand landing on the desk from above isn't pressing a button, nor is one passing with its fingers closed.
+    const int t = on_dash(ts);
+    if (!tapped(t, ts, 60)) return;
+    const std::vector<Tip>&thumb = tips_[t / kDigits * kDigits], &index = tips_[t / kDigits * kDigits + 1];
+    if (!thumb.empty() && !index.empty() && distance(thumb.back().mm, index.back().mm) < 18) return;
+    bar_at_ = ts;
+    button_ = keyboardview::dash_button(pad_place_, which(t, keyboardview::dash_area(pad_place_, 0), keyboardview::dash_count(pad_place_)));
+    ++keys_typed;
+    if (button_ == keyboardview::kLock) locked_ = !locked_;
+    if (button_ == keyboardview::kFullPad) {
+        pad_place_ = pad_place_ == keyboardview::Place::Full ? pad_home_ : keyboardview::Place::Full;
+        small_ = false;
+        reset_state();
+    }
+    if (button_ == keyboardview::kClose) close();
+}
+
+void SurfaceKeyboard::close() {
+    closed_desk_ = dot(board_.origin, kUp) * 1000.0f;
+    set_board({});
+    release_shift();
+    closed_ = true;
+    last_event = "closed with its button: two pats or a 3 s rest bring it back";
+}
+
+static Vec3 unit(const Vec3& v) {
+    const float n = length(v);
+    return n > 1e-6f ? v * (1 / n) : Vec3{};
+}
+
+// The back of the hand's axes: along it, across it, off it.
+static std::array<Vec3, 3> back_of(const SurfaceKeyboard::Landmarks& lm) {
+    const Vec3 along = unit((lm[kIndexKnuckle] + lm[kLittleKnuckle]) * 0.5f - lm[kWrist]), off = unit(cross(along, lm[kIndexKnuckle] - lm[kLittleKnuckle]));
+    return {along, cross(off, along), off};
+}
+
+static Vec3 pinch_of(const SurfaceKeyboard::Landmarks& lm) { return (lm[kThumbTip] + lm[kIndexTip]) * 0.5f; }
+
+bool SurfaceKeyboard::near_handle(const Landmarks& lm) const {
+    const Vec3 p = on_keys(pinch_of(lm), false);
+    const keyboardview::Area a = keyboardview::handle_area(pad_place_);
+    // Fingers that close over the space bar are 20 mm short of it, and a pinch in the air is higher.
+    return std::fabs(p.x - a.x) <= a.w / 2 + 15 && p.y > a.y - 14 && p.y < a.y + 25 && p.z > -25 && p.z < 25;
+}
+
+void SurfaceKeyboard::watch_handle(int64_t ts, const std::array<const Landmarks*, 2>& hands) {
+    constexpr float kPinchMm = 18, kApartMm = 32, kDeskMm = 15, kLiftedMm = 60, kStraight = 5 / 57.29578f;
+    if (!board_.valid || locked_) {
+        grab_ = {};
+        return;
+    }
+    auto gap = [](const Landmarks& lm) { return distance(lm[kThumbTip], lm[kIndexTip]) * 1000.0f; };
+    // Which way the hand points, seen from above; a hand pointing down doesn't say.
+    auto heading = [&](const Landmarks& lm, float otherwise) {
+        const Vec3 d = pinch_of(lm) - lm[kWrist];
+        return std::hypot(d.x, d.z) > 0.04f ? std::atan2(d.x, d.z) : otherwise;
+    };
+    for (int h = 0; h < 2; ++h)
+        if (hands[h] && gap(*hands[h]) > kApartMm) apart_[h] = ts;
+    if (grab_.hand < 0) {
+        for (int h = 0; h < 2; ++h)
+            if (hands[h] && gap(*hands[h]) < kPinchMm && ts - apart_[h] < 700'000'000 && near_handle(*hands[h])) {
+                const bool tilted = board_.z.y > -0.999f;
+                if (!in_air_) ground_ = board_.origin.y;
+                grab_ = {h, board_, pinch_of(*hands[h]), {}, heading(*hands[h], 0), 0, ts, 0, back_of(*hands[h]), tilted, tilted ? 1.0f : 0.0f, board_.x, board_.y, in_air_};
+                return;
+            }
+        return;
+    }
+    const Landmarks* lm = hands[grab_.hand];
+    if (lm) grab_.open = gap(*lm) > kApartMm ? grab_.open + 1 : 0;
+    if (grab_.open >= 2 || ts - grab_.seen > 500'000'000) {
+        char b[120];
+        std::snprintf(b, sizeof(b), "moved %.0f mm by its handle, turned %.0f deg", length(grab_.by) * 1000.0f, grab_.turn * 57.29578f);
+        last_event = b;
+        grab_ = {};
+        const bool air = in_air_;
+        set_board(board_);
+        in_air_ = air;
+        return;
+    }
+    if (!lm || grab_.open) return;  // the fingers opening pull the pinch along
+    const float dt = static_cast<float>(ts - grab_.seen) * 1e-9f, k = 1 - std::exp(-dt / 0.05f);
+    grab_.seen = ts;
+    const Board& from = grab_.from;
+    auto beyond = [](float v, float slack) { return v > slack ? v - slack : v < -slack ? v + slack : 0; };
+    Vec3 by = pinch_of(*lm) - grab_.at;
+    if (!grab_.air) by.y = beyond(by.y, kDeskMm * 0.001f);
+    const float up = (from.origin.y + by.y - ground_) * 1000;
+    if (grab_.air && std::fabs(up) < kDeskMm) by.y -= up * 0.001f;  // back on the desk
+    in_air_ = up > kLiftedMm - kDeskMm;
+    const float turn = beyond(std::remainder(heading(*lm, grab_.heading) - grab_.heading, 6.2831853f), kStraight);
+    grab_.by = grab_.by + (by - grab_.by) * k;
+    grab_.turn += std::remainder(turn - grab_.turn, 6.2831853f) * k;
+    // Level, turned with the hand.
+    const Vec3 flat = unit({from.x.x, 0, from.x.z});
+    const float c = std::cos(grab_.turn), s = std::sin(grab_.turn);
+    const Vec3 x{flat.x * c + flat.z * s, 0, flat.z * c - flat.x * s}, y{-x.z, 0, x.x};
+    // Turned every way the back of the hand has.
+    const std::array<Vec3, 3> hand = back_of(*lm);
+    auto turned = [&](const Vec3& v) {
+        return hand[0] * dot(grab_.back[0], v) + hand[1] * dot(grab_.back[1], v) + hand[2] * dot(grab_.back[2], v);
+    };
+    grab_.x = grab_.x + (turned(from.x) - grab_.x) * k;
+    grab_.y = grab_.y + (turned(from.y) - grab_.y) * k;
+    // Up in the air it takes that angle, unless it's about level: then level is meant.
+    const float off_level = std::acos(std::clamp(-unit(cross(grab_.x, grab_.y)).y, -1.0f, 1.0f)) * 57.29578f;
+    grab_.tilts = in_air_ && off_level > (grab_.tilts ? 10 : 15);
+    grab_.tilt += ((grab_.tilts ? 1.0f : 0.0f) - grab_.tilt) * (1 - std::exp(-dt / 0.1f));
+    if (!grab_.tilts && grab_.tilt < 0.01f) grab_.tilt = 0;
+    board_.x = unit(x + (grab_.x - x) * grab_.tilt);
+    board_.z = unit(cross(board_.x, y + (grab_.y - y) * grab_.tilt));
+    board_.y = cross(board_.z, board_.x);
+    const Vec3 at = from.origin - grab_.at;  // the pinched point stays in the fingers
+    board_.origin = grab_.at + grab_.by + board_.x * dot(from.x, at) + board_.y * dot(from.y, at) + board_.z * dot(from.z, at);
 }
 
 void SurfaceKeyboard::pick(size_t i, int64_t ts) {
@@ -434,7 +568,7 @@ void SurfaceKeyboard::watch_pad(int64_t ts, const Hand hands[2]) {
         if (on == (small_hand_ == h) || (!on && small_ && !hands[h].present)) continue;
         small_hand_ = on ? h : -1;
         for (int t = h * kDigits; t < (h + 1) * kDigits; ++t) tips_[t].clear();
-        if (swipe_.tip / kDigits == h) swipe_ = {};
+        if (swipe_.tip / kDigits == h) end_swipe();
     }
     follow_tips(ts, hands);
     const int h = hands[0].on_pad ? 0 : 1, was = touch_;
@@ -549,7 +683,7 @@ void SurfaceKeyboard::watch_swipe(int64_t ts) {
     const std::vector<Tip>& past = tips_[w.tip];
     if (past.empty() || ts - past.back().ts > 100'000'000) {  // its hand is lost
         if (w.on && w.word()) type_word();
-        w = {};
+        end_swipe();
         return;
     }
     if (past.back().ts != ts) return;
@@ -560,9 +694,10 @@ void SurfaceKeyboard::watch_swipe(int64_t ts) {
     w.last = ts;
     const bool small = on_small(w.tip);
     w.off = up > lifted ? w.off + 1 : 0;
+    if (w.off >= (small ? 2 : 1)) press_back();
     if (w.off >= (small ? 3 : 2)) {  // the touch may break off for two frames
         if (w.on && w.word()) type_word();
-        w = {};
+        end_swipe();
         return;
     }
     if (small && !touch_) return;
@@ -580,8 +715,14 @@ void SurfaceKeyboard::watch_swipe(int64_t ts) {
                                   : (space ? std::fabs(dx) : -dx) >= swipe_start() && dy <= std::fabs(dx) * (space ? 0.5f : 1.0f);
         // A tapped Backspace: the finger is off it and on its way back (8 mm up and more; sliding on purpose, 5 at most).
         if (far && w.vk == 8 && !small && w.deep - now.z > 6) {
-            w = {};
+            end_swipe();
             return;
+        }
+        if (w.waiting && !small && w.deep - now.z > 6) press_back();  // on its way up
+        // Resting on Backspace: it erases after a moment and goes on erasing, as a key that's held does.
+        if (w.waiting && ts - w.pressed >= 500'000'000 && w.from.x - now.x < 4) {
+            press_back();
+            if (std::find(s_.hold.begin(), s_.hold.end(), 8) != s_.hold.end()) held_.push_back({8, w.tip, w.at, w.pressed, 0, ts + 40'000'000});
         }
         if (!far || (!small && std::fabs(now.z - w.from.z) > kLevelMm)) {
             w.far = 0;
@@ -593,9 +734,8 @@ void SurfaceKeyboard::watch_swipe(int64_t ts) {
         w.moved = ts;
         for (size_t i = held_.size(); i-- > 0;)
             if (held_[i].vk == w.vk) let_go(i, ts, "swiping");
-        if (w.vk == 8) {  // the letter Backspace took stays gone: it would have been in the highlight
-            highlight(1);
-        }
+        w.waiting = 0;
+        if (w.vk == 8) highlight(1);
         return;
     }
     if (w.word()) return;  // typed once the finger lifts; its first letter shows until then
@@ -728,7 +868,7 @@ void SurfaceKeyboard::watch_caps(int64_t ts, size_t first) {
 
 void SurfaceKeyboard::reset_state() {
     release_held();
-    swipe_ = {};
+    end_swipe();
     for (auto& t : tips_) t.clear();
     small_hand_ = -1;
     reset_model();
@@ -745,7 +885,7 @@ void SurfaceKeyboard::reset_model() {
 void SurfaceKeyboard::lost() {
     if (!fresh_) reset_state();
     release_held();
-    swipe_ = {};
+    end_swipe();
     release_shift();
     flat_since_ = 0;
     flat_used_ = false;
@@ -753,6 +893,9 @@ void SurfaceKeyboard::lost() {
 
 void SurfaceKeyboard::set_board(const Board& b) {
     board_ = b;
+    closed_ = false;
+    if (!b.valid) locked_ = false;
+    in_air_ = b.valid && b.z.y > -0.999f;
     on_desk_ = false;
     presses_.clear();
     press_wait_ = 0;
@@ -763,6 +906,7 @@ void SurfaceKeyboard::set_board(const Board& b) {
 
 bool SurfaceKeyboard::hand_at(const Landmarks& lm, bool was) const {
     if (!board_.valid) return false;
+    if (!locked_ && near_handle(lm)) return true;
     Vec3 tips{};
     for (int t : kFingerTips) tips = tips + lm[t] * 0.25f;
     const Vec3 d = tips - board_.origin;
@@ -775,9 +919,13 @@ bool SurfaceKeyboard::hand_at(const Landmarks& lm, bool was) const {
 }
 
 bool SurfaceKeyboard::over_keys(const Landmarks& lm) const {
-    if (!board_.valid || pad_place_ == keyboardview::Place::Alone) return false;
+    if (!board_.valid) return false;
     const Vec3 index = on_keys(lm[kIndexTip], false), middle = on_keys(lm[kIndexTip + 1], false);
     const Vec3 p = middle.z > index.z + 5 ? middle : index;
+    const keyboardview::Area a = keyboardview::dash_area(pad_place_, 0);
+    const float x = p.x - (a.x - a.w / 2);
+    if (std::fabs(p.y - a.y) <= a.h / 2 && x >= 0 && x <= a.w * static_cast<float>(keyboardview::dash_count(pad_place_))) return true;
+    if (!keyboardview::has_keys(pad_place_)) return false;
     for (const keyboardview::Key& k : keyboardview::kKeys)
         if (off_key(k, p) <= 0) return true;
     return false;
@@ -797,6 +945,7 @@ void SurfaceKeyboard::shift_height(float down_mm) {
 }
 
 void SurfaceKeyboard::pressed_at(float down_mm) {
+    if (height_fixed()) return;
     presses_.push_back(down_mm);
     if (presses_.size() > 24) presses_.erase(presses_.begin());
     if (!knows_desk() || --press_wait_ > 0) return;
@@ -815,6 +964,7 @@ void SurfaceKeyboard::pressed_at(float down_mm) {
 
 void SurfaceKeyboard::watch_desk(int64_t ts, int hand, const Landmarks& lm) {
     if (!board_.valid) return;
+    if (height_fixed()) return deep_[hand].clear();
     constexpr float kNearMm = 15, kTooDeepMm = 45;  // from hovering just above the desk to a hand under it
     constexpr int64_t kPast = 3'000'000'000, kEnough = 1'500'000'000;
     float deepest = -1e9f;
@@ -907,8 +1057,8 @@ bool SurfaceKeyboard::features(const Board& b, const Points& pts, bool right, fl
 void SurfaceKeyboard::watch_pats(int64_t ts, const Hand hands[2]) {
     // Typing lifts the fingers up to about 20 mm, and they don't land level.
     constexpr float kPatMm = 17, kTypingMm = 20, kNearMm = 40;
-    if (!board_.valid || !(hands[0].present || hands[0].on_pad) || !(hands[1].present || hands[1].on_pad)) return;
-    const float desk = dot(board_.origin, kUp) * 1000.0f;
+    if (!(board_.valid || closed_) || locked_ || !(hands[0].present || hands[0].on_pad) || !(hands[1].present || hands[1].on_pad)) return;
+    const float desk = closed_ ? closed_desk_ : dot(board_.origin, kUp) * 1000.0f;
     bool came_down = false, fast = true, near = true, level = true;
     for (int h = 0; h < 2; ++h) {
         Pat& p = pat_hand_[h];
@@ -986,7 +1136,7 @@ void SurfaceKeyboard::watch_flat(int64_t ts, const Hand hands[2]) {
     const bool asked = two_pats_ && flat_since_ - two_pats_ > -100'000'000 && flat_since_ - two_pats_ < 700'000'000;
     // Already placed: a rest with the fingers stretched out (not curled on the home row, whose fingertips sit lower)
     // sets the height again.
-    if (board_.valid && !flat_level_ && !asked && !knows_desk() && (ts - flat_since_) * 1e-9 >= s_.place_s &&
+    if (board_.valid && !height_fixed() && !flat_level_ && !asked && !knows_desk() && (ts - flat_since_) * 1e-9 >= s_.place_s &&
         stretched(hands[0].lm) && stretched(hands[1].lm)) {
         flat_level_ = true;
         const Vec3 at = (acc_index_[0] + acc_index_[1]) * (0.5f / static_cast<float>(flat_n_)) - board_.origin;
@@ -1002,7 +1152,7 @@ void SurfaceKeyboard::watch_flat(int64_t ts, const Hand hands[2]) {
             shift_height(down);
         }
     }
-    if ((ts - flat_since_) * 1e-9 < (board_.valid && !asked ? s_.move_s : s_.place_s)) return;
+    if (locked_ || (ts - flat_since_) * 1e-9 < ((board_.valid || closed_) && !asked ? s_.move_s : s_.place_s)) return;
     flat_used_ = true;
     Vec3 idx[2], th[2], li[2];
     float k = 1.0f / static_cast<float>(flat_n_);
@@ -1033,12 +1183,13 @@ void SurfaceKeyboard::watch_flat(int64_t ts, const Hand hands[2]) {
 
 void SurfaceKeyboard::push(int64_t ts, const Hand hands[2], const Pose& head, bool run) {
     now_ = ts;
-    run = run && pad_place_ != keyboardview::Place::Alone;  // no keys: Meta's model needn't run
+    run = run && keyboardview::has_keys(pad_place_);  // no keys: Meta's model needn't run
     watch_pats(ts, hands);
     watch_flat(ts, hands);
     if (!loaded_ || !board_.valid) return;
     watch_pad(ts, hands);
     watch_bar(ts);
+    if (!board_.valid) return;  // closed
     watch_swipe(ts);
     if (!fresh_ && (ts - last_active_) * 1e-6 > s_.idle_ms) reset_model();
     const bool idle = !run || (fresh_ && !hands[0].present && !hands[1].present);
@@ -1075,7 +1226,7 @@ void SurfaceKeyboard::push(int64_t ts, const Hand hands[2], const Pose& head, bo
     fresh_ = false;
     const size_t before = out_.size();
     decode(out, out + kKeys);
-    if (ts < patting_until_ || (!suggestions().empty() && (ts - bar_at_ < 300'000'000 || on_bar(ts) >= 0)))
+    if (ts < patting_until_ || ts - bar_at_ < 300'000'000 || on_bar(ts) >= 0 || on_dash(ts) >= 0)
         out_.erase(std::remove_if(out_.begin() + static_cast<long>(before), out_.end(), [](const Key& k) { return k.kind == Key::kTap; }),
                    out_.end());
     for (size_t i = before; i < out_.size(); ++i)

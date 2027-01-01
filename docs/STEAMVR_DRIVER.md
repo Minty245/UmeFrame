@@ -74,6 +74,16 @@ it has to use those.
   input (quiet in the streamed dashboard and while controllers hold the roles), so the workaround was `bfr_compat` (hands
   stepped out of their roles while streaming with the dashboard closed). Removed 2026-12-07: fixed upstream (Steam
   Link's log and Babble Frame Runtime's update).
+- **A PC without UmeFrame** (#42, 2026-12-28): everything that kept our hands out of the way of Steam Link hung on our
+  PC driver's announcements, so without it both hands took their roles, Steam Link refused them and neither controller
+  worked on the PC. The Frame's driver now looks for Steam Link's client itself (`SteamLinkWatch`, a process named
+  `vrlink`, ten times a second; it runs only during a stream) and keeps the hands out until the PC's UmeFrame is heard
+  from, or for the whole stream. The time to beat, from two logs of one stream: Steam Link gave the PC its controllers
+  0.2 s after connecting to the Frame's SteamVR (2026-12-02, the PC's SteamVR already open). The driver logs "Steam
+  Link started on this Frame", then the hands giving back their roles; compare with vrserver's "New Connect message
+  from .../vrlink". A stream also restarts the `stream_start_ms` grace, which had run out long before if the PC's
+  SteamVR was open first. After 30 s with nothing from the PC the UmeFrame app says so (`fht-trackerd.pc` =
+  `pc_missing`).
 - **Plain** (`input_profile = plain`): `fht_hand_profile.json`, our dashboard bindings and The Lab's only.
 - **SteamVR Home** uses its own generic binding (`tools/steamvr_environments/game/steamtours/cfg/bindings_generic.json`)
   for unknown controllers. It binds the skeleton (`/actions/global/in/handskeletonleft|right`), but Home draws its

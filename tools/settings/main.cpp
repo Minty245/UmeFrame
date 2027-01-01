@@ -177,11 +177,11 @@ std::vector<Rml::byte> keyboard_picture(const std::string& source, Rml::Vector2i
     look.opacity = 0.95f;
     look.labels = false;
     painter.set_look(look);
-    const std::vector<uint8_t>& px = painter.draw('G', false, 0);
-    // The keys: without the row for words above them.
+    const std::vector<uint8_t>& px = painter.draw('G', false, 0, false, {}, {}, {}, KeyboardPainter::kKeysOnly);
+    // The keys: without the rows above them and the handle.
     const Extent e = painter.extent();
     const int w = e.w(), top = static_cast<int>((-50 - e.y0) * kPxPerMm);
-    size = {w / 2, (e.h() - top) / 2};
+    size = {w / 2, (e.h() - top - static_cast<int>(kHandleMm * kPxPerMm)) / 2};
     std::vector<Rml::byte> out(static_cast<size_t>(size.x) * size.y * 4);
     for (int y = 0; y < size.y; ++y)
         for (int x = 0; x < size.x; ++x) {

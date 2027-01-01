@@ -507,7 +507,7 @@ public:
         for (int s = 0; s < 2; ++s) {
             const Track& t = tracks_[s];
             if (!kb_.loaded() || !room_ || !t.active) at_surface_[s] = false;
-            else if (!t.guess) at_surface_[s] = kb_.hand_at(t.landmarks_ume, at_surface_[s]);
+            else if (!t.guess) at_surface_[s] = kb_.grabbed_by() == s || kb_.hand_at(t.landmarks_ume, at_surface_[s]);
             o.at_surface[s] = at_surface_[s];
         }
         // Frame time with and without a hand search running beside it (the one-hand stutter check).
@@ -731,37 +731,57 @@ public:
 
         watch_desk_rest();
 
+        if (kb_.loaded()) {
+            std::array<const SurfaceKeyboard::Landmarks*, 2> seen{};
+            for (int s2 = 0; s2 < 2; ++s2)
+                if (room_ && tracks_[s2].active && !tracks_[s2].guess) seen[static_cast<size_t>(s2)] = &tracks_[s2].landmarks_ume;
+            kb_.watch_handle(cur_ts_, seen);
+        }
+        const bool moving = kb_.grabbed_by() >= 0;  // the keyboard: nothing types or points meanwhile
+
         // 4a. Surface touchpad: the touchpad hand's frames that ran the network, in room space. It moves and clicks only
         // while that hand's index or middle fingertip is over it.
+        const keyboardview::Place pad = kb_.pad();
         if (tp_.loaded()) {
-            Track& t = tracks_[tp_side_];
             const SurfaceKeyboard::Board& b = kb_.board();
+            const keyboardview::Area a = keyboardview::touchpad_area(pad);
+            // As big as the keyboard it's for either hand: whichever is on it.
+            const auto on_it = [&](int side) {
+                const Track& h = tracks_[side];
+                return tp_.surface().valid && h.active && !h.guess && (SurfaceTouchpad::over(tp_.surface(), h.landmarks_ume[kIndexTip], a.w, a.h, 0, 50));
+            };
+            const int side = pad != keyboardview::Place::Full ? tp_home_side_ : !on_it(tp_side_) && on_it(1 - tp_side_) ? 1 - tp_side_ : tp_side_;
+            if (side != tp_side_) tp_.use_hand(tp_side_ = side), tp_on_pad_ = false;
+            Track& t = tracks_[tp_side_];
             if (!b.valid) {
                 if (tp_.surface().valid) tp_.set_surface(SurfaceTouchpad::Surface{});
                 tp_on_pad_ = false;
             } else {
-                const keyboardview::Area a = keyboardview::touchpad_area(tp_place_);
-                if (!tp_.surface().valid || distance(b.origin, tp_board_origin_) > 1e-6f || distance(b.y, tp_board_y_) > 1e-6f) {
+                const bool turned = distance(b.y, tp_board_y_) > 1e-6f || distance(b.x, tp_board_x_) > 1e-6f || pad != tp_place_;
+                if (!tp_.surface().valid || distance(b.origin, tp_board_origin_) > 1e-6f || turned) {
                     const SurfaceTouchpad::Surface s = SurfaceTouchpad::on_keyboard(b.origin, b.x, b.y, b.z, a.x, a.y,
                                                                                     tp_.settings().surface_offset_mm);
                     // The desk's height corrected by a few mm: the model goes on (Meta resets it past 5 mm).
-                    if (tp_.surface().valid && distance(b.y, tp_board_y_) < 1e-6f && distance(b.origin, tp_board_origin_) <= 0.005f)
+                    if (tp_.surface().valid && !turned && distance(b.origin, tp_board_origin_) <= 0.005f)
                         tp_.nudge_surface(s);
                     else
                         tp_.set_surface(s);
                     tp_board_origin_ = b.origin;
                     tp_board_y_ = b.y;
+                    tp_board_x_ = b.x;
+                    tp_place_ = pad;
                 }
+                tp_.in_air = kb_.in_air();
                 // A little slack once on it, so a finger near the edge doesn't flicker on and off.
                 const float margin = tp_on_pad_ ? 20 : 0, above = tp_on_pad_ ? 80 : 50;
                 auto over = [&](int tip) { return SurfaceTouchpad::over(tp_.surface(), t.landmarks_ume[tip], a.w, a.h, margin, above); };
                 // Pressing Enter, the middle finger is over the pad: that's typing, unless a finger is sliding on the pad.
                 const bool sliding = tp_on_pad_ && tp_.finger();
-                tp_on_pad_ = room_ && t.active && !t.guess && (over(kIndexTip) || over(kIndexTip + 1)) &&
+                tp_on_pad_ = room_ && !moving && t.active && !t.guess && (over(kIndexTip) || over(kIndexTip + 1)) &&
                              (sliding || !kb_.over_keys(t.landmarks_ume));
             }
             // Off the pad the model keeps running (as Meta's does), so a finger coming down on it has a past.
-            if (!room_ || !t.active) tp_.lost();
+            if (!room_ || moving || !t.active) tp_.lost();
             else if (t.guess) tp_.end_gesture();  // a guessed pose: skip it, but keep the model's memory
             else if (t.mv_fresh) {
                 HandViews seen = views_of(t);
@@ -783,7 +803,7 @@ public:
             bool fresh = false, pad_fresh = false;
             for (int s2 = 0; s2 < 2; ++s2) {
                 Track& t = tracks_[s2];
-                if (!room_ || !t.active || t.guess) continue;
+                if (!room_ || moving || !t.active || t.guess) continue;
                 if (t.mv_fresh && t.doubt == 0) kb_.watch_desk(cur_ts_, s2, t.landmarks_ume);  // also on the touchpad
                 hs[s2].lm = t.landmarks_ume;
                 hs[s2].pts = t.kb_points;
@@ -798,7 +818,7 @@ public:
             const bool small = kb_.small();
             if (!hs[0].present && !hs[1].present && !hs[0].on_pad && !hs[1].on_pad) kb_.lost();
             else if ((fresh || pad_fresh) && kb_seen_) kb_.push(cur_ts_, hs, world_from_head_, fresh);
-            if (tp_.loaded() && (kb_.patting(cur_ts_) || kb_.small() != small)) tp_.ignore_touch();  // a pat or the button, not a click
+            if (tp_.loaded() && (kb_.patting(cur_ts_) || kb_.small() != small || kb_.pad() != pad)) tp_.ignore_touch();  // a pat or the button, not a click
             if (!kb_.last_event.empty()) {
                 std::fprintf(stderr, "fht-trackerd: keyboard: %s\n", kb_.last_event.c_str());
                 kb_.last_event.clear();
@@ -810,6 +830,9 @@ public:
             std::vector<SurfaceKeyboard::Key> keys = kb_.take();
             for (const SurfaceKeyboard::Key& k : keys)
                 if (k.kind != SurfaceKeyboard::Key::kUp && k.vk != 16) kb_last_vk_ = k.vk;
+            const bool pressed = kb_.keys_typed != kb_view_typed_;  // Backspace is sent a moment after
+            kb_view_typed_ = kb_.keys_typed;
+            if (pressed && kb_.held_vk() == 8) kb_last_vk_ = 8;
             if (ac_.loaded() || sw_.loaded()) watch_cursor();
             if (ac_.loaded()) {
                 ac_.caps = keyboard_.caps();
@@ -822,7 +845,9 @@ public:
                 if (kb_.settings().suggestions) kb_.offer(ac_.others());
             }
             send_keys(keys);
-            send_keyboard_view(!keys.empty());
+            const int button = kb_.button();
+            if (button >= 0) press_button(button);
+            send_keyboard_view(!keys.empty() || button >= 0 || pressed);
         }
         if ((tp_.loaded() || kb_.loaded()) && !mg_.active())
             for (Track& t2 : tracks_) t2.mv_fresh = false;
@@ -2156,7 +2181,7 @@ private:
         }
         TouchpadSettings ts;
         std::string hand = cfg.get_string("surface_touchpad_hand", "right");
-        ts.side = tp_side_ = hand == "left" ? 0 : 1;
+        ts.side = tp_side_ = tp_home_side_ = hand == "left" ? 0 : 1;
         auto f = [&](const char* k, float def) { return static_cast<float>(cfg.get_double(k, def)); };
         ts.gain = f("surface_touchpad_speed", ts.gain);
         ts.tap_ms = cfg.get_int("surface_touchpad_tap_ms", ts.tap_ms);
@@ -2301,6 +2326,30 @@ private:
         }
     }
 
+    // The dash's buttons are the desktop's own shortcuts: KDE, the Frame's, has a clipboard history (Meta+V) and an emoji
+    // picker (Meta+.). Copy and Paste are Ctrl+Insert and Shift+Insert: Ctrl+C would stop a program in a terminal.
+    void press_button(int button) {
+        kb_last_vk_ = keyboardview::kDash + button;
+        const bool shift = kb_.shift;
+        if (shift) keyboard_.key(16, false);
+        auto with = [&](int modifier, int vk) {
+            keyboard_.key(modifier, true);
+            keyboard_.tap(vk);
+            keyboard_.key(modifier, false);
+        };
+        switch (button) {
+            case keyboardview::kEsc: keyboard_.tap(27); break;
+            case keyboardview::kCut: with(17, 'X'); break;
+            case keyboardview::kCopy: with(17, 45); break;
+            case keyboardview::kPaste: with(16, 45); break;
+            case keyboardview::kClipboard: with(91, 'V'); break;
+            case keyboardview::kEmoji: with(91, 190); break;
+            default: break;
+        }
+        if (shift) keyboard_.key(16, true);
+        cursor_moved();
+    }
+
     void cursor_moved() {
         ac_.moved();
         kb_.cursor_moved();
@@ -2330,18 +2379,20 @@ private:
         auto t = std::chrono::steady_clock::now();
         const SurfaceKeyboard::Board& b = kb_.board();
         bool placed = room_ && b.valid;
-        bool moved = placed && distance(b.origin, kb_view_origin_) > 1e-6f;
-        uint8_t pad = 0;
+        bool moved = placed && (distance(b.origin, kb_view_origin_) > 1e-6f || distance(b.y, kb_view_y_) > 1e-6f);
+        uint16_t pad = 0;
         if (placed && tp_.loaded()) {
             const int touching = tp_.touching[1] + tp_.touching[2];  // the fingers that do something
-            pad = static_cast<uint8_t>(1 | keyboardview::place_bits(tp_place_) | (tp_on_pad_ ? 2 : 0) | (tp_on_pad_ && touching >= 1 ? 4 : 0) |
+            pad = static_cast<uint16_t>(1 | keyboardview::place_bits(kb_.pad_home()) | (kb_.pad() == keyboardview::Place::Full ? 256 : 0) | (tp_on_pad_ ? 2 : 0) | (tp_on_pad_ && touching >= 1 ? 4 : 0) |
                                        (tp_on_pad_ && touching >= 2 ? 8 : 0) | (kb_.has_small() ? 64 : 0) | (kb_.small() ? 128 : 0));
         }
         const std::vector<SurfaceKeyboard::Tip>* trail = kb_.swiping();
-        if (!now && !moved && !trail && pad == kb_view_pad_ && t - kb_view_sent_ < std::chrono::milliseconds(200)) return;
+        const uint8_t state = static_cast<uint8_t>((kb_.locked() ? 1 : 0) | (kb_.grabbed_by() >= 0 ? 2 : 0));
+        if (!now && !moved && !trail && pad == kb_view_pad_ && state == kb_view_state_ && t - kb_view_sent_ < std::chrono::milliseconds(200)) return;
         keyboardview::Packet p;
         p.touchpad = kb_view_pad_ = pad;
         p.placed = placed ? 1 : 0;
+        p.state = kb_view_state_ = state;
         p.hands = static_cast<uint8_t>((kb_.hand_valid[0] > 0 ? 1 : 0) | (kb_.hand_valid[1] > 0 ? 2 : 0));
         p.shift = kb_.shift ? 1 : 0;
         p.caps = keyboard_.caps() ? 1 : 0;
@@ -2362,7 +2413,6 @@ private:
                 p.trail[p.trail_n++] = {static_cast<int16_t>(std::lround(at.x)), static_cast<int16_t>(std::lround(at.y)),
                                         static_cast<uint16_t>(std::clamp<int64_t>((cur_ts_ - it->ts) / 1'000'000, 0, 60000))};
             }
-        p.bar = kb_.settings().suggestions && (sw_.loaded() || ac_.loaded());
         for (size_t i = 0; i < kb_.suggestions().size() && i < keyboardview::kSuggestions; ++i)
             std::snprintf(p.words[i], sizeof(p.words[i]), "%s", kb_.suggestions()[i].c_str());
         // Nobody listening (the hand model is off): the send after the next says so. Then there's no keyboard: one that can't be
@@ -2376,6 +2426,7 @@ private:
         }
         kb_view_sent_ = t;
         kb_view_origin_ = b.origin;
+        kb_view_y_ = b.y;
     }
 
     // A hand's 21 points from one network output (hand `b` of the batch), with skeleton `sk`.
@@ -2694,7 +2745,7 @@ private:
     MicroGestures mg_;
     SurfaceTouchpad tp_;  // Meta's surface touchpad (experimental, surface_touchpad = 1)
     VirtualMouse mouse_;
-    int tp_side_ = 1, tp_clicks_ = 0;
+    int tp_side_ = 1, tp_home_side_ = 1, tp_clicks_ = 0;
     keyboardview::Place tp_place_ = keyboardview::Place::Right;  // where it is on the keyboard
     bool tp_on_pad_ = false;      // its hand is on it now
     static constexpr int64_t kDeskRestNs = 2'000'000'000;
@@ -2703,7 +2754,7 @@ private:
     int64_t desk_since_[2] = {0, 0};            // ...and when, 0: not known
     bool at_surface_[2] = {false, false};  // this hand is at the keyboard or touchpad...
     bool surface_log_ = false;    // log every key by name and every touch (surface_log): off, since it logs what's typed
-    Vec3 tp_board_origin_{}, tp_board_y_{};
+    Vec3 tp_board_origin_{}, tp_board_x_{}, tp_board_y_{};
     bool surface_recording_ = false;  // a surface input records: measure each crop's brightness
     SurfaceKeyboard kb_;  // Meta's surface keyboard (experimental, surface_keyboard = 1)
     VirtualKeyboard keyboard_;
@@ -2717,8 +2768,10 @@ private:
     bool up_open_[2] = {false, false};  // a raised hand's thumb and index are apart
     int64_t ac_here_ = 0;  // when a hand was last at the keyboard
     std::chrono::steady_clock::time_point kb_view_sent_{};
-    Vec3 kb_view_origin_{};
-    uint8_t kb_view_pad_ = 0;
+    Vec3 kb_view_origin_{}, kb_view_y_{};
+    uint16_t kb_view_pad_ = 0;
+    uint8_t kb_view_state_ = 0;
+    int kb_view_typed_ = 0;
     int gesture_[2] = {0, 0};  // this frame's microgesture per side, for the output
     float existence_min_ = 0.5f;
     int mem_hw_ = 6;

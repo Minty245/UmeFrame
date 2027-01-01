@@ -1809,10 +1809,12 @@ int main(int argc, char** argv) {
     Clock::time_point kb_trail_at{}, kb_drawn_at{};
     bool kb_trail_new = false, kb_drawn_trail = false;
     bool kb_drawn_shift = false, kb_drawn_caps = false, kb_shown = false, kb_warned = false;
-    uint8_t kb_drawn_pad = 0, kb_drawn_bar = 0;
+    uint16_t kb_drawn_pad = 0;
+    uint8_t kb_drawn_state = 0;
     char kb_drawn_words[keyboardview::kSuggestions][keyboardview::kWordBytes] = {};
     CpuTexture kb_texs[5];  // one per size of picture (no touchpad, or where it is), made when first needed
     keyboardview::Extent kb_ext{-1, -1, -1, -1};
+    Vec3 kb_at, kb_at_x, kb_at_y;  // where it's shown
     std::chrono::steady_clock::time_point kb_got{}, kb_lit_until{};
     bool sent_dash = false, sent_game = false;
     Clock::time_point state_sent{};
@@ -1900,11 +1902,11 @@ int main(int argc, char** argv) {
                     continue;
                 if (kp.typed != kb.typed && kp.last_vk && kb_shown) {
                     kb_lit_until = Clock::now() + std::chrono::milliseconds(250);
-                    kb_last = kp.last_vk + small_key(kp);
+                    kb_last = kp.last_vk + (kp.last_vk < keyboardview::kDash ? small_key(kp) : 0);
                     if (!kp.trail_n) kb_fx.press(kb_last, seconds(Clock::now()), kp.touchpad);
                     kb_sound.play(kp.last_vk == 32 || kp.last_vk == 13 || kp.last_vk == 8);
                 }
-                if (kp.hands || (kp.touchpad & 2)) kb_near = Clock::now();
+                if (kp.hands || (kp.touchpad & 2) || (kp.state & 2)) kb_near = Clock::now();
                 if (kp.trail_n && kp.trail_n <= keyboardview::kTrail && kb_look.trail_ms > 0)
                     kb_trail = kp, kb_trail_at = Clock::now(), kb_trail_new = true;
                 moved = moved || std::memcmp(kp.origin, kb.origin, sizeof(float) * 12) != 0 || !kb_shown;
@@ -1924,7 +1926,7 @@ int main(int argc, char** argv) {
                 }
             }
             // Its picture's size follows the touchpad's place.
-            CpuTexture& kb_tex = kb_texs[kb.touchpad & 1 ? 1 + static_cast<int>(keyboardview::place_of(kb.touchpad)) : 0];
+            CpuTexture& kb_tex = kb_texs[kb.touchpad & 1 ? 1 + static_cast<int>(keyboardview::home_of(kb.touchpad)) : 0];
             if (want) {
                 const keyboardview::Extent e = keyboardview::extent_of(kb.touchpad);
                 if (!kb_tex.cmd && !make_cpu_texture(vk, kb_tex, static_cast<uint32_t>(e.w()), static_cast<uint32_t>(e.h()), err)) {
@@ -1941,10 +1943,10 @@ int main(int argc, char** argv) {
                 const int lit = Clock::now() < kb_lit_until ? kb_last : kb.held_vk ? kb.held_vk + small_key(kb) : 0;
                 // Fades in over 0.4 s when it's placed, back a few seconds after the hands leave, and is there again at
                 // once when they return.
+                const float dt = std::min(0.1f, std::chrono::duration<float>(Clock::now() - kb_alpha_at).count());
+                kb_alpha_at = Clock::now();
                 {
-                    const auto t = Clock::now();
-                    const float dt = std::min(0.1f, std::chrono::duration<float>(t - kb_alpha_at).count());
-                    kb_alpha_at = t;
+                    const auto t = kb_alpha_at;
                     const float to = !kb_shown || t - kb_near < std::chrono::seconds(4) ? 1.0f : kb_look.idle_opacity;
                     if (!kb_shown) kb_near = t, kb_alpha = -1, kb_appearing = true;  // set it below
                     const float a = kb_alpha < 0 ? 0.0f
@@ -1992,12 +1994,12 @@ int main(int argc, char** argv) {
                     }
                 };
                 bool redrawn = false;
-                if (trail_due || tints_due || lit != kb_drawn_lit || (kb.shift != 0) != kb_drawn_shift || (kb.caps != 0) != kb_drawn_caps || kb.touchpad != kb_drawn_pad || kb.bar != kb_drawn_bar ||
+                if (trail_due || tints_due || lit != kb_drawn_lit || (kb.shift != 0) != kb_drawn_shift || (kb.caps != 0) != kb_drawn_caps || kb.touchpad != kb_drawn_pad || kb.state != kb_drawn_state ||
                     std::memcmp(kb.words, kb_drawn_words, sizeof(kb.words)) != 0) {
                     std::vector<std::string> words;
                     for (const auto& w : kb.words)
                         if (w[0]) words.emplace_back(w, strnlen(w, sizeof(w)));
-                    const std::vector<uint8_t>& picture = kb_painter.draw(lit, kb.shift != 0, kb.touchpad, kb.caps != 0, trail, kb.bar != 0, words, tints);
+                    const std::vector<uint8_t>& picture = kb_painter.draw(lit, kb.shift != 0, kb.touchpad, kb.caps != 0, trail, words, tints, kb.state);
                     fill_cpu_texture(vk, kb_tex, picture, kb_painter.changed());
                     redrawn = true;
                     kb_drawn_tints = tints;
@@ -2008,7 +2010,7 @@ int main(int argc, char** argv) {
                     kb_drawn_shift = kb.shift != 0;
                     kb_drawn_caps = kb.caps != 0;
                     kb_drawn_pad = kb.touchpad;
-                    kb_drawn_bar = kb.bar;
+                    kb_drawn_state = kb.state;
                     std::memcpy(kb_drawn_words, kb.words, sizeof(kb.words));
                 }
                 // Rings go on a copy of it, on the GPU: the keys aren't drawn again for them.
@@ -2025,10 +2027,14 @@ int main(int argc, char** argv) {
                     show_picture(kb_tex.im);
                     kb_ripple_on = false;
                 }
-                if (moved) {
+                // A corrected height: it glides there. Placed anew or carried by its handle, it's there at once.
+                const Vec3 to{kb.origin[0], kb.origin[1], kb.origin[2]}, X{kb.x[0], kb.x[1], kb.x[2]}, Yk{kb.y[0], kb.y[1], kb.y[2]};
+                if (!kb_shown || (kb.state & 2) || distance(to, kb_at) > 0.05f || distance(X, kb_at_x) + distance(Yk, kb_at_y) > 1e-5f) kb_at = to;
+                kb_at_x = X, kb_at_y = Yk;
+                const bool gliding = distance(to, kb_at) > 1e-4f;
+                if (moved || gliding) {
                     // Lying on the desk: the picture's x along the keyboard's x, its top away from you, facing up.
-                    Vec3 o{kb.origin[0], kb.origin[1], kb.origin[2]}, X{kb.x[0], kb.x[1], kb.x[2]},
-                        Yk{kb.y[0], kb.y[1], kb.y[2]};
+                    const Vec3 o = kb_at = kb_at + (to - kb_at) * (1 - std::exp(-dt / 0.12f));
                     Vec3 Y = Yk * -1.0f, Z = cross(X, Y);
                     Vec3 c = o + X * (kb_ext.cx() * 0.001f) + Yk * (kb_ext.cy() * 0.001f);
                     vr::HmdMatrix34_t m{};

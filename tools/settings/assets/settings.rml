@@ -30,7 +30,7 @@
 		#card { border-radius: 16dp; background-color: #111117; border-width: 1dp; border-color: #1f1f28; padding: 4dp 24dp; }
 		.orow { min-height: 92dp; display: flex; flex-direction: row; align-items: center; border-bottom: 1dp #1b1b23; }
 		.orow.last { border-bottom-width: 0; }
-		.orow .txt { width: 300dp; flex: 0 0 300dp; margin-right: 24dp; }
+		.orow .txt { width: 300dp; flex: 0 0 300dp; margin-right: 24dp; padding: 8dp 0; }
 		.orow .lab { font-size: 18dp; font-weight: 500; }
 		.orow .hint { font-size: 14dp; color: #8c8c9c; margin-top: 4dp; }
 		.orow .note { font-size: 13dp; color: #ff9cc8; margin-top: 4dp; }

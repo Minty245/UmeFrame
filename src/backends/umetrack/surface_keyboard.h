@@ -111,6 +111,14 @@ public:
     const std::vector<std::string>& suggestions() const { return word_len_ > 0 ? others_ : offered_; }
     void offer(const std::vector<std::string>& words) { offered_ = words; }
     int picked() { return std::exchange(picked_, -1); }
+    // The dash's button pressed last (keyboardview::Dash), once; -1: none. Lock and Close are already done here.
+    int button() { return std::exchange(button_, -1); }
+    // Where the hands are, on the touchpad too (nullptr: not seen): pinching the handle carries the keyboard along, turning
+    // with the hand. Near the desk it stays level and at the desk's height; lifted off it, it tilts with the hand too.
+    void watch_handle(int64_t ts, const std::array<const Landmarks*, 2>& hands);
+    int grabbed_by() const { return grab_.hand; }  // the hand that carries it; -1: none
+    bool in_air() const { return in_air_; }        // carried up off the desk it was put on: nothing stops the fingers there
+    bool locked() const { return locked_; }        // nothing moves it
     const KeyboardSettings& settings() const { return s_; }
     bool record_to(const std::string& path);  // append every model run (inputs, outputs, raw hands) for offline tuning
 
@@ -133,7 +141,7 @@ public:
     // then it isn't pointing the laser. was: it was so on the last frame (a little slack before it counts as gone).
     bool hand_at(const Landmarks& lm, bool was) const;
     // Whether this hand is about to press a key though its fingers reach over the touchpad beside it, as on Enter: the index
-    // finger, or the middle one if that's the lower, is over a key.
+    // finger, or the middle one if that's the lower, is over a key or a button.
     bool over_keys(const Landmarks& lm) const;
 
     // The keyboard's frame in room space (meters): origin between G and H, x right, y towards you, z down.
@@ -143,8 +151,10 @@ public:
     };
     const Board& board() const { return board_; }
     // The small keyboard on the touchpad (keyboard_view.h): whether there's one, and whether it's there now.
-    void set_pad(keyboardview::Place p) { pad_place_ = p; }
-    bool has_small() const { return read_word_ && s_.swipe_words && !s_.hold_all; }
+    void set_pad(keyboardview::Place p) { pad_place_ = pad_home_ = p; }
+    keyboardview::Place pad() const { return pad_place_; }  // Full: the dash has turned the keys into a touchpad
+    keyboardview::Place pad_home() const { return pad_home_; }
+    bool has_small() const { return read_word_ && s_.swipe_words && !s_.hold_all && pad_place_ != keyboardview::Place::Full; }
     bool small() const { return small_; }
     Vec3 on_desk(const Vec3& mm) const;  // where a point of swiping() is in the keyboard's frame
     void set_board(const Board& b);
@@ -189,7 +199,7 @@ public:
     std::string rest_check;  // why the hands don't count as resting flat (for the log), empty when they do
     std::string typed;       // the last characters typed (for the log)
     // The key held down last, or being swiped from; 0: none.
-    int held_vk() const { return swipe_.on ? swipe_.vk : held_.empty() ? 0 : held_.back().vk; }
+    int held_vk() const { return swipe_.on || swipe_.waiting ? swipe_.vk : held_.empty() ? 0 : held_.back().vk; }
     // The finger's path while it swipes a word, to draw it; nullptr: none. Fast typing slides up to about 60 mm too.
     const std::vector<Tip>* swiping() const { return swipe_.on && swipe_.word() && swipe_.length >= 60 ? &swipe_.path : nullptr; }
     std::string last_release;  // why a held key was let go, and after how long; cleared by the caller
@@ -225,6 +235,7 @@ private:
         Vec3 at;           // where the fingertip was when it pressed (deepest)
         int64_t since = 0;
         int off = 0;       // frames in a row it has looked lifted or gone elsewhere
+        int64_t next = 0;  // Backspace: repeated by us, the next one then (0: the desktop repeats it)
     };
     void follow_tips(int64_t ts, const Hand hands[2]);         // notes the fingertips; lets go of keys whose finger lifted
     void hold_typed(int64_t ts, size_t first);                 // keys typed since out_[first]: held ones go down instead
@@ -243,6 +254,8 @@ private:
         float x = 0;          // where it was last
         float part = 0;       // of the next letter
         int words = 0;        // highlighted
+        int waiting = 0;      // Backspaces not sent yet: a swipe erases nothing
+        int64_t pressed = 0;
         int far = 0;          // frames in a row it has been far enough to start
         int off = 0;          // ...it has looked lifted
         int64_t last = 0, moved = 0;
@@ -263,6 +276,8 @@ private:
     void swipe_keys(int64_t ts, size_t first);  // keys typed since out_[first] while swiping: the finger's own don't count
     void begin_swipe(int64_t ts, const Key& k);
     void type_word();
+    void press_back();  // the ones that waited
+    void end_swipe() { press_back(), swipe_ = {}; }
     void type_text(const std::string& text);
     void watch_bar(int64_t ts);  // taps on the suggestions
     void pick(size_t i, int64_t ts);
@@ -270,12 +285,17 @@ private:
     Vec3 on_keys(const Vec3& room, bool small) const;  // a point in the keyboard's frame (mm), or on the small keyboard's letters
     bool on_small(int tip) const { return small_hand_ >= 0 && tip / kDigits == small_hand_; }
     int on_bar(int64_t ts) const;  // the fingertip that's down there; -1: none
+    int on_dash(int64_t ts) const;
+    int tip_in(int64_t ts, const keyboardview::Area& first, int n) const;  // ...in a row of n such places
+    bool tapped(int tip, int64_t ts, float from_mm) const;  // it just came down there, from no higher than this
+    bool near_handle(const Landmarks& lm) const;
+    void close();
     void note(const Key& k);
     bool under_finger(const Key& k, int64_t ts) const;  // whether the word being swiped, or just swiped, passed over it
     void highlight(int words);
     // The last few positions, oldest first. Those on the small keyboard are where they'd be on the big one.
     std::array<std::vector<Tip>, kTipsAll> tips_;
-    keyboardview::Place pad_place_ = keyboardview::Place::Right;
+    keyboardview::Place pad_place_ = keyboardview::Place::None, pad_home_ = keyboardview::Place::None;
     bool small_ = false;
     int small_hand_ = -1, touch_ = 0;  // the hand on it, and its finger that touches
     int landed_ = -1;                  // the fingertip that just typed there
@@ -284,8 +304,27 @@ private:
     WordReader read_word_;
     std::string word_;                  // the word just swiped, as typed, without a space before it
     std::vector<std::string> others_, offered_;
-    int picked_ = -1;
-    int64_t bar_at_ = 0;                // when a suggestion was tapped last
+    int picked_ = -1, button_ = -1;
+    int64_t bar_at_ = 0;                // when a suggestion or a button was tapped last
+    bool locked_ = false;
+    bool closed_ = false;               // with its button: only two pats or a long rest bring it back
+    float closed_desk_ = 0;             // the desk's height then (mm)
+    struct Grab {
+        int hand = -1;
+        Board from;                     // the keyboard when it began
+        Vec3 at, by;                    // the pinch then, and how far it has come since
+        float heading = 0, turn = 0;    // the hand's then, and how far it has turned (radians)
+        int64_t seen = 0;
+        int open = 0;                   // frames in a row the fingers have been apart
+        std::array<Vec3, 3> back;       // the back of the hand's axes then
+        bool tilts = false;             // it follows the hand's angle now...
+        float tilt = 0;                 // ...this much of it (0-1, so it doesn't jump)
+        Vec3 x, y;                      // the keyboard's axes if it did
+        bool air = false;               // it was in the air already
+    } grab_;
+    bool in_air_ = false;
+    float ground_ = 0;                  // the keyboard's height where it was put, before it was carried up (m)
+    int64_t apart_[2]{};                // when thumb and index finger were last apart: a pinch has to be made at the handle
     // Before and after the cursor: ' ' a space, 'a' something a new word needs a space after, '-' anything else.
     std::string before_, after_;
     int marked_ = 0;                    // highlighted words
@@ -300,6 +339,7 @@ private:
     // How far below the keys (mm) fingertips pressed lately, on the keys and the touchpad: they show where the desk is, so
     // the keyboard follows their middle, up and down.
     void pressed_at(float down_mm);
+    bool height_fixed() const { return locked_ || in_air_; }
     bool knows_desk() const { return presses_.size() >= 8; }
     std::vector<float> presses_;
     int press_wait_ = 0;

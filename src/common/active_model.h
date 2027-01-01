@@ -38,8 +38,8 @@ inline std::string read_active_model() {
 }
 
 // A PC driver that reads another hand packet version than this tracker sends (a different UmeFrame there, so no
-// hands over Steam Link): /run/user/<uid>/fht-trackerd.pc holds pc_older or pc_newer; absent when they match or no
-// PC is heard from.
+// hands over Steam Link), or a stream from a PC without UmeFrame: /run/user/<uid>/fht-trackerd.pc holds pc_older,
+// pc_newer or pc_missing; absent when they match or no PC is streaming.
 inline std::string pc_mismatch_path() {
     char p[96];
     std::snprintf(p, sizeof(p), "/run/user/%u/fht-trackerd.pc", (unsigned)getuid());
@@ -72,10 +72,17 @@ inline std::string read_pc_mismatch() {
     return w;
 }
 
+// Streaming this long with nothing heard from UmeFrame on the PC: it isn't there. Its SteamVR may only start with the
+// stream, and Steam Link here once got its answer 16 s after starting (2026-12-02).
+constexpr int kPcMissingMs = 30000;
+
 // The settings page's note for it ("" for none).
 inline std::string pc_mismatch_note(const std::string& word) {
     return word == "pc_older"   ? "The PC has an older UmeFrame: update it there to use your hands over Steam Link."
            : word == "pc_newer" ? "The PC has a newer UmeFrame: update this Frame to use your hands over Steam Link."
+           : word == "pc_missing"
+               ? "Your PC doesn’t have UmeFrame. While streaming, only controllers work, even in the Frame’s menus. "
+                 "Install it on the PC to use your hands."
                                 : "";
 }
 

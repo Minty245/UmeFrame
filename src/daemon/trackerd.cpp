@@ -37,6 +37,7 @@
 #include "common/config.h"
 #include "common/frame_calibration.h"
 #include "common/pacing.h"
+#include "common/steam_link_watch.h"
 #include "common/cpu_place.h"
 #include "common/cpu_watch.h"
 #include "common/udp.h"
@@ -49,6 +50,7 @@
 #include "daemon/det_recorder.h"
 #include "daemon/head_feed.h"
 #include "daemon/media_topology.h"
+#include "output/controller_handover.h"
 #include "output/hand_processor.h"
 #include "output/packet.h"
 #include "output/room_view_gate.h"
@@ -929,7 +931,9 @@ int main(int argc, char** argv) {
     int timing_bad = 0, head_resumes_seen = 0;  // rig index -> last frame
     uint64_t token = 0, frames = 0, scene = 0, dark = 0;
     auto start = Clock::now(), last_stats = start, last_reload = start;
-    std::string pc_note;  // the PC's UmeFrame doesn't match (fht-trackerd.pc, for the settings page)
+    std::string pc_note;  // the PC's UmeFrame doesn't match or isn't there (fht-trackerd.pc, for the settings page)
+    SteamLinkWatch link_watch;
+    SteamLinkStream link_stream;
     Clock::time_point ready_at{};  // when the backend started (the settings check waits for it to read its own)
     // Settings read only when the backend starts: changing them live does nothing until the tracker restarts.
     const char* restart_keys[] = {"backend", "umetrack_model", "umetrack_threads", "umetrack_hand_scale",
@@ -1196,10 +1200,16 @@ int main(int argc, char** argv) {
         if (now - last_reload > std::chrono::seconds(1)) {
             last_reload = now;
             if (uint32_t pc = head_feed.pc_address(); pc && pc != out.last_found) out.configure(cfg, pc);
-            if (std::string n = pc_mismatch(head_feed.pc_version(), wire::kCompactVersion); n != pc_note) {
+            link_stream.update(now, link_watch.poll(now), head_feed.pc_address() != 0);
+            std::string n = pc_mismatch(head_feed.pc_version(), wire::kCompactVersion);
+            if (n.empty() && link_stream.pc_missing_for(now, kPcMissingMs)) n = "pc_missing";
+            if (n != pc_note) {
                 pc_note = n;
                 write_pc_mismatch(n);
-                if (!n.empty())
+                if (n == "pc_missing")
+                    log("streaming from a PC with nothing heard from UmeFrame there: install it on the PC to use hands "
+                        "while streaming (until then only controllers work, in the Frame's menus too)");
+                else if (!n.empty())
                     log("the PC's UmeFrame driver reads version %u hand packets and this Frame sends %u: install the same "
                         "UmeFrame version on both (no hands over Steam Link until then)",
                         (unsigned)head_feed.pc_version(), (unsigned)wire::kCompactVersion);

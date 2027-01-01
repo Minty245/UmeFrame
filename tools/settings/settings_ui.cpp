@@ -128,7 +128,7 @@ struct Page::Impl {
     double next_poll = 0, next_status = 0;
     int running = -1;
     std::string active;  // the models the tracker really started (fht-trackerd.model), "" = not yet / not running
-    std::string pc;      // the PC's UmeFrame doesn't match (fht-trackerd.pc): pc_older, pc_newer or ""
+    std::string pc;      // the PC's UmeFrame doesn't match (fht-trackerd.pc): pc_older, pc_newer, pc_missing or ""
     int prediction = 50;
     int hand_area = 20;            // the slider's place, 0-100: finer at the small end
     Rml::String hand_area_text;    // what it stands for
@@ -262,7 +262,9 @@ struct Page::Impl {
         auto& k = keys.tips;
         k.push_back({pic("place"), "Place it", alone ? "Rest both hands flat on your desk for a moment. The touchpad appears between them."
                                                      : "Rest both hands flat on your desk for a moment. The keys appear under them."});
-        k.push_back({pic("pats"), "Move it", "Pat the desk twice with both hands, then leave them where you want it."});
+        k.push_back({pic("carry"), "Move it", std::string("Pinch the bar below the ") + (alone ? "touchpad" : "keys") + " and take it where you want it. Off the desk it tilts with your hand too."});
+        k.push_back({pic("pats"), "Bring it to your hands", "Pat the desk twice with both hands, then leave them where you want it."});
+        k.push_back({pic("lock"), "Lock and Close", "The lock keeps it where it is. The X puts it away: pat the desk twice to bring it back."});
         if (!alone) k.push_back({pic("caps"), "Caps Lock", "Tap Shift twice, quickly. A light on Shift shows it's on."});
         const std::string hold = word(File::Tracker, "surface_keyboard_hold", "backspace");
         if (hold.find("backspace") != std::string::npos || hold == "all")
@@ -292,6 +294,7 @@ struct Page::Impl {
         p.push_back({pic("scroll2"), "Scroll", "Slide two fingers. The faster you go, the further it scrolls."});
         if (hold != "all" && on("surface_keyboard_swipe_typing", true))
             p.push_back({pic("small"), "Small keyboard", "Tap \"abc\" in the corner to swipe words there with one hand. Tap the corner again for the touchpad."});
+        if (!alone) p.push_back({pic("full_pad"), "Big touchpad", "Tap the touchpad button above the keys to use the whole keyboard as one. Tap it again for the keys."});
         guide.push_back(pad);
     }
 
@@ -338,7 +341,8 @@ struct Page::Impl {
                                 enabled ? "On. Turning it off asks first: your hands stop working"
                                         : "Off: no hands until it's back on",
                                 enabled);
-                // Steam Link needs the same UmeFrame on both sides (the PC's driver says which version it reads).
+                // Steam Link needs the same UmeFrame on both sides (the PC's driver says which version it reads), or
+                // the hands do nothing while streaming.
                 if (std::string n = fht::pc_mismatch_note(pc); !n.empty()) on.note = n;
                 rows.push_back(on);
                 std::string b = backend_choice();

@@ -15,6 +15,7 @@
 #include "common/active_model.h"
 #include "common/config.h"
 #include "common/cpu_place.h"
+#include "common/steam_link_watch.h"
 #include "common/synthetic_hand.h"
 #include "gestures/gestures.h"
 #include "gestures/velocity_one_euro.h"
@@ -2531,7 +2532,8 @@ static void test_touchpad_place() {
         for (const Key& k : kKeys)
             if (p != Place::Alone)
                 CHECK(std::fabs(k.x - a.x) >= (k.w + a.w) / 2 || std::fabs(k.y - a.y) >= (k.h + a.h) / 2);
-        for (int bits = 0; bits < 16; ++bits) CHECK(place_of(static_cast<uint8_t>(bits | place_bits(p))) == p);
+        for (int bits = 1; bits < 16; bits += 2) CHECK(place_of(static_cast<uint16_t>(bits | place_bits(p))) == p && place_of(static_cast<uint16_t>(bits | 256 | place_bits(p))) == Place::Full &&
+                                                  home_of(static_cast<uint16_t>(bits | 256 | place_bits(p))) == p);
     }
     CHECK(touchpad_area(Place::Right).x > 0 && touchpad_area(Place::Left).x < 0 && touchpad_area(Place::Below).y > 0);
 }
@@ -2686,7 +2688,7 @@ static void test_keyboard_look() {
     const std::vector<uint8_t> font{std::istreambuf_iterator<char>(ttf), std::istreambuf_iterator<char>()};
     // Drawn on what was there or from nothing: the same, and nothing changed outside changed().
     // With the touchpad (and its button), the small keyboard on it, and that without the big one.
-    const uint8_t pads[] = {1 | 64 | place_bits(Place::Right), 1 | 64 | 128 | place_bits(Place::Right), 1 | 64 | 128 | place_bits(Place::Alone)};
+    const uint16_t pads[] = {1 | 64 | place_bits(Place::Right), 1 | 64 | 128 | place_bits(Place::Right), 1 | 64 | 128 | place_bits(Place::Alone)};
     for (int i = 0; i < 12; ++i) {
         const char* id = std::array{"steam", "glass", "volcano", "gingerbread"}[i % 4];
         const uint8_t there = pads[i / 4];
@@ -2700,7 +2702,7 @@ static void test_keyboard_look() {
         struct Step {
             int lit;
             bool shift;
-            uint8_t pad;
+            uint16_t pad;
             std::vector<KeyboardPainter::TrailPoint> trail;
             std::vector<Tint> tints;
         };
@@ -2711,12 +2713,12 @@ static void test_keyboard_look() {
                               {0, true, 0, {{-40, 10, 1}, {0, -20, 0.8f}, {30, 5, 0.5f}}, {}},
                               {0, false, 0, {}, {}}};
         for (const Step& s : steps) {
-            const uint8_t pad = static_cast<uint8_t>(there | s.pad);
-            const std::vector<uint8_t> now = kept.draw(s.lit, s.shift, pad, false, s.trail, false, {}, s.tints);
+            const uint16_t pad = static_cast<uint16_t>(there | s.pad);
+            const std::vector<uint8_t> now = kept.draw(s.lit, s.shift, pad, false, s.trail, {}, s.tints);
             KeyboardPainter fresh;
             fresh.load_font(font);
             fresh.set_look(look);
-            CHECK(now == fresh.draw(s.lit, s.shift, pad, false, s.trail, false, {}, s.tints));
+            CHECK(now == fresh.draw(s.lit, s.shift, pad, false, s.trail, {}, s.tints));
             const auto c = kept.changed();
             const int w = kept.extent().w(), h = kept.extent().h();
             bool outside = false;
@@ -2766,7 +2768,7 @@ static void test_keyboard_look() {
     // On the small keyboard it's that one's key, and none of the big one's are there when it's on its own.
     fx.set(Effect::Off);
     fx.set(Effect::Ripple);
-    const uint8_t alone = 1 | 64 | 128 | place_bits(Place::Alone);
+    const uint16_t alone = 1 | 64 | 128 | place_bits(Place::Alone);
     fx.press('A', 35, alone);
     CHECK(fx.rings(35.3).empty());
     fx.press('A' + kOnSmall, 35, alone);
@@ -3044,8 +3046,9 @@ static void test_small_keyboard() {
         };
         const float px = 80.75f, ax = -85.5f, tx = -14.25f;  // P, A, T
         CHECK(k.has_small() && !k.small() && tap(ax, 0).empty() && !k.small());  // still the touchpad
-        CHECK(tap(-85, -38).empty() && k.small());
-        CHECK(tap(ax, 0) == "A" && tap(0, 38) == "_" && tap(65, 19) == "<");
+        CHECK(tap(-85, -49).empty() && k.small());
+        CHECK(tap(-90, -36) == "1" && tap(-71, -36) == "2" && tap(81, -36) == "0" && tap(tx, -20) == "T");
+        CHECK(tap(ax, 0) == "A" && tap(0, 35) == "_" && tap(65, 19) == "<");
         auto swipe = [&](bool breaks) {
             for (int i = 0; i < 4; ++i) frame(px, -19, 0, 1);
             for (int i = 0; i <= 20; ++i) frame(px + (ax - px) * i / 20, -19 + 19 * i / 20.0f, 0, breaks && (i == 9 || i == 10) ? 0 : 1);
@@ -3059,9 +3062,160 @@ static void test_small_keyboard() {
         const Area word = small_suggestion_area(0);
         CHECK(tap(word.x, word.y) == "<<<PUT" && tap(word.x + word.w, word.y).empty());
         CHECK(tap(65, 19) == "<<<<");  // the word and its space
-        CHECK(tap(-85, -38).empty() && !k.small() && tap(ax, 0).empty());
+        CHECK(tap(-85, -49).empty() && !k.small() && tap(ax, 0).empty());
     }
     CHECK(runs == 0);  // Meta's keyboard model isn't needed for it
+}
+
+// The dash's buttons, and the handle that carries the keyboard.
+static void test_keyboard_dash() {
+    using SK = SurfaceKeyboard;
+    using namespace keyboardview;
+    for (const Place place : {Place::None, Place::Right, Place::Alone}) {
+        SK k;
+        int64_t t = 1'000'000'000;
+        SK::Board b;
+        b.valid = true;
+        b.origin = {0, 0.75f, -0.4f};
+        b.x = {1, 0, 0}; b.y = {0, 0, 1}; b.z = {0, -1, 0};
+        int sym = 0;
+        k.set_runner([&](const float*, const float*, float* out, SK::State&) {
+            std::fill_n(out, SK::kKeys + 4, 0.0f);
+            out[sym] = 10;
+            out[SK::kKeys] = out[SK::kKeys + 2] = 10;
+            return true;
+        });
+        k.set_pad(place);
+        k.set_board(b);
+        SK::Hand h[2];
+        auto frame = [&](float x, float y, float up) {  // the right hand's index fingertip, the others higher
+            h[1].present = true;
+            h[1].confidence = 0.9f;
+            for (int d = 0; d < 5; ++d)
+                for (int j = 0; j < 3; ++j)
+                    h[1].pts[3 * d + j] = h[1].lm[d] = b.origin + Vec3{x + 19.0f * (d - 1), up + (d == 1 ? 0 : 20), y} * 0.001f;
+            k.push(t, h, Pose{});
+            t += 30'000'000;
+        };
+        std::string typed;
+        auto press = [&](int i, float from) {
+            const Area a = dash_area(place, i);
+            for (int n = 0; n < 12; ++n) frame(a.x, a.y, from);
+            sym = 20;  // what Meta's model makes of it
+            for (int n = 0; n < 6; ++n) frame(a.x, a.y, 0);
+            sym = 0;
+            for (int n = 0; n < 12; ++n) frame(a.x, a.y, from);
+            for (const SK::Key& key : k.take()) typed += std::to_string(key.vk);
+            return k.button();
+        };
+        for (int i = 0; i < dash_count(place); ++i)
+            if (dash_button(place, i) < kFullPad) CHECK(press(i, 25) == dash_button(place, i) && k.button() == -1);
+        CHECK(press(1, 120) == -1);  // a hand landing there from above
+        CHECK(typed.empty());
+
+        // Pinched at the handle: it follows, level, and stays at the desk's height.
+        float tip = 0;
+        auto pinch = [&](Vec3 at, float gap_mm, float turn) {  // in the keyboard's first frame, mm, y up
+            SK::Landmarks lm{};
+            const Vec3 p = b.origin + at * 0.001f, along = Vec3{std::sin(turn), 0, std::cos(turn)}, side = Vec3{along.z, 0, -along.x};
+            lm.fill(p);
+            lm[0] = p + side * (gap_mm * 0.0005f);
+            lm[1] = p - side * (gap_mm * 0.0005f);
+            // The hand behind it, tipped back by `tip` about the pinch.
+            const Vec3 up{0, 1, 0}, back = along * std::cos(tip) + up * std::sin(tip);
+            lm[5] = p - back * 0.12f;
+            lm[8] = p - back * 0.04f - side * 0.03f;
+            lm[17] = p - back * 0.04f + side * 0.03f;
+            k.watch_handle(t, {nullptr, &lm});
+            const bool there = k.hand_at(lm, false);
+            t += 30'000'000;
+            return there;
+        };
+        const Area a = handle_area(place);
+        const float pi = 3.14159265f;  // away from you
+        auto drag = [&](Vec3 by, float turn) {
+            for (int i = 0; i < 5; ++i) CHECK(pinch({a.x, 10, a.y}, 60, pi));
+            for (int i = 0; i <= 20; ++i) pinch(Vec3{a.x, 10, a.y} + by * (i / 20.0f), 8, pi + turn * i / 20.0f);
+            for (int i = 0; i < 20; ++i) pinch(Vec3{a.x, 10, a.y} + by, 8, pi + turn);
+        };
+        for (int i = 0; i < 5; ++i) pinch({a.x, 10, a.y}, 8, pi);  // already pinching when it got there
+        CHECK(k.grabbed_by() == -1);
+        drag({200, 12, -100}, 0);
+        CHECK(k.grabbed_by() == 1 && distance(k.board().origin, b.origin + Vec3{0.2f, 0, -0.1f}) < 0.002f && k.board().x.x > 0.9999f);
+        for (int i = 0; i < 3; ++i) pinch({a.x + 200, 10, a.y - 100}, 60, pi);
+        CHECK(k.grabbed_by() == -1 && k.board().valid);
+        b = k.board();
+        drag({0, 100, 0}, 0.5f);  // lifted, and turned: the pinched point stays in the fingers
+        const SK::Board& now = k.board();
+        const Vec3 held = now.origin + (now.x * a.x + now.y * a.y) * 0.001f, was = b.origin + (b.x * a.x + b.y * a.y) * 0.001f;
+        CHECK(std::fabs(now.origin.y - b.origin.y - 0.085f) < 0.002f && std::hypot(held.x - was.x, held.z - was.z) < 0.002f);
+        CHECK(std::fabs(std::acos(now.x.x) - (0.5f - 0.0873f)) < 0.01f && std::fabs(dot(now.x, now.y)) < 1e-4f && now.x.y == 0);
+        auto lose = [&] { for (int i = 0; i < 20; ++i, t += 30'000'000) k.watch_handle(t, {nullptr, nullptr}); };
+        lose();  // the hand is lost: let go
+        CHECK(k.grabbed_by() == -1);
+
+        // Tipped with the hand: near the desk it stays level, up in the air it takes the hand's angle, and it's level again
+        // once it's nearly so.
+        const auto tilt = [&] { return std::acos(-k.board().z.y); };
+        const SK::Board level = b;
+        for (const float up : {0.0f, 100.0f}) {
+            k.set_board(b = level);
+            for (int i = 0; i < 5; ++i) pinch({a.x, 10, a.y}, 60, pi);
+            for (int i = 0; i <= 60; ++i) tip = 0.6f * std::min(1.0f, i / 40.0f), pinch({a.x, 10 + up * std::min(1.0f, i / 20.0f), a.y}, 8, pi);
+            CHECK(std::fabs(tilt() - (up ? 0.6f : 0)) < 0.01f);
+            const SK::Board& c = k.board();
+            CHECK(std::fabs(dot(c.x, c.y)) < 1e-4f && distance(cross(c.x, c.y), c.z) < 1e-4f && std::fabs(length(c.y) - 1) < 1e-4f);
+            if (up) CHECK(c.y.y > 0.5f || c.y.y < -0.5f);
+            const Vec3 pinched = c.origin + (c.x * a.x + c.y * a.y) * 0.001f;
+            CHECK(std::hypot(pinched.x - level.origin.x - a.x * 0.001f, pinched.z - level.origin.z - a.y * 0.001f) < 0.012f);
+            if (up)
+                for (int i = 0; i <= 80; ++i) tip = 0.6f - 0.5f * std::min(1.0f, i / 40.0f), pinch({a.x, 10 + up, a.y}, 8, pi);
+            CHECK(tilt() < 0.001f);
+            tip = 0;
+            lose();
+        }
+
+        // Up in the air it stays there, level, and knows it; tilted there without lifting it again; and back on the desk.
+        k.set_board(b = level);
+        auto carry = [&](Vec3 from, float up, float tipped) {
+            for (int i = 0; i < 5; ++i) pinch(from, 60, pi);
+            for (int i = 0; i <= 60; ++i) tip = tipped * std::min(1.0f, i / 40.0f), pinch(from + Vec3{0, up * std::min(1.0f, i / 20.0f), 0}, 8, pi);
+            tip = 0;
+            lose();
+        };
+        carry({a.x, 10, a.y}, 30, 0);
+        CHECK(!k.in_air());
+        k.set_board(level);
+        carry({a.x, 10, a.y}, 100, 0);
+        CHECK(k.in_air() && tilt() < 0.001f && std::fabs(k.board().origin.y - level.origin.y - 0.085f) < 0.001f);
+        carry({a.x, 95, a.y}, 5, 0.6f);
+        CHECK(k.in_air() && std::fabs(tilt() - 0.6f) < 0.01f);
+        k.set_board(level);
+        carry({a.x, 10, a.y}, 100, 0);
+        carry({a.x, 95, a.y}, -90, 0.6f);
+        CHECK(!k.in_air() && tilt() < 0.001f && std::fabs(k.board().origin.y - level.origin.y) < 0.001f);
+
+        // Locked, the handle and pats do nothing; Close takes the lock off too.
+        b = k.board();
+        int lock = 0, close = 0;
+        for (int i = 0; i < dash_count(place); ++i) (dash_button(place, i) == kLock ? lock : dash_button(place, i) == kClose ? close : sym) = i;
+        sym = 0;
+        k.set_board(b = [&] { SK::Board l = b; l.x = {1, 0, 0}; l.y = {0, 0, 1}; return l; }());
+        CHECK(press(lock, 25) == kLock && k.locked());
+        drag({200, 0, 0}, 0);
+        CHECK(k.grabbed_by() == -1 && distance(k.board().origin, b.origin) < 1e-6f);
+        CHECK(press(lock, 25) == kLock && !k.locked());
+        if (place == Place::Right) {  // the keys turn into a touchpad and back; typing there does nothing
+            CHECK(press(kFullPad, 25) == kFullPad && k.pad() == Place::Full && k.board().valid && !k.has_small());
+            const int runs = k.runs;
+            sym = 20;
+            for (float up : {25.0f, 0.0f}) for (int n = 0; n < 12; ++n) frame(0, 0, up);
+            sym = 0;
+            CHECK(k.take().empty() && k.runs == runs);
+            CHECK(press(kFullPad, 25) == kFullPad && k.pad() == Place::Right && k.runs > runs);
+        }
+        CHECK(press(lock, 25) == kLock && press(close, 25) == kClose && !k.board().valid && !k.locked());
+    }
 }
 
 // Held keys: down while the fingertip that typed them stays on the desk, and always let go in the end.
@@ -3083,6 +3237,7 @@ static void test_keyboard_hold() {
         explicit Rig(const char* hold) {
             KeyboardSettings s;
             fht::parse_hold(hold, s);
+            s.swipe_backspace = false;  // with it Backspace waits (test_keyboard_swipes)
             k.configure(s);
             k.set_runner([this](const float*, const float*, float* out, SK::State&) {
                 std::fill_n(out, SK::kKeys + 4, 0.0f);
@@ -3301,6 +3456,69 @@ static void test_keyboard_desk() {
         type(20, desk + 0.007f);
         CHECK(r.y() == settled);
     }
+    // Locked, or at an angle (in the air), its height is what it is: not from presses, hands below it or flat ones on it.
+    for (const bool angle : {false, true}) {
+        Rig r;
+        for (int i = 0; i < 45; ++i) { two(desk + 0.007f, false, r.h); r.frame(); }
+        if (angle) {
+            SK::Board b = r.k.board();
+            b.y = {b.y.x * std::cos(0.3f), std::sin(-0.3f), b.y.z * std::cos(0.3f)};
+            b.z = cross(b.x, b.y);
+            r.k.set_board(b);
+        } else {
+            const keyboardview::Area a = keyboardview::dash_area(keyboardview::Place::None, keyboardview::kDashButtons - 3);
+            const SK::Board b = r.k.board();
+            for (float up : {25.0f, 0.0f, 25.0f})
+                for (int i = 0; i < 8; ++i) {
+                    r.h[0].present = false;
+                    for (int p = 0; p < 15; ++p) r.h[1].pts[p] = b.origin + (b.x * (a.x + p / 3 * 19.0f - 19) + b.y * a.y - b.z * (up + (p / 3 == 1 ? 0 : 20))) * 0.001f;
+                    for (Vec3& p : r.h[1].lm) p = r.h[1].pts[3];
+                    r.frame();
+                }
+            CHECK(r.k.locked());
+        }
+        r.k.shift_height(10);
+        const float y = r.y();
+        bool press = false;
+        r.k.set_runner([&](const float*, const float*, float* out, SK::State&) {
+            std::fill_n(out, SK::kKeys + 4, 0.0f);
+            out[press ? 1 : 0] = 10;
+            return true;
+        });
+        for (int i = 0; i < 400; ++i) {
+            two(desk + (i < 200 ? 0.007f : -0.025f) + (i % 14 < 5 ? 0.0f : 0.012f), true, r.h, i / 14 % 2 * 0.02f);
+            press = i % 14 == 3;
+            r.frame();
+        }
+        for (int i = 0; i < 45; ++i) { two(desk + 0.007f, false, r.h); r.frame(); }
+        CHECK(r.y() == y);
+    }
+    for (const bool pats : {false, true}) {  // closed: a short rest doesn't bring it back, a long one or two pats do
+        Rig r;
+        auto rest = [&](int frames) { for (int i = 0; i < frames; ++i) { two(desk + 0.007f, false, r.h); r.frame(); } };
+        rest(45);
+        CHECK(r.k.board().valid);
+        const keyboardview::Area a = keyboardview::dash_area(keyboardview::Place::None, keyboardview::kDashButtons - 2);
+        const SK::Board b = r.k.board();
+        for (float up : {25.0f, 0.0f})  // one finger on Close
+            for (int i = 0; i < 8; ++i) {
+                r.h[0].present = false;
+                for (int p = 0; p < 15; ++p) r.h[1].pts[p] = b.origin + (b.x * (a.x + p / 3 * 19.0f - 19) + b.y * a.y - b.z * (up + (p / 3 == 1 ? 0 : 20))) * 0.001f;
+                for (Vec3& p : r.h[1].lm) p = r.h[1].pts[3];
+                r.frame();
+            }
+        CHECK(!r.k.board().valid);
+        rest(60);
+        CHECK(!r.k.board().valid);
+        if (pats) {
+            for (int n = 0; n < 2; ++n)
+                for (float up : {0.05f, 0.05f, 0.05f, 0.05f, 0.05f, 0.0f, 0.0f, 0.0f}) { two(desk + 0.007f + up, false, r.h); r.frame(); }
+            rest(30);
+        } else {
+            rest(60);
+        }
+        CHECK(r.k.board().valid);
+    }
     {  // a hand on each thigh, level and flat: too far apart for a keyboard
         Rig r;
         for (int i = 0; i < 90; ++i) {
@@ -3456,7 +3674,27 @@ static void test_keyboard_swipes() {
         r.press(8, 137, -38);
         r.frame(137, -38, 7);
         for (float x : {131.0f, 122.0f, 115.0f, 107.0f, 98.0f}) r.frame(x, -36, -2);
-        CHECK(r.take() == "+B-B");
+        CHECK(r.take() == "B");
+    }
+    {  // it erases on lifting; kept down, after half a second and then on and on; typing on, at once
+        Rig r;
+        r.press(8, 137, -38);
+        CHECK(r.take().empty() && r.k.held_vk() == 8);
+        r.lift(137, -38);
+        CHECK(r.take() == "B" && r.k.held_vk() == 0);
+        r.press(8, 137, -38);
+        for (int i = 0; i < 9; ++i) r.frame(137, -38, 0);
+        CHECK(r.take().empty());
+        for (int i = 0; i < 40; ++i) r.frame(137, -38, 0);
+        const auto n = r.take();
+        CHECK(n == std::string(n.size(), 'B') && n.size() >= 27 && n.size() <= 31);
+        r.lift(137, -38);
+        CHECK(r.take().size() <= 3 && r.k.held_vk() == 0);
+        Rig q;
+        q.press(8, 137, -38);
+        q.types = 'A';
+        q.frame(137, -38, 0);
+        CHECK(q.take() == "Ba");
     }
     {  // one frame far off is a glitch
         Rig r;
@@ -3486,10 +3724,10 @@ static void test_keyboard_swipes() {
     {  // Backspace: goes up, then a word per 12 mm; back again, fewer; back at the start, none
         Rig r;
         r.press(8, 137, -38);
-        CHECK(r.take() == "+B");
+        CHECK(r.take().empty());
         r.slide(137, 95, -38, 100);
         std::string s = r.take();
-        CHECK(s == "-B+C+S<-S-C+C+S<-S-C+C+S<-S-C");
+        CHECK(s == "+C+S<-S-C+C+S<-S-C+C+S<-S-C");
         r.types = 187;  // passing over the number row types nothing
         r.frame(97, -38, 0);
         r.types = 0;
@@ -3529,6 +3767,8 @@ static void test_keyboard_swipes() {
         CHECK(swipe(0) == "a");
         CHECK(r.take() == "B_+Sa-Saa");
         r.press(8, 137, -38);
+        CHECK(r.take().empty());
+        r.lift(137, -38);
         CHECK(r.take() == "BBBB");
         r.press('A', -80, 0);  // typed after a swiped word: no space, so an s can be added
         r.lift(-80, 0);
@@ -3587,7 +3827,14 @@ static void test_keyboard_swipes() {
         CHECK(tap(cell.x + cell.w) == "");  // nothing there
         CHECK(tap(cell.x) == "BBBaa");
         r.press(8, 137, -38);
+        r.lift(137, -38);
         CHECK(r.take() == "BBB" && r.k.suggestions().empty());  // the word and its space
+        CHECK(swipe(0) == "a" && !r.take().empty());
+        r.press(8, 137, -38);
+        r.slide(137, 124, -38, 100);  // highlighting it instead erases nothing
+        CHECK(r.take() == "+C+S<-S-C");
+        r.lift(124, -38);
+        CHECK(r.take().empty());
         r.k.offer({"teh", "ten"});  // autocorrect's: only says which
         CHECK(tap(cell.x + cell.w) == "" && r.k.picked() == 1 && r.k.picked() == -1);
     }
@@ -3745,6 +3992,63 @@ static void test_surface_touchpad() {
         contact = 0.02f;
         for (int i = 21; i <= 30; ++i) g.push(1'000'000'000 + i * 30'000'000LL, flat_hand_room(0.75f, 2), 0.8f, f128);
         CHECK(!g.touching[1] && !g.take().any());
+    }
+
+    // In the air: past the surface is a touch, whatever Meta's model would say, until the finger starts to rise.
+    {
+        SurfaceTouchpad g;
+        g.configure(TouchpadSettings{});
+        g.set_runner([](const float*, float*, SurfaceTouchpad::State&) { CHECK(false); return false; });
+        g.set_surface(surf);
+        g.in_air = true;
+        int64_t u = 1'000'000'000;
+        int x = 0, wheel = 0, right = 0;
+        std::string left;
+        auto frame = [&](float deep, float across, float middle_up) {  // mm past where fingertips touch
+            SurfaceTouchpad::Landmarks l;
+            const Vec3 at = surf.origin + (surf.z * (ts.surface_offset_mm - deep) + surf.x * across) * 0.001f;
+            l.fill(at + surf.z * 0.03f);
+            l[1] = at;
+            l[2] = at + surf.z * (middle_up * 0.001f) - surf.x * 0.02f;
+            g.push(u, l, 0.8f, nullptr);
+            const SurfaceTouchpad::Mouse m = g.take(u);
+            x += m.dx, wheel += m.wheel, right += m.right_clicks, left += m.left;
+            u += 30'000'000;
+        };
+        auto tap = [&](float from, float to, float seconds, float middle_up) {  // down and up again, swinging 4 mm
+            const int n = static_cast<int>(seconds / 0.03f);
+            for (int i = 0; i <= n; ++i) {
+                const float k = 0.5f - 0.5f * std::cos(6.2831853f * static_cast<float>(i) / static_cast<float>(n));
+                frame(from + (to - from) * k, 4 * k, middle_up);
+            }
+            for (int i = 0; i < 12; ++i) frame(from, 0, middle_up);
+        };
+        for (int i = 0; i < 20; ++i) frame(-25, 0, 13);
+        for (const float deep : {3.0f, 10.0f, 20.0f, 30.0f})
+            for (const float seconds : {0.3f, 0.5f, 0.7f}) {
+                left.clear(), x = 0;
+                tap(-25, deep, seconds, 13);
+                CHECK(left == "du" && std::abs(x) <= 2);  // and the pointer is where it was
+            }
+        left.clear();
+        tap(-25, -3, 0.4f, 13);  // it stopped short of it
+        CHECK(left.empty() && right == 0);
+        tap(-25, 10, 0.4f, 2);  // both fingers
+        CHECK(left.empty() && right == 1 && wheel == 0);
+        // Sliding, the hand sinking 20 mm meanwhile and rising again: one touch.
+        x = 0;
+        for (int i = 0; i <= 10; ++i) frame(-25 + 3 * i, 0, 13);
+        for (int i = 0; i <= 60; ++i) frame(5 + 20 * std::sin(3.14159f * i / 60), i, 13);
+        for (int i = 0; i <= 12; ++i) frame(5 - 4 * i, 60, 13);
+        CHECK(left.empty() && x > 0.6f * 60 * ts.gain && x < 0.85f * 60 * ts.gain);
+        // Not up through the surface: rising 10 mm lets go, going down as much touches again.
+        for (int i = 0; i <= 10; ++i) frame(-25 + 5 * i, 0, 13);
+        for (int i = 0; i < 15; ++i) frame(25, 0, 13);
+        CHECK(g.touching[1]);
+        for (int i = 0; i < 4; ++i) frame(25 - 4 * i, 0, 13);
+        CHECK(!g.touching[1]);
+        for (int i = 0; i < 4; ++i) frame(13 + 4 * i, 0, 13);
+        CHECK(g.touching[1]);
     }
 
     // Steadying and gliding, at the default settings: the model's speeds in, pointer pixels and 120ths of wheel steps out.
@@ -4404,6 +4708,71 @@ static void test_pc_mismatch() {
     CHECK(pc_mismatch_note("pc_older").find("older") != std::string::npos);
     CHECK(pc_mismatch_note("pc_newer").find("newer") != std::string::npos);
     CHECK(pc_mismatch_note("").empty());
+    CHECK(pc_mismatch_note("pc_missing").find("menus") != std::string::npos);
+}
+
+// Finding Steam Link's client among the Frame's processes, from a made-up /proc.
+static void test_steam_link_watch() {
+    namespace fs = std::filesystem;
+    const fs::path proc = fs::temp_directory_path() / ("fht_proc_" + std::to_string(getpid()));
+    fs::remove_all(proc);
+    auto process = [&](int pid, const std::string& args) {
+        fs::create_directories(proc / std::to_string(pid));
+        std::ofstream(proc / std::to_string(pid) / "cmdline", std::ios::trunc | std::ios::binary) << args;
+    };
+    const std::string client = std::string("/opt/steamvr/tools/vrlink/bin/linuxarm64/vrlink") + '\0' + "-I" + '\0' + "1";
+    const auto t0 = SteamLinkWatch::Clock::now();
+    auto at = [&](int ms) { return t0 + std::chrono::milliseconds(ms); };
+    process(1, "/sbin/init");
+    process(40, "");  // a kernel thread
+    process(700, std::string("/usr/bin/tail") + '\0' + "/home/steamos/vrlink");  // only the program's own name counts
+    SteamLinkWatch w(proc.string());
+    CHECK(w.poll(at(0)) == 0);
+    process(800, "/opt/steamvr/bin/vrserver");  // forked, still its parent's name
+    CHECK(w.poll(at(100)) == 0);
+    process(800, client);
+    CHECK(w.poll(at(200)) == 800);
+    CHECK(w.poll(at(300)) == 800);
+    process(800, "");  // ended, not yet collected by its parent
+    CHECK(w.poll(at(400)) == 0);
+    fs::remove_all(proc / "800");
+    CHECK(w.poll(at(60'000)) == 0);
+    process(801, client);  // the next stream, long after
+    CHECK(w.poll(at(60'100)) == 801);
+    fs::remove_all(proc / "801");
+    process(802, client);  // restarted between two looks
+    CHECK(w.poll(at(60'200)) == 802);
+    SteamLinkWatch late(proc.string());  // started in the middle of a stream
+    CHECK(late.poll(at(0)) == 802);
+    fs::remove_all(proc);
+    CHECK(w.poll(at(60'300)) == 0);
+}
+
+// When the Frame's hands stay out because the PC streaming to it has no UmeFrame (#42).
+static void test_steam_link_stream() {
+    const HandoverClock::time_point t0{std::chrono::hours(1)};
+    auto at = [&](int ms) { return t0 + std::chrono::milliseconds(ms); };
+    SteamLinkStream s;
+    s.update(at(0), 0, false);
+    CHECK(!s.pc_missing() && !s.starting(at(0), 5000));
+    s.update(at(100), 7, false);  // no UmeFrame on the PC: out for the whole stream, told after a while
+    CHECK(s.pc_missing() && !s.pc_missing_for(at(100), 30'000));
+    s.update(at(40'000), 7, false);
+    CHECK(s.pc_missing() && s.pc_missing_for(at(40'000), 30'000));
+    s.update(at(41'000), 0, false);
+    CHECK(!s.pc_missing() && !s.pc_missing_for(at(41'000), 30'000));
+    s.update(at(50'000), 8, false);  // the PC's SteamVR starts with the stream, 16 s in
+    CHECK(s.pc_missing());
+    s.update(at(66'000), 8, true);
+    CHECK(!s.pc_missing() && s.starting(at(66'000), 5000) && !s.starting(at(71'100), 5000));
+    s.update(at(80'000), 8, false);  // quiet for a moment
+    CHECK(!s.pc_missing());
+    s.update(at(81'000), 0, true);  // the stream ended, the PC's SteamVR is still open
+    CHECK(!s.pc_missing());
+    s.update(at(200'000), 9, true);  // so the next stream has the PC from the start, and starts over
+    CHECK(!s.pc_missing() && s.starting(at(200'100), 5000));
+    s.update(at(300'000), 10, false);  // another stream right after, from a PC without it
+    CHECK(s.pc_missing());
 }
 
 static void test_display_velocity() {
@@ -4596,6 +4965,7 @@ static void test_brighten() {
 int main() {
     test_local_ipv4();
     test_conf_file();
+    test_keyboard_dash();
     test_keyboard_hold();
     test_touchpad_place();
     test_autocorrect();
@@ -4628,6 +4998,8 @@ int main() {
     test_hand_reconstructor();
     test_hand_motion_filter();
     test_pc_mismatch();
+    test_steam_link_watch();
+    test_steam_link_stream();
     test_display_velocity();
     test_synthetic_hand();
     test_skeleton();

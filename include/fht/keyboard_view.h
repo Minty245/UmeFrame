@@ -3,12 +3,13 @@
 // touchpad is on too). Localhost UDP, a few times a second and on every change.
 #pragma once
 #include <cstdint>
+#include <iterator>
 
 namespace fht::keyboardview {
 
 constexpr uint16_t kPort = 27875;
 constexpr uint32_t kMagic = 0x4b544846;  // "FHTK"
-constexpr uint32_t kVersion = 8;
+constexpr uint32_t kVersion = 10;
 constexpr int kTrail = 32;  // about a second of a swiping finger
 constexpr int kSuggestions = 3, kWordBytes = 24;
 
@@ -20,17 +21,17 @@ struct Packet {
     uint8_t hands = 0;     // bit 0: left hand on the keyboard, bit 1: right
     uint8_t shift = 0;     // Shift latched
     uint8_t held_vk = 0;   // a key being held down (Windows key code), 0: none
-    int32_t last_vk = 0;   // the last key typed (Windows key code), 0: none yet
+    int32_t last_vk = 0;   // the last key typed (Windows key code, or kDash + a button of the dash), 0: none yet
     uint32_t typed = 0;    // keys typed so far: a change = a new press
     // The keyboard's frame in room space (SteamVR's raw tracking space), meters: origin between G and H at the
     // fingertips' height, x to the right, y towards you, z down into the desk.
     float origin[3] = {}, x[3] = {}, y[3] = {}, z[3] = {};
-    uint8_t touchpad = 0;  // bit 0: the keyboard has the touchpad section, bit 1: the touchpad hand is on it,
-                           // bit 2: a finger touches it, bit 3: two fingers, bits 4-5: where it is (Place),
+    uint16_t touchpad = 0; // bit 0: the keyboard has the touchpad section, bit 1: the touchpad hand is on it,
+                           // bit 2: a finger touches it, bit 3: two fingers, bits 4, 5 and 8: where it is (Place),
                            // bit 6: it can turn into the small keyboard, bit 7: it is one now
     uint8_t caps = 0;      // Caps Lock is on
     uint8_t trail_n = 0;   // a word is being swiped: where the finger has been, newest first
-    uint8_t bar = 0;       // there's a row for words above the keys
+    uint8_t state = 0;     // bit 0: locked in place, bit 1: being moved by its handle
     struct Point {
         int16_t x = 0, y = 0;  // in the keyboard's frame, 0.1 mm
         uint16_t age_ms = 0;
@@ -38,7 +39,7 @@ struct Packet {
     char words[kSuggestions][kWordBytes] = {};  // what the last word may have been instead, in that row
 };
 #pragma pack(pop)
-static_assert(sizeof(Packet) == 4 + 4 + 4 + 4 + 4 + 48 + 4 + kTrail * 6 + kSuggestions * kWordBytes, "keyboard packet layout");
+static_assert(sizeof(Packet) == 4 + 4 + 4 + 4 + 4 + 48 + 5 + kTrail * 6 + kSuggestions * kWordBytes, "keyboard packet layout");
 
 // The touchpad section (surface_touchpad and surface_keyboard both on): beside the keys on the touchpad hand's side, as
 // Meta has it, or a laptop-style one below the space bar. Center and size in mm in the keyboard's frame. The tracker runs
@@ -46,19 +47,38 @@ static_assert(sizeof(Packet) == 4 + 4 + 4 + 4 + 4 + 48 + 4 + kTrail * 6 + kSugge
 struct Area {
     float x, y, w, h;
 };
-enum class Place : uint8_t { Below = 0, Right = 1, Left = 2, Alone = 3 };  // Alone: no keys, for a small desk
+// Alone: no keys, for a small desk. Full: instead of the keys, as big as they are; a button of the dash switches. None: no touchpad.
+enum class Place : uint8_t { Below = 0, Right = 1, Left = 2, Alone = 3, Full = 4, None = 5 };
+inline constexpr bool has_keys(Place p) { return p != Place::Alone && p != Place::Full; }
 // The keys as drawn span x -127 to 156 and y -46.5 to 46.5; beside them the touchpad is as tall as they are.
 inline constexpr Area touchpad_area(Place p) {
     return p == Place::Right ? Area{227, 0, 130, 93} : p == Place::Left ? Area{-199, 0, 130, 93} : p == Place::Alone ? Area{0, 0, 130, 93}
-         : Area{0, 108, 130, 68};
+         : p == Place::Full ? Area{14.5f, -12, 283, 117} : Area{0, 108, 130, 68};
 }
-inline constexpr uint8_t place_bits(Place p) { return static_cast<uint8_t>(static_cast<uint8_t>(p) << 4); }
-inline constexpr Place place_of(uint8_t touchpad) {
-    return static_cast<Place>(touchpad >> 4 & 3);
-}
+inline constexpr uint16_t place_bits(Place p) { return static_cast<uint16_t>((static_cast<int>(p) & 3) << 4 | (static_cast<int>(p) & 4) << 6); }
+inline constexpr Place home_of(uint16_t touchpad) { return touchpad & 1 ? static_cast<Place>(touchpad >> 4 & 3) : Place::None; }
+// Full: bit 8, and the others say where it is otherwise, so the picture keeps its size.
+inline constexpr Place place_of(uint16_t touchpad) { return (touchpad & 257) == 257 ? Place::Full : home_of(touchpad); }
 
 // The words to choose from after a swiped or corrected one: a row above the keys, as wide as they are.
 inline constexpr Area suggestion_area(int i) { return {-127 + 283.0f / kSuggestions * (static_cast<float>(i) + 0.5f), -61, 283.0f / kSuggestions, 19}; }
+
+// The dash: a row of buttons beyond the words (or beyond the touchpad on its own), pressed like keys.
+enum Dash { kEsc, kCut, kCopy, kPaste, kClipboard, kEmoji, kFullPad, kLock, kClose, kDashButtons };
+constexpr int kDash = 1000;  // Packet::last_vk for the first one
+// The touchpad on its own has room for fewer, and without a touchpad there's none to switch to.
+inline constexpr Dash kSmallDash[] = {kCut, kCopy, kPaste, kLock, kClose};
+inline constexpr int dash_count(Place p) { return p == Place::Alone ? static_cast<int>(std::size(kSmallDash)) : kDashButtons - (p == Place::None); }
+inline constexpr int dash_button(Place p, int i) { return p == Place::Alone ? kSmallDash[i] : i + (p == Place::None && i >= kFullPad); }
+inline constexpr Area dash_area(Place p, int i) {  // the i-th from the left
+    const bool alone = p == Place::Alone;
+    const float w = (alone ? 130.0f : 283.0f) / static_cast<float>(dash_count(p));
+    return {(alone ? -65 : -127) + w * (static_cast<float>(i) + 0.5f), alone ? -59.0f : -83.0f, w, 19};
+}
+// The handle nearest you: pinch it to move the keyboard.
+inline constexpr Area handle_area(Place p) {
+    return p == Place::Alone ? Area{0, 58, 60, 4} : Area{14.5f, p == Place::Below ? 153.5f : 58, 90, 4};
+}
 
 // The keys the model types, where Meta's keyboard (its layout 2) has them (Esc and the arrow keys aren't drawn: where
 // Meta puts them isn't decoded; nor is Caps Lock, which it doesn't type): center and size in mm in the keyboard's
@@ -96,14 +116,16 @@ inline constexpr Key kKeys[] = {
 
 // The small keyboard: for one hand to swipe on, in the touchpad's place. The button in the corner switches between them. Its
 // letters lie as the big keyboard's do, so all that's known about swiping holds for it: this part of the keyboard's
-// frame, shrunk to fit, with the words and its own Backspace, Space and Enter around them.
-inline constexpr Area kSmall{-4.75f, 0, 190, 95};
+// frame, shrunk to fit, with the words, numbers and its own Backspace, Space and Enter around them, in lower rows: swiping
+// needs the letters tall.
+inline constexpr float kLowRow = 14;
+inline constexpr Area kSmall{-4.75f, -7, 190, 3 * kRowMm + 3 * kLowRow};
 inline constexpr int kSwitch = -1;
 inline constexpr Key kSmallKeys[] = {
-    {kSwitch, "", -85.5f, -38, 28.5f, 19}, {8, "BKSP", 68.875f, 19, 42.75f, 19}, {32, "", -33.25f, 38, 133, 19}, {13, "ENTER", 61.75f, 38, 57, 19},
+    {kSwitch, "", -85.5f, -49.5f, 28.5f, kLowRow}, {8, "BKSP", 68.875f, 19, 42.75f, 19}, {32, "", -33.25f, 35.5f, 133, kLowRow}, {13, "ENTER", 61.75f, 35.5f, 57, kLowRow},
 };
 inline constexpr Area small_suggestion_area(int i) {
-    return {-71.25f + 161.5f / kSuggestions * (static_cast<float>(i) + 0.5f), -38, 161.5f / kSuggestions, 19};
+    return {-71.25f + 161.5f / kSuggestions * (static_cast<float>(i) + 0.5f), -49.5f, 161.5f / kSuggestions, kLowRow};
 }
 // Where a piece of it lies on the desk.
 inline constexpr Area on_pad(Place p, Area a) {
@@ -112,8 +134,10 @@ inline constexpr Area on_pad(Place p, Area a) {
 }
 template <class F>
 void each_small_key(F f) {
-    for (const Key& k : kKeys)
+    for (const Key& k : kKeys) {
         if (k.vk >= 'A' && k.vk <= 'Z') f(k);
+        if (k.vk >= '0' && k.vk <= '9') f(Key{k.vk, k.label, -90.25f + 19 * static_cast<float>((k.vk - '1' + 10) % 10), -35.5f, 19, kLowRow});
+    }
     for (const Key& k : kSmallKeys) f(k);
 }
 

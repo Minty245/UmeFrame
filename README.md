@@ -78,6 +78,9 @@ UmeFrame doesn't ship any hand tracking model of its own. The installer builds o
 - A **Steam Frame** with SSH enabled, on the same network as your PC.
 - A **PC** with Windows 10/11 (64-bit) or 64-bit Linux, an OpenSSH client, and SteamVR (run at least once) if you
   want hands in PC games.
+- **To use your hands while streaming from a PC, UmeFrame has to be on both the Frame and that PC.** With it only on
+  the Frame, just your controllers work while streaming, even in the Frame's own menus. Your hands come back when
+  you stop streaming.
 - Free space on the PC for the model build: the installer fetches its own Python, PyTorch (CPU) and a few packages the first time.
 
 ## Install
@@ -108,7 +111,8 @@ cd ~ && curl -fLO https://github.com/Minty245/UmeFrame/releases/latest/download/
 
 It's one line: copy all of it. Then restart SteamVR on the Frame (or add `--restart-steamvr` right after
 `fht-frame.tar.gz`, before the `;`). It keeps your settings and the
-models you have, so it's the quick way to **update**.
+models you have, so it's the quick way to **update**. It doesn't touch your PC: if you stream from one, run the
+[PC installer](#install) there too, or only your controllers will work while streaming.
 
 **No PC at all?** The models can be built on the Frame itself, in a few minutes: measured on a Frame, downloads
 included, UmeTrack's took about 1.5 minutes. It needs about 1 GB of downloads the first
@@ -120,8 +124,7 @@ PC games.) The installer offers it on a first install, or add an option in the s
   provide (UmeTrack's are built too, as the fallback). `--firmware-zip <zip>` takes a firmware zip you
   already have instead.
 
-Do it while you're not playing. Later updates keep the models, so it's a one-time step. It installs nothing on a PC, so hands in PC games over
-Steam Link still need the PC installer.
+Do it while you're not playing. Later updates keep the models, so it's a one-time step.
 
 ## Using it
 
@@ -152,12 +155,26 @@ a real keyboard. While your hands are on it they don't point or pinch: lift one 
 
 | On the keyboard | What it does |
 |---|---|
-| Pat the desk twice with both hands, then leave them there | Moves the keyboard under them |
+| Pinch the bar below it and move your hand | Moves the keyboard, and turns it. Lifted off the desk, it takes the angle of your hand too |
+| Pat the desk twice with both hands, then leave them there | Brings the keyboard under them |
 | Press a word's first letter, slide over the others, lift | Types the word (English). Wrong one? Tap another above the keys, or Backspace |
 | Tap Shift twice | Caps Lock on or off (a light on Shift shows it) |
 | Keep your finger on Backspace, Enter or an arrow | Repeats it |
 | Press the space bar and slide along it | Moves the text cursor |
-| Press Backspace and slide left | Highlights words, to erase or type over |
+| Press Backspace and slide left | Highlights words, to erase or type over. Nothing is erased while you slide |
+
+The buttons above the keys:
+
+| Button | What it does |
+|---|---|
+| **Esc**, scissors, two pages, clipboard with an arrow | Esc, cut, copy and paste, as on a real keyboard |
+| Clipboard with a list | Shows what you copied before (Frame desktop only). Choose one, then paste it with the button before this one |
+| Smiley | Opens the emoji picker (Frame desktop only). It copies the emoji you choose: paste it the same way |
+| Touchpad (with the touchpad on) | Turns the keys into one big touchpad, for either hand. Tap it again for the keys |
+| Lock | Keeps the keyboard exactly where it is, height too, until you tap it again |
+| X | Puts the keyboard away. Pat the desk twice, or rest both hands on it for 3 seconds, to bring it back |
+
+The touchpad on its own has only cut, copy, paste, the lock and the X.
 
 The **touchpad** is off at first. Turn it on in the **Keyboard** tab, beside the keys, below them, or on
 its own if your desk is small. Left-handed? Set **Touchpad hand** to **Left**, and it moves to the left of the keys:
@@ -168,7 +185,7 @@ its own if your desk is small. Left-handed? Set **Touchpad hand** to **Left**, a
 | Tap with one, two or three fingers | Click, right click, middle click |
 | Tap, then touch again and slide | Drags |
 | Slide two fingers | Scrolls |
-| Tap "abc" in its corner | Turns it into a small keyboard to swipe words on with one hand. The same corner turns it back |
+| Tap "abc" in its corner | Turns it into a small keyboard with numbers, to swipe words on with one hand. The same corner turns it back |
 
 The **Keyboard** tab is in the **UmeFrame** app (not in SteamVR Settings). It also has themes, colors, key sounds, how
 see-through the keys are, and **Autocorrect** (off at first). Autocorrect can't tell when you're typing a password, so leave
@@ -226,6 +243,7 @@ predicted hand motion. Frame and PC each default to 50%. At 0%, hands still move
 |---|---|
 | No hands on the Frame | In **SteamVR Settings → UmeFrame → Tracking**, check **Hand tracking**. Check the tracker's log: `journalctl --user -u fht-trackerd -f` on the Frame. |
 | UmeFrame says "Tracker not running" | Restart the headset (a full restart, not sleep). If it says "No hand models installed", run the [on-headset installer](#installing-or-updating-from-the-frame-itself-no-pc) again and press Enter when it offers to build them. |
+| No hands while streaming, not even in the Frame's menus | UmeFrame isn't on the PC. Run the [PC installer](#install) there and restart SteamVR on the PC. The **UmeFrame** app on the Frame says so too, about 30 seconds into a stream. |
 | No hands in PC games | Look in SteamVR's `vrserver.txt` on the PC for lines starting `[fht]`. `[fht] listening on UDP` means the driver loaded; if hands never arrive, check your firewall allows SteamVR on UDP 27870. |
 | The desk keyboard doesn't appear | It needs Meta's models, built with 1.3.0 or newer ([how](#desk-keyboard-and-touchpad)), and a hand model that isn't **Off**. Rest both hands flat and side by side, where the headset sees them. |
 | Babble Frame Runtime loses the PC after a few minutes of streaming | Update Babble Frame Runtime and SteamVR: both have fixed it. |
@@ -258,6 +276,7 @@ It stands on other people's work:
 - [ONNX Runtime](https://github.com/microsoft/onnxruntime) (MIT), [ncnn](https://github.com/Tencent/ncnn) (BSD-3-Clause),
   [RmlUi](https://github.com/mikke89/RmlUi) (MIT),
   [stb](https://github.com/nothings/stb) (MIT / public domain), the Inter and JetBrains Mono fonts (OFL),
+  [Lucide](https://lucide.dev) icons (ISC / MIT),
   [uv](https://github.com/astral-sh/uv) (MIT / Apache-2.0).
 
 Each folder in `third_party/` has its source and licence. What may and may not go in this repo: [docs/LEGAL.md](docs/LEGAL.md).

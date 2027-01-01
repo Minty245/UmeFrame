@@ -15,15 +15,17 @@
 
 #include "fht/keyboard_view.h"
 #include "keyboard_themes.h"
+#include "lucide/keyboard_icons.h"
 #include "stb/stb_truetype.h"  // one .cpp defines STB_TRUETYPE_IMPLEMENTATION
 
 namespace fht::keyboardview {
 
 constexpr float kPxPerMm = 4;
-// What the picture covers in the keyboard's frame (mm): the keys, the row for words above them, and the touchpad section if
-// there is one.
+constexpr float kHandleMm = 11;  // the strip nearest you with the handle, off the panel
+// What the picture covers in the keyboard's frame (mm): the keys, the rows for words and buttons above them, the touchpad
+// section if there is one, and the handle.
 struct Extent {
-    float x0 = -131, x1 = 159, y0 = -74, y1 = 50;
+    float x0 = -131, x1 = 159, y0 = -96, y1 = 50 + kHandleMm;
     int w() const { return static_cast<int>((x1 - x0) * kPxPerMm); }
     int h() const { return static_cast<int>((y1 - y0) * kPxPerMm); }
     // Its center, where the overlay goes, and the overlay's width in meters.
@@ -33,15 +35,16 @@ struct Extent {
     bool operator==(const Extent& o) const { return x0 == o.x0 && x1 == o.x1 && y0 == o.y0 && y1 == o.y1; }
     bool operator!=(const Extent& o) const { return !(*this == o); }
 };
-inline Extent extent_of(uint8_t touchpad) {  // Packet::touchpad
+inline Extent extent_of(uint16_t touchpad) {  // Packet::touchpad
     Extent e;
     if (!(touchpad & 1)) return e;
-    const Area a = touchpad_area(place_of(touchpad));
+    const Area a = touchpad_area(home_of(touchpad));
     constexpr float kRim = 3.75f;  // as around the keys
-    if (place_of(touchpad) == Place::Alone) return {a.x - a.w / 2 - kRim, a.x + a.w / 2 + kRim, a.y - a.h / 2 - kRim, a.y + a.h / 2 + kRim};
+    if (home_of(touchpad) == Place::Alone)
+        return {a.x - a.w / 2 - kRim, a.x + a.w / 2 + kRim, dash_area(Place::Alone, 0).y - 9.5f - kRim, a.y + a.h / 2 + kRim + kHandleMm};
     e.x0 = std::min(e.x0, a.x - a.w / 2 - kRim);
     e.x1 = std::max(e.x1, a.x + a.w / 2 + kRim);
-    e.y1 = std::max(e.y1, a.y + a.h / 2 + kRim);
+    e.y1 = std::max(e.y1, a.y + a.h / 2 + kRim + kHandleMm);
     return e;
 }
 
@@ -57,6 +60,12 @@ inline const Label* find_label(int vk) {
         {221, "]", "}"}, {220, "\\", "|"}, {186, ";", ":"}, {222, "'", "\""}, {188, ",", "<"}, {190, ".", ">"},
         {191, "/", "?"}, {8, "Backspace", nullptr}, {9, "Tab", nullptr}, {13, "Enter", nullptr}, {16, "Shift", nullptr},
     };
+    // The dash's are icons (keyboard_icons.h's characters), but for Esc: every keyboard has that word on it.
+    static const Label kDashNames[kDashButtons] = {
+        {kDash + kEsc, "Esc", nullptr},      {kDash + kCut, "\1", nullptr},   {kDash + kCopy, "\2", nullptr}, {kDash + kPaste, "\3", nullptr},
+        {kDash + kClipboard, "\4", nullptr}, {kDash + kEmoji, "\5", nullptr}, {kDash + kFullPad, "\11", nullptr},
+        {kDash + kLock, "\6", nullptr},      {kDash + kClose, "\10", nullptr}};
+    if (vk >= kDash && vk < kDash + kDashButtons) return &kDashNames[vk - kDash];
     for (const Label& l : kLabels)
         if (l.vk == vk) return &l;
     return nullptr;
@@ -71,8 +80,14 @@ struct Drawn {
     float row_mm;
 };
 template <class F>
-void each_drawn(uint8_t pad, F f) {
-    if (!(pad & 1) || place_of(pad) != Place::Alone)
+void each_drawn(uint16_t pad, F f) {
+    const Place place = place_of(pad);
+    for (int i = 0; i < dash_count(place); ++i) {
+        const Area a = dash_area(place, i);
+        const Key k{kDash + dash_button(place, i), "", a.x, a.y, a.w, a.h};
+        f(Drawn{k.vk, k, k, kRowMm});
+    }
+    if (has_keys(place))
         for (const Key& k : kKeys)
             if (k.vk != 20) f(Drawn{k.vk, k, k, kRowMm});  // not Caps Lock: the model doesn't know that key, Shift twice types it
     if (!(pad & 128)) return;
@@ -95,6 +110,7 @@ public:
     bool load_font(std::vector<uint8_t> ttf) {
         ttf_ = std::move(ttf);
         have_font_ = !ttf_.empty() && stbtt_InitFont(&font_, ttf_.data(), stbtt_GetFontOffsetForIndex(ttf_.data(), 0)) != 0;
+        stbtt_InitFont(&icons_, kIconFont, 0);
         glyphs_.clear();
         forget();
         return have_font_;
@@ -121,14 +137,16 @@ public:
     };
 
     // Draws the keyboard with `lit_vk` pressed (0: none; on the small keyboard: + kOnSmall). `pad`: Packet::touchpad's bits (0: no touchpad section).
-    // RGBA with straight alpha, extent().w() x h(), row 0 = the far edge.
-    const std::vector<uint8_t>& draw(int lit_vk, bool shift, uint8_t pad, bool caps = false, const std::vector<TrailPoint>& trail = {},
-                                     bool bar = false, const std::vector<std::string>& words = {},
-                                     const std::vector<Tint>& tints = {}) {
+    // `state`: Packet::state's bits, or kKeysOnly. RGBA with straight alpha, extent().w() x h(), row 0 = the far edge.
+    static constexpr uint8_t kKeysOnly = 5;  // the panel ends above the keys, and there's no handle (the settings page's pictures)
+    const std::vector<uint8_t>& draw(int lit_vk, bool shift, uint16_t pad, bool caps = false, const std::vector<TrailPoint>& trail = {},
+                                     const std::vector<std::string>& words = {},
+                                     const std::vector<Tint>& tints = {}, uint8_t state = 0) {
         const Extent e = extent_of(pad);
-        if (e != ext_ || bar != bar_ || (pad & 193) != (pad_ & 193)) {  // 193: whether there's a touchpad, its button, the small keyboard
+        if (((state ^ state_) & 5) != 0) forget();  // locked: Lock stays lit, and the handle goes
+        state_ = state;
+        if (e != ext_ || (pad & 449) != (pad_ & 449)) {  // 449: big or not, whether there's a touchpad, its button, the small keyboard
             ext_ = e;
-            bar_ = bar;
             pad_ = pad;
             forget();
         }
@@ -163,13 +181,13 @@ public:
             const bool lit = lit_vk && k.id == lit_vk;
             if (lit || (on.vk && !latched(k.of, shift))) draw_key(img_, k, shift, lit, on);
         });
-        const bool alone = (pad & 1) && place_of(pad) == Place::Alone;
         for (size_t i = 0; i < words.size() && i < static_cast<size_t>(kSuggestions); ++i) {
             const int n = static_cast<int>(i);
-            if (!alone) draw_word(img_, n, words[i], suggestion_area(n));
+            if (has_keys(place_of(pad))) draw_word(img_, n, words[i], suggestion_area(n));
             if (small) draw_word(img_, n, words[i], on_pad(place_of(pad), small_suggestion_area(n)));
         }
         if (trail.size() > 1) draw_trail(img_, trail);
+        if (state & 2) draw_handle(img_, true);
         changed_.add(painted_);
         return img_;
     }
@@ -194,7 +212,7 @@ private:
         painted_.add({std::max(0, static_cast<int>(x0) - 2), std::max(0, static_cast<int>(y0) - 2), std::min(ext_.w(), static_cast<int>(x1) + 3),
                       std::min(ext_.h(), static_cast<int>(y1) + 3)});
     }
-    static bool latched(const Key& k, bool shift) { return shift && k.vk == 16; }
+    bool latched(const Key& k, bool shift) const { return (shift && k.vk == 16) || ((state_ & 1) && k.vk == kDash + kLock); }
 
     // Source-over with straight alpha.
     static void blend(uint8_t* d, Rgb c, float a) {
@@ -251,11 +269,12 @@ private:
     const Glyph& glyph_of(char ch, int px) {
         Glyph& g = glyphs_[{ch, px}];
         if (g.advance == 0) {
-            float s = stbtt_ScaleForPixelHeight(&font_, static_cast<float>(px));
+            const stbtt_fontinfo* font = ch > 0 && ch < 32 ? &icons_ : &font_;
+            float s = stbtt_ScaleForPixelHeight(font, static_cast<float>(px));
             int adv = 0, lsb = 0;
-            stbtt_GetCodepointHMetrics(&font_, ch, &adv, &lsb);
+            stbtt_GetCodepointHMetrics(font, ch, &adv, &lsb);
             g.advance = std::max(0.01f, adv * s);
-            if (uint8_t* b = stbtt_GetCodepointBitmap(&font_, 0, s, ch, &g.w, &g.h, &g.x, &g.y)) {
+            if (uint8_t* b = stbtt_GetCodepointBitmap(font, 0, s, ch, &g.w, &g.h, &g.x, &g.y)) {
                 g.a.assign(b, b + static_cast<size_t>(g.w) * g.h);
                 stbtt_FreeBitmap(b, nullptr);
             }
@@ -287,16 +306,24 @@ private:
     float px_x(float mm) const { return (mm - ext_.x0) * kPxPerMm; }
     float px_y(float mm) const { return (mm - ext_.y0) * kPxPerMm; }
 
-    void draw_base(Image& img, bool shift, uint8_t pad) {
+    void draw_base(Image& img, bool shift, uint16_t pad) {
         img.assign(static_cast<size_t>(ext_.w()) * ext_.h() * 4, 0);
         const Theme& t = look_.theme;
         const float corner = 19 * kPxPerMm * look_.radius;
-        const bool alone = (pad & 1) && place_of(pad) == Place::Alone;
-        rounded(img, px_x(ext_.x0 + 1), px_y(bar_ || alone ? ext_.y0 + 1 : -49), px_x(ext_.x1 - 1), px_y(ext_.y1 - 1),
+        const Extent e = place_of(pad) == Place::Full ? Extent{} : ext_;  // big: nothing beside it
+        rounded(img, px_x(e.x0 + 1), px_y(state_ == kKeysOnly ? -49 : e.y0 + 1), px_x(e.x1 - 1), px_y(e.y1 - 1 - kHandleMm),
                 std::min(corner * 1.6f, 9 * kPxPerMm), t.panel, fill_opacity() * 0.85f);
+        if (!(state_ & 1)) draw_handle(img, false);
         if (pad & 1) draw_pad(img, pad & ~14);
         if (pad & 192) draw_switch(img, place_of(pad), (pad & 128) != 0);
         each_drawn(pad, [&](const Drawn& k) { draw_key(img, k, shift, latched(k.of, shift)); });
+    }
+
+    void draw_handle(Image& img, bool held) {
+        const Theme& t = look_.theme;
+        const Area a = handle_area(place_of(pad_));
+        const float x = px_x(a.x), y = px_y(a.y), w = a.w / 2 * kPxPerMm, h = a.h / 2 * kPxPerMm;
+        rounded(img, x - w, y - h, x + w, y + h, h, held ? t.accent : t.text, held ? 1 : look_.opacity * 0.75f);
     }
 
     void draw_word(Image& img, int i, const std::string& word, const Area& a) {
@@ -306,7 +333,7 @@ private:
         text(img, word, x, y, std::min(h * 0.46f, w * 1.4f / static_cast<float>(word.size())), t.text, 0);
     }
 
-    void draw_pad(Image& img, uint8_t pad) {
+    void draw_pad(Image& img, uint16_t pad) {
         const Theme& t = look_.theme;
         const float a = fill_opacity(), corner = 19 * kPxPerMm * look_.radius;
         const Area p = touchpad_area(place_of(pad));
@@ -474,10 +501,16 @@ private:
         const float s = h * look_.label_size;
         if (letter) {
             text(img, std::string(1, static_cast<char>(shift != caps_ ? k.vk : k.vk + 32)), cx, cy, s * 0.52f, ink, 0);
+        } else if (k.vk >= kDash) {
+            const bool closed = k.vk == kDash + kLock && (state_ & 1), icon = label->plain[0] < 32;
+            const bool back = k.vk == kDash + kFullPad && place_of(pad_) == Place::Full;  // to the keys
+            text(img, closed ? "\7" : back ? "\12" : label->plain, cx, cy, s * (icon ? 0.6f : 0.42f), ink, 0);
         } else if (named) {
             // Names start at the key's left edge, as on SteamVR's; the narrow ones keep to their key.
             const float size = std::min({s * 0.36f, (x1 - x0) * 0.27f, (x1 - x0 - h * 0.3f) * 1.8f / static_cast<float>(std::strlen(label->plain))});
             text(img, label->plain, x0 + h * 0.2f, cy, size, ink, -1);
+        } else if (label && d.id >= kOnSmall) {  // a number: too small for its symbol too
+            text(img, shift ? label->shifted : label->plain, cx, cy, s * 0.6f, ink, 0);
         } else if (label) {
             text(img, shift ? label->plain : label->shifted, cx, cy - h * 0.24f, s * 0.29f, faint, 0);
             text(img, shift ? label->shifted : label->plain, cx, cy + h * 0.13f, s * 0.44f, ink, 0);
@@ -499,15 +532,15 @@ private:
 
     Look look_;
     std::vector<uint8_t> ttf_;
-    stbtt_fontinfo font_{};
+    stbtt_fontinfo font_{}, icons_{};
     bool have_font_ = false;
     std::map<std::pair<char, int>, Glyph> glyphs_;
     Image base_[4], img_;  // the keys at rest: without and with Shift, then the same with Caps Lock
     const Image* from_ = nullptr;  // the one img_ was last made from
     Rect painted_, changed_;       // what's on it, and what differs from the picture before
     std::vector<float> trail_;
-    bool caps_ = false, bar_ = false;
-    uint8_t pad_ = 0;
+    bool caps_ = false;
+    uint16_t pad_ = 0, state_ = 0;
     Extent ext_;
 };
 

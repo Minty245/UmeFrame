@@ -62,6 +62,11 @@ KNOWN = {
     'defaultProfile.msgpack': '10282731f703669daa10040612a9d48a8cb133c17050da0c1aabbc41dc287ea8',
 }
 RUNTIME = 'etc/handtracking/runtime'
+# Meta's hand smoothing and prediction are code, not a model: this library in the same partition. Ours was rebuilt from
+# its V204 hand presets and the V80 pointer preset, so --scan reports when the library is no longer the one we studied.
+MOTION_LIB = 'lib64/horizonos.perception.tracking.ITrackedDataSource.hands.so'
+MOTION_SHA = 'f4d649f37af14ab9185378841e5c888b5ee9285b14aaf8491f796b55235c227d'
+MOTION_NEWEST = 209  # the highest preset version in that library
 # What the Frame's tracker loads (models/umetrack): Meta's hand pose model (float + int8, with the hand sizing
 # model), the detector, microgestures, the surface touchpad and keyboard. Missing extras are
 # simply left out.
@@ -478,6 +483,7 @@ def pull_runtime(where, build, out):
     fs = Ext4(img)
     try:
         n = fs.extract(RUNTIME, tmp)
+        fs.extract(MOTION_LIB, os.path.join(out, 'fw', build, 'motion.so'))  # for check_motion; not in every build
     finally:
         fs.f.close()  # Windows can't delete a file that's still open
     if not n: sys.exit(f'[{build}] /{RUNTIME} not found in the ODM image')
@@ -509,6 +515,23 @@ def check_models(rt, build):
                     and not any(ver(f, fam) > cur for fam, cur in (('DPE', 32), ('MG', 32), ('DET_ENC_', 81), ('STP', 32), ('SKB', 32))))
     if others: log('  also in this build: ' + ', '.join(others))
     return same
+
+
+def check_motion(rt):
+    """Compare the build's hand smoothing and prediction code with the version ours follows."""
+    import hashlib
+    path = os.path.join(os.path.dirname(rt), 'motion.so')
+    if not os.path.isfile(path):
+        log('  hand smoothing and prediction code: DIFFERENT, not where it used to be in this build'); return
+    data = open(path, 'rb').read()
+    got = hashlib.sha256(data).hexdigest()
+    if got == MOTION_SHA:
+        log('  hand smoothing and prediction code: same as the tested version'); return
+    # The presets' names carry their version (HandsVR30hzUpsamplingV204).
+    presets = {m.group(1).decode() for m in re.finditer(rb'HandPoseSampling\d+((?:Hands|ShellPointers)\w*?V\d+)Ev', data)}
+    newer = sorted(n for n in presets if int(n.rsplit('V', 1)[1]) > MOTION_NEWEST)
+    log(f'  hand smoothing and prediction code: DIFFERENT from the tested version (sha256 {got[:16]}...), ' +
+        (f'new presets: {", ".join(newer)}' if newer else 'no newer presets; their numbers may have changed'))
 
 
 # ------------------------------------------------------------------ build steps
@@ -734,6 +757,7 @@ def main():
             srt = pull_runtime(where(a.surface_build, q3_page), a.surface_build, out)
             inputs_known &= check_models(srt, a.surface_build)
     if a.scan:
+        check_motion(rt)
         if not a.keep_firmware: cleanup(out)
         return
     for step in (lambda: build_main(rt, out, a, res),

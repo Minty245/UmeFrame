@@ -95,6 +95,7 @@ no_data_release_ms = 3000
 # PC: turn controllers on first. controllers: our hands stay out of a hand on the Frame until the PC has that
 # controller, so controllers turned on at any time work on the PC; hands still work in games and the PC's dashboard,
 # but the Frame's own windows need a controller while streaming.
+# If UmeFrame isn't on the PC, the hands stay out for the whole stream either way: only controllers work then.
 streaming_hands = frame
 # With frame, the hands still stay out for the first stream_start_ms of a stream (until the PC has that controller),
 # so controllers that are on when you start streaming reach the PC even if your hands are tracked then.
